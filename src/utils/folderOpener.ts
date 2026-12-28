@@ -139,10 +139,15 @@ export function startNativeBridgeHeartbeat(): () => void {
  * In standard Web browsers, returns `false` immediately without opening a misleading "Choose Folder" dialog.
  */
 export async function tryOpenNativeFolderInExe(folderLabel: string): Promise<boolean> {
+  if (!folderLabel || !folderLabel.trim()) return false;
   const native = getLumiNative();
   if (native) {
     try {
-      return await native.fs.openFolderInExplorer(folderLabel);
+      const opener = native.openFolderInExplorer || native.fs?.openFolderInExplorer;
+      if (typeof opener === 'function') {
+        return await opener(folderLabel.trim());
+      }
+      return false;
     } catch {
       return false;
     }

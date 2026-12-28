@@ -24,11 +24,13 @@ import {
   ContactSheetCellCrop,
   ContactSheetPage,
   ContactSheetSlideOverride,
+  ContactSheetWatermarkConfig,
   FilenameOverlayStyle,
   FitMode,
   GridPreset,
   GridPresetId,
   PhotoAsset,
+  WatermarkPosition,
 } from '../types/studio';
 import {
   ASPECT_RATIO_PRESETS,
@@ -70,6 +72,51 @@ import {
   tryOpenNativeFolderInExe,
 } from '../utils/folderOpener';
 import { ContextMenuItem } from './ContextMenu';
+import { CURATED_FALLBACK_FONTS, normalizeSystemFontList } from '../utils/fontSystem';
+import { listUploadedFonts } from '../utils/fontStorage';
+
+const WATERMARK_STORAGE_KEY = 'lumiraw_contact_sheet_watermark_v1';
+
+const DEFAULT_WATERMARK_CONFIG: ContactSheetWatermarkConfig = {
+  enabled: false,
+  text: '© LumiRaw Studio',
+  outline: true,
+  fontFamily: 'Playfair Display',
+  opacity: 40,
+  position: 'center',
+  sizeScale: 1.0,
+};
+
+function loadInitialWatermarkConfig(): ContactSheetWatermarkConfig {
+  try {
+    const raw = localStorage.getItem(WATERMARK_STORAGE_KEY);
+    if (!raw) return DEFAULT_WATERMARK_CONFIG;
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return DEFAULT_WATERMARK_CONFIG;
+    const validPositions: WatermarkPosition[] = ['center', 'bottom-right', 'bottom-left', 'tiled'];
+    return {
+      enabled: Boolean(parsed.enabled),
+      text: typeof parsed.text === 'string' ? parsed.text : DEFAULT_WATERMARK_CONFIG.text,
+      outline: parsed.outline !== false,
+      fontFamily:
+        typeof parsed.fontFamily === 'string' && parsed.fontFamily.trim()
+          ? parsed.fontFamily.trim()
+          : DEFAULT_WATERMARK_CONFIG.fontFamily,
+      opacity: Math.max(5, Math.min(100, Number(parsed.opacity) || 40)),
+      position: validPositions.includes(parsed.position) ? parsed.position : 'center',
+      sizeScale: Math.max(0.5, Math.min(2.0, Number(parsed.sizeScale) || 1.0)),
+    };
+  } catch {
+    return DEFAULT_WATERMARK_CONFIG;
+  }
+}
+
+const WATERMARK_POSITION_OPTIONS: Array<{ id: WatermarkPosition; label: string }> = [
+  { id: 'center', label: 'Center' },
+  { id: 'bottom-right', label: 'B-Right' },
+  { id: 'bottom-left', label: 'B-Left' },
+  { id: 'tiled', label: 'Tiled' },
+];
 
 interface ContactSheetModalProps {
   open: boolean;
@@ -311,9 +358,47 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
 
   const [showFilenameOnSheet, setShowFilenameOnSheet] = useState(true);
   const [filenameStyle, setFilenameStyle] = useState<FilenameOverlayStyle>('blur');
+  const [watermark, setWatermark] = useState<ContactSheetWatermarkConfig>(loadInitialWatermarkConfig);
+  const [watermarkFonts, setWatermarkFonts] = useState<string[]>(() =>
+    normalizeSystemFontList([
+      'Playfair Display',
+      'Plus Jakarta Sans',
+      'Georgia',
+      'Inter',
+      'DM Sans',
+      'Outfit',
+      'Segoe UI',
+      'JetBrains Mono',
+      'Arial',
+      ...CURATED_FALLBACK_FONTS.slice(0, 12),
+    ])
+  );
   const [exportResolutionIdx, setExportResolutionIdx] = useState<number>(
     DEFAULT_EXPORT_RESOLUTION_INDEX
   );
+
+  // Load user-uploaded fonts into the Watermark font selector & persist watermark settings
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    void listUploadedFonts().then((rows) => {
+      if (!active || !rows.length) return;
+      setWatermarkFonts((prev) =>
+        normalizeSystemFontList([...rows.map((r) => r.familyName), ...prev])
+      );
+    });
+    return () => {
+      active = false;
+    };
+  }, [open]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(WATERMARK_STORAGE_KEY, JSON.stringify(watermark));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [watermark]);
   const stampExactExtension = true;
   const [smartGridEnabled, setSmartGridEnabled] = useState(false);
   const [smartGridMaxPerSlide, setSmartGridMaxPerSlide] = useState<number>(9);
@@ -1123,7 +1208,8 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
       showFilenameOnSheet,
       selectedCellIndices,
       filenameStyle,
-      () => seq !== renderSeqRef.current
+      () => seq !== renderSeqRef.current,
+      watermark
     );
   }, [
     open,
@@ -1140,6 +1226,7 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
     selectedCellIndex,
     selectedCellIndices,
     shiftDragState?.dropTargetCellIdx,
+    watermark,
   ]);
 
   // Upgrade zoomed Contact Sheet cells (zoom > 1.05) to full-resolution cached tiles after wheel/drag settles
@@ -1183,7 +1270,8 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
           showFilenameOnSheet,
           selectedCellIndices,
           filenameStyle,
-          () => seq !== renderSeqRef.current
+          () => seq !== renderSeqRef.current,
+          watermark
         );
       });
     }, 110);
@@ -1207,6 +1295,7 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
     shiftDragState?.dropTargetCellIdx,
     showFilenameOnSheet,
     filenameStyle,
+    watermark,
   ]);
 
   // Debounced next-slide prefetch strictly decoupled from clicks, crops, and selection updates
@@ -1641,7 +1730,9 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
         null,
         showFilenameOnSheet,
         undefined,
-        filenameStyle
+        filenameStyle,
+        undefined,
+        watermark
       );
       const blob = await canvasToJpegBlob(offscreenCanvas, 0.96);
 
@@ -1767,7 +1858,9 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
           null,
           showFilenameOnSheet,
           undefined,
-          filenameStyle
+          filenameStyle,
+          undefined,
+          watermark
         );
 
         const [blob] = await Promise.all([
@@ -1816,8 +1909,11 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
     const label = exportProgress?.savedPathLabel || activeDir?.name || 'Contact_Sheets';
     const openedNative = await tryOpenNativeFolderInExe(label);
     if (!openedNative) {
+      const isElectron = Boolean(typeof window !== 'undefined' && window.lumiNative?.isElectron);
       setNativeOpenNotice(
-        `Saved to ${label}. Direct folder opening works inside the desktop .EXE app.`
+        isElectron
+          ? `Could not locate "${label}" on disk. Choose a folder via Export → Folder first.`
+          : `Saved to ${label}. Direct folder opening works inside the desktop .EXE app.`
       );
       window.setTimeout(() => setNativeOpenNotice(null), 4500);
     }
@@ -2516,6 +2612,186 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
                       {selectedCellIndices.size > 0 ? ` (${selectedCellIndices.size})` : ''}
                     </span>
                   </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Collapsible Watermark Card (directly above Output & Resolution) */}
+            <div
+              data-testid="watermark-panel"
+              className="p-2.5 rounded-lg bg-[#0F1012] border border-neutral-800/80"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <PillSwitch
+                    checked={watermark.enabled}
+                    testId="watermark-toggle-switch"
+                    ariaLabel="Enable Watermark"
+                    onChange={() =>
+                      setWatermark((prev) => ({ ...prev, enabled: !prev.enabled }))
+                    }
+                  />
+                  <span className="text-[11px] font-semibold text-neutral-200 truncate">
+                    Watermark
+                  </span>
+                </div>
+                {watermark.enabled && (
+                  <span className="text-[10px] font-mono text-amber-300 tabular-nums shrink-0">
+                    {watermark.opacity}%
+                  </span>
+                )}
+              </div>
+
+              <div className="st-collapse" data-open={watermark.enabled ? 'true' : 'false'}>
+                <div className="st-collapse-inner">
+                  <div className="pt-2.5 space-y-2">
+                    {/* Watermark Text */}
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="cs-watermark-text"
+                        className="text-[10px] font-medium text-neutral-400 block"
+                      >
+                        Watermark Text
+                      </label>
+                      <input
+                        id="cs-watermark-text"
+                        data-testid="watermark-text-input"
+                        type="text"
+                        value={watermark.text}
+                        placeholder="© Studio Name"
+                        onChange={(e) =>
+                          setWatermark((prev) => ({ ...prev, text: e.target.value }))
+                        }
+                        className="w-full h-7 px-2 rounded-md bg-[#141518] border border-neutral-800 text-[11px] text-white placeholder:text-neutral-500 focus:outline-none focus:border-amber-500/70"
+                      />
+                    </div>
+
+                    {/* Font Dropdown + Outline Checkbox */}
+                    <div className="flex items-center gap-2">
+                      <div className="flex-1 min-w-0 space-y-1">
+                        <label
+                          htmlFor="cs-watermark-font"
+                          className="text-[10px] font-medium text-neutral-400 block"
+                        >
+                          Font
+                        </label>
+                        <select
+                          id="cs-watermark-font"
+                          data-testid="watermark-font-select"
+                          value={watermark.fontFamily}
+                          onChange={(e) =>
+                            setWatermark((prev) => ({ ...prev, fontFamily: e.target.value }))
+                          }
+                          className="w-full h-7 px-1.5 rounded-md bg-[#141518] border border-neutral-800 text-[11px] text-neutral-100 focus:outline-none focus:border-amber-500/70 cursor-pointer"
+                        >
+                          {watermarkFonts.map((fam) => (
+                            <option key={fam} value={fam}>
+                              {fam}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <label className="flex items-center gap-1.5 pt-4 text-[10.5px] font-medium text-neutral-300 shrink-0 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          data-testid="watermark-outline-checkbox"
+                          checked={watermark.outline}
+                          onChange={(e) =>
+                            setWatermark((prev) => ({ ...prev, outline: e.target.checked }))
+                          }
+                          className="w-3.5 h-3.5 rounded accent-amber-500 cursor-pointer"
+                        />
+                        <span>Outline</span>
+                      </label>
+                    </div>
+
+                    {/* Position Selector */}
+                    <div className="space-y-1">
+                      <span className="text-[10px] font-medium text-neutral-400 block">
+                        Position
+                      </span>
+                      <div
+                        role="group"
+                        aria-label="Watermark position"
+                        className="grid grid-cols-4 gap-0.5 bg-[#141518] border border-neutral-800 rounded-md p-0.5"
+                      >
+                        {WATERMARK_POSITION_OPTIONS.map((opt) => {
+                          const active = watermark.position === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              data-testid={`watermark-pos-${opt.id}`}
+                              onClick={() =>
+                                setWatermark((prev) => ({ ...prev, position: opt.id }))
+                              }
+                              className={`py-0.5 rounded text-[9.5px] font-medium st-seg-btn cursor-pointer ${
+                                active
+                                  ? 'bg-[#1B1D21] text-white border border-neutral-700/80'
+                                  : 'text-neutral-400 hover:text-neutral-200 border border-transparent'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Opacity & Size Scale Sliders */}
+                    <div className="grid grid-cols-2 gap-2.5 pt-0.5">
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="text-neutral-400">Opacity</span>
+                          <span className="font-mono text-neutral-200 tabular-nums">
+                            {watermark.opacity}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          data-testid="watermark-opacity-slider"
+                          aria-label="Watermark opacity"
+                          min={5}
+                          max={100}
+                          step={1}
+                          value={watermark.opacity}
+                          onChange={(e) =>
+                            setWatermark((prev) => ({
+                              ...prev,
+                              opacity: Number(e.target.value),
+                            }))
+                          }
+                          className="w-full h-1.5 accent-amber-500 cursor-pointer block"
+                        />
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[10px]">
+                          <span className="text-neutral-400">Size</span>
+                          <span className="font-mono text-neutral-200 tabular-nums">
+                            {Math.round(watermark.sizeScale * 100)}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          data-testid="watermark-size-slider"
+                          aria-label="Watermark size scale"
+                          min={0.5}
+                          max={2.0}
+                          step={0.05}
+                          value={watermark.sizeScale}
+                          onChange={(e) =>
+                            setWatermark((prev) => ({
+                              ...prev,
+                              sizeScale: Number(e.target.value),
+                            }))
+                          }
+                          className="w-full h-1.5 accent-amber-500 cursor-pointer block"
+                        />
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>

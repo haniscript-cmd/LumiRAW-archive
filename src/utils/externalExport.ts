@@ -4,7 +4,7 @@ import {
   isNativeBridgeAlive,
   setNativeBridgeHealth,
 } from './folderOpener';
-import { getLumiNative } from './nativeBridge';
+import { getLumiNative, resolvePhotoDiskPath } from './nativeBridge';
 
 // Track temporary blob URLs created for external DownloadURL drags so we can reuse/revoke them cleanly
 const dragBlobUrlCache = new Map<string, { url: string; refKey: string }>();
@@ -476,7 +476,7 @@ export async function copyPhotosToClipboard(
   if (electronNative) {
     const diskPaths = photos
       .slice(0, 100)
-      .map((p) => (p.jpgFile as any)?.path || (p.nefFile as any)?.path || '')
+      .map((p) => resolvePhotoDiskPath(p, 'jpg') || resolvePhotoDiskPath(p, 'any'))
       .filter((p): p is string => typeof p === 'string' && p.length > 0);
     if (diskPaths.length > 0) {
       try {

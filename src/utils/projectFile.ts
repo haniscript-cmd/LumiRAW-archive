@@ -1,0 +1,247 @@
+import {
+  LumiRawProjectFile,
+  PhotoAsset,
+  StudioProject,
+} from '../types/studio';
+import { getLumiNative, resolvePhotoDiskPath } from './nativeBridge';
+
+export const LUMIRAW_EXTENSION = '.lumiraw';
+
+export function sanitizeProjectFilename(name: string): string {
+  const cleaned = (name || 'project')
+    .trim()
+    .replace(/[<>:"/\\|?*\u0000-\u001f]+/g, '_')
+    .replace(/\s+/g, ' ');
+  const base = cleaned || 'project';
+  return base.toLowerCase().endsWith(LUMIRAW_EXTENSION)
+    ? base
+    : `${base}${LUMIRAW_EXTENSION}`;
+}
+
+export function serializeLumiRawProject(project: StudioProject): LumiRawProjectFile {
+  const photosMap: LumiRawProjectFile['photos'] = {};
+  for (const photo of project.photos) {
+    const filePath = resolvePhotoDiskPath(photo, 'any') || undefined;
+    const nefPath = photo.nefPath || undefined;
+    const jpgPath = photo.jpgPath || undefined;
+    const editedPath = photo.editedPath || undefined;
+    photosMap[photo.basename] = {
+      displayFilename: photo.displayFilename,
+      ...(filePath ? { filePath } : {}),
+      ...(nefPath ? { nefPath } : {}),
+      ...(jpgPath ? { jpgPath } : {}),
+      ...(editedPath ? { editedPath } : {}),
+      categoryIds: [...photo.categoryIds],
+      rejected: Boolean(photo.rejected),
+      rating: Number.isFinite(photo.rating) ? photo.rating : 0,
+      ...(photo.rotation ? { rotation: photo.rotation } : {}),
+    };
+  }
+
+  return {
+    format: 'lumiraw-project',
+    version: 1,
+    savedAt: new Date().toISOString(),
+    project: {
+      id: project.id,
+      name: project.name,
+      ...(project.description ? { description: project.description } : {}),
+      ...(project.color ? { color: project.color } : {}),
+      ...(project.icon ? { icon: project.icon } : {}),
+      ...(project.saveDir ? { saveDir: project.saveDir } : {}),
+      folderName: project.folderName,
+      createdAt: project.createdAt,
+      updatedAt: project.updatedAt,
+      ...(typeof project.thumbnailSize === 'number'
+        ? { thumbnailSize: project.thumbnailSize }
+        : {}),
+      filterMode: project.filterMode,
+      excludedCategoryIds: [...(project.excludedCategoryIds || [])],
+    },
+    sources: (project.sources || []).map((s) => ({
+      id: s.id,
+      name: s.name,
+      kind: s.kind,
+      enabled: s.enabled,
+      photoCount: s.photoCount,
+      addedAt: s.addedAt,
+      ...(s.relativePath ? { relativePath: s.relativePath } : {}),
+    })),
+    categories: project.categories.map((c) => ({ ...c })),
+    contactSheetCrops: { ...(project.contactSheetCrops || {}) },
+    ...(project.slideOverrides
+      ? { slideOverrides: { ...project.slideOverrides } }
+      : {}),
+    photos: photosMap,
+  };
+}
+
+export function parseLumiRawProject(raw: unknown): LumiRawProjectFile | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, any>;
+  if (obj.format !== 'lumiraw-project' || !obj.project || typeof obj.project !== 'object') {
+    return null;
+  }
+  const p = obj.project as Record<string, any>;
+  if (typeof p.name !== 'string' || !p.name.trim()) return null;
+
+  return {
+    format: 'lumiraw-project',
+    version: 1,
+    savedAt: typeof obj.savedAt === 'string' ? obj.savedAt : new Date().toISOString(),
+    project: {
+      id: typeof p.id === 'string' && p.id ? p.id : `proj_${Date.now()}`,
+      name: p.name.trim(),
+      ...(typeof p.description === 'string' ? { description: p.description } : {}),
+      ...(typeof p.color === 'string' ? { color: p.color } : {}),
+      ...(typeof p.icon === 'string' ? { icon: p.icon } : {}),
+      ...(typeof p.saveDir === 'string' ? { saveDir: p.saveDir } : {}),
+      folderName: typeof p.folderName === 'string' && p.folderName ? p.folderName : p.name.trim(),
+      createdAt: typeof p.createdAt === 'number' ? p.createdAt : Date.now(),
+      updatedAt: typeof p.updatedAt === 'number' ? p.updatedAt : Date.now(),
+      ...(typeof p.thumbnailSize === 'number' ? { thumbnailSize: p.thumbnailSize } : {}),
+      filterMode: p.filterMode || 'all',
+      excludedCategoryIds: Array.isArray(p.excludedCategoryIds) ? p.excludedCategoryIds : [],
+    },
+    sources: Array.isArray(obj.sources) ? obj.sources : [],
+    categories: Array.isArray(obj.categories) ? obj.categories : [],
+    contactSheetCrops:
+      obj.contactSheetCrops && typeof obj.contactSheetCrops === 'object'
+        ? obj.contactSheetCrops
+        : {},
+    ...(obj.slideOverrides && typeof obj.slideOverrides === 'object'
+      ? { slideOverrides: obj.slideOverrides }
+      : {}),
+    photos: obj.photos && typeof obj.photos === 'object' ? obj.photos : {},
+  };
+}
+
+export function applyLumiRawProjectToPhotos(
+  projectFile: LumiRawProjectFile,
+  photos: PhotoAsset[]
+): PhotoAsset[] {
+  const map = projectFile.photos || {};
+  return photos.map((photo) => {
+    const entry = map[photo.basename];
+    if (!entry) return photo;
+    return {
+      ...photo,
+      categoryIds: Array.isArray(entry.categoryIds) ? entry.categoryIds : photo.categoryIds,
+      rejected: typeof entry.rejected === 'boolean' ? entry.rejected : photo.rejected,
+      rating: typeof entry.rating === 'number' ? entry.rating : photo.rating,
+      rotation: typeof entry.rotation === 'number' ? entry.rotation : photo.rotation,
+      filePath: photo.filePath || entry.filePath,
+      nefPath: photo.nefPath || entry.nefPath,
+      jpgPath: photo.jpgPath || entry.jpgPath,
+      editedPath: photo.editedPath || entry.editedPath,
+    };
+  });
+}
+
+export function formatLastSavedLabel(lastSavedAt?: number): string {
+  if (!lastSavedAt || !Number.isFinite(lastSavedAt)) return 'Not saved yet';
+  try {
+    const d = new Date(lastSavedAt);
+    const diffMs = Date.now() - lastSavedAt;
+    if (diffMs >= 0 && diffMs < 60_000) return 'Just now';
+    return d.toLocaleString(undefined, {
+      month: 'short',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return 'Saved';
+  }
+}
+
+export interface SaveProjectFileResult {
+  ok: boolean;
+  filePath?: string;
+  savedAt: number;
+  method: 'electron' | 'download' | 'cancelled' | 'error';
+  error?: string;
+}
+
+export async function saveProjectToFile(
+  project: StudioProject,
+  options: { promptForPath?: boolean } = {}
+): Promise<SaveProjectFileResult> {
+  const serialized = serializeLumiRawProject(project);
+  const jsonText = JSON.stringify(serialized, null, 2);
+  const defaultFileName = sanitizeProjectFilename(project.name);
+  const now = Date.now();
+  const native = getLumiNative();
+
+  if (native) {
+    try {
+      let targetPath = !options.promptForPath ? project.projectFilePath : undefined;
+      if (!targetPath) {
+        const picked = await native.fs.saveProjectDialog(defaultFileName, project.saveDir);
+        if (!picked) {
+          return { ok: false, savedAt: now, method: 'cancelled' };
+        }
+        targetPath = picked;
+      }
+      const res = await native.fs.writeFile(targetPath, jsonText);
+      if (!res.ok) {
+        return { ok: false, savedAt: now, method: 'error', error: 'Failed to write project file.' };
+      }
+      return { ok: true, filePath: res.path || targetPath, savedAt: now, method: 'electron' };
+    } catch (err) {
+      return {
+        ok: false,
+        savedAt: now,
+        method: 'error',
+        error: err instanceof Error ? err.message : 'Failed to save .lumiraw project file.',
+      };
+    }
+  }
+
+  try {
+    const blob = new Blob([jsonText], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = defaultFileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return { ok: true, filePath: defaultFileName, savedAt: now, method: 'download' };
+  } catch (err) {
+    return {
+      ok: false,
+      savedAt: now,
+      method: 'error',
+      error: err instanceof Error ? err.message : 'Download failed.',
+    };
+  }
+}
+
+export async function openProjectFromElectronDialog(defaultDir?: string): Promise<{
+  ok: boolean;
+  filePath?: string;
+  data?: LumiRawProjectFile;
+  cancelled?: boolean;
+  error?: string;
+}> {
+  const native = getLumiNative();
+  if (!native) return { ok: false, error: 'Native dialog requires desktop app.' };
+  try {
+    const picked = await native.fs.openProjectDialog(defaultDir);
+    if (!picked) return { ok: false, cancelled: true };
+    const buf = await native.fs.readFile(picked);
+    const text = new TextDecoder('utf-8').decode(buf);
+    const parsed = parseLumiRawProject(JSON.parse(text));
+    if (!parsed) {
+      return { ok: false, error: 'Selected file is not a valid .lumiraw project.' };
+    }
+    return { ok: true, filePath: picked, data: parsed };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not open project file.',
+    };
+  }
+}

@@ -1,24 +1,52 @@
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 contextBridge.exposeInMainWorld('lumiNative', Object.freeze({
   isElectron: true,
   platform: process.platform,
+  getPathForFile: (file) => {
+    try {
+      if (!file) return '';
+      if (webUtils && typeof webUtils.getPathForFile === 'function') {
+        return webUtils.getPathForFile(file) || '';
+      }
+      return typeof file.path === 'string' ? file.path : '';
+    } catch {
+      return '';
+    }
+  },
+  openFolderInExplorer: (targetPath) => ipcRenderer.invoke('fs:openFolderInExplorer', targetPath),
   window: Object.freeze({
     minimize: () => ipcRenderer.invoke('window:minimize'),
     maximize: () => ipcRenderer.invoke('window:maximize'),
     isMaximized: () => ipcRenderer.invoke('window:isMaximized'),
+    setFullscreen: (flag) => ipcRenderer.invoke('window:setFullscreen', Boolean(flag)),
+    isFullscreen: () => ipcRenderer.invoke('window:isFullscreen'),
     close: () => ipcRenderer.invoke('window:close'),
+    confirmClose: () => ipcRenderer.invoke('window:confirmClose'),
     onMaximizedChanged: (callback) => {
       if (typeof callback !== 'function') return () => {};
       const listener = (_event, isMax) => callback(Boolean(isMax));
       ipcRenderer.on('window:maximizedChanged', listener);
       return () => ipcRenderer.removeListener('window:maximizedChanged', listener);
     },
+    onFullscreenChanged: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = (_event, isFull) => callback(Boolean(isFull));
+      ipcRenderer.on('window:fullscreenChanged', listener);
+      return () => ipcRenderer.removeListener('window:fullscreenChanged', listener);
+    },
+    onCloseRequested: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = () => callback();
+      ipcRenderer.on('window:closeRequested', listener);
+      return () => ipcRenderer.removeListener('window:closeRequested', listener);
+    },
   }),
   fs: Object.freeze({
     pickDirectory: (defaultPath) => ipcRenderer.invoke('fs:pickDirectory', defaultPath),
     pickFiles: (options) => ipcRenderer.invoke('fs:pickFiles', options),
     openFolderInExplorer: (targetPath) => ipcRenderer.invoke('fs:openFolderInExplorer', targetPath),
+    scanDirectory: (dirPath, recursive = true) => ipcRenderer.invoke('fs:scanDirectory', dirPath, Boolean(recursive)),
     stat: (targetPath) => ipcRenderer.invoke('fs:stat', targetPath),
     listDir: (dirPath) => ipcRenderer.invoke('fs:listDir', dirPath),
     readFile: (filePath) => ipcRenderer.invoke('fs:readFile', filePath),
@@ -26,6 +54,10 @@ contextBridge.exposeInMainWorld('lumiNative', Object.freeze({
     copyFile: (srcPath, destPath) => ipcRenderer.invoke('fs:copyFile', srcPath, destPath),
     moveFile: (srcPath, destPath) => ipcRenderer.invoke('fs:moveFile', srcPath, destPath),
     deleteFile: (filePath) => ipcRenderer.invoke('fs:deleteFile', filePath),
+    saveProjectDialog: (defaultName, defaultDir) =>
+      ipcRenderer.invoke('dialog:saveProject', defaultName, defaultDir),
+    openProjectDialog: (defaultDir) =>
+      ipcRenderer.invoke('dialog:openProject', defaultDir),
   }),
   drag: Object.freeze({
     startNativeDrag: (filePaths) => ipcRenderer.send('drag:startNativeDrag', filePaths),

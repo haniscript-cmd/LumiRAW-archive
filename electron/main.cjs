@@ -14,6 +14,7 @@ const { spawn } = require('child_process');
 
 /** @type {BrowserWindow | null} */
 let mainWindow = null;
+let allowAppClose = false;
 
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0 && !value.includes('\0');
@@ -80,8 +81,16 @@ function createMainWindow() {
     }
   });
 
+  mainWindow.on('close', (event) => {
+    if (allowAppClose) return;
+    if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
+    event.preventDefault();
+    mainWindow.webContents.send('window:closeRequested');
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
+    allowAppClose = false;
   });
 
   mainWindow.on('maximize', () => {
@@ -89,6 +98,12 @@ function createMainWindow() {
   });
   mainWindow.on('unmaximize', () => {
     mainWindow?.webContents.send('window:maximizedChanged', false);
+  });
+  mainWindow.on('enter-full-screen', () => {
+    mainWindow?.webContents.send('window:fullscreenChanged', true);
+  });
+  mainWindow.on('leave-full-screen', () => {
+    mainWindow?.webContents.send('window:fullscreenChanged', false);
   });
 
   // Security: prevent unexpected external navigation inside the app window
@@ -136,9 +151,28 @@ ipcMain.handle('window:isMaximized', () => {
   return Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isMaximized());
 });
 
+ipcMain.handle('window:setFullscreen', (_event, flag) => {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  const target = Boolean(flag);
+  mainWindow.setFullScreen(target);
+  return mainWindow.isFullScreen();
+});
+
+ipcMain.handle('window:isFullscreen', () => {
+  return Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen());
+});
+
 ipcMain.handle('window:close', () => {
   if (!mainWindow || mainWindow.isDestroyed()) return false;
   mainWindow.close();
+  return true;
+});
+
+ipcMain.handle('window:confirmClose', () => {
+  allowAppClose = true;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.close();
+  }
   return true;
 });
 
@@ -179,10 +213,46 @@ ipcMain.handle('fs:pickFiles', async (_event, options) => {
   return result.filePaths;
 });
 
+function resolveCandidateFolderPath(targetPath) {
+  let trimmed = targetPath.trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return null;
+  if (/^browser downloads$/i.test(trimmed) || /^downloads$/i.test(trimmed)) {
+    return app.getPath('downloads');
+  }
+  if (/^downloads[\\/]/i.test(trimmed)) {
+    const rel = trimmed.replace(/^downloads[\\/]/i, '');
+    const joined = path.join(app.getPath('downloads'), rel);
+    if (fs.existsSync(joined)) return path.resolve(joined);
+    return app.getPath('downloads');
+  }
+  if (path.isAbsolute(trimmed) && fs.existsSync(trimmed)) {
+    return path.resolve(trimmed);
+  }
+  // If a bare folder label (e.g. "Contact_Sheets" or "Converted_JPEGs") is passed,
+  // search common user export roots cleanly before giving up.
+  const safeBase = path.basename(trimmed);
+  const searchRoots = [
+    app.getPath('downloads'),
+    app.getPath('pictures'),
+    app.getPath('desktop'),
+    app.getPath('documents'),
+    app.getPath('userData'),
+  ];
+  for (const root of searchRoots) {
+    const direct = path.join(root, trimmed);
+    if (fs.existsSync(direct)) return path.resolve(direct);
+    if (safeBase && safeBase !== trimmed) {
+      const byBase = path.join(root, safeBase);
+      if (fs.existsSync(byBase)) return path.resolve(byBase);
+    }
+  }
+  return null;
+}
+
 ipcMain.handle('fs:openFolderInExplorer', async (_event, targetPath) => {
   if (!isNonEmptyString(targetPath)) return false;
-  const resolved = path.resolve(targetPath.trim());
-  if (!fs.existsSync(resolved)) return false;
+  const resolved = resolveCandidateFolderPath(targetPath);
+  if (!resolved) return false;
   try {
     const stat = fs.statSync(resolved);
     if (stat.isFile()) {
@@ -194,6 +264,98 @@ ipcMain.handle('fs:openFolderInExplorer', async (_event, targetPath) => {
   } catch {
     return false;
   }
+});
+
+const SUPPORTED_SCAN_EXTS = new Set([
+  '.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff',
+  '.nef', '.nrw', '.cr2', '.cr3', '.crw', '.arw', '.srf', '.sr2',
+  '.raf', '.dng', '.orf', '.rw2', '.pef', '.iiq', '.3fr', '.erf', '.srw', '.x3f',
+  '.xmp',
+]);
+
+const SKIP_SCAN_DIRS = new Set([
+  '.git', 'node_modules', '$recycle.bin', 'system volume information', '__macosx',
+]);
+
+ipcMain.handle('fs:scanDirectory', async (_event, rawDir, recursive = true) => {
+  const rootDir = assertSafeAbsolutePath(rawDir, 'scan directory');
+  const results = [];
+  const MAX_FILES = 15000;
+  const MAX_DEPTH = recursive ? 6 : 0;
+
+  async function walk(currentDir, depth) {
+    if (results.length >= MAX_FILES || depth > MAX_DEPTH) return;
+    let entries = [];
+    try {
+      entries = await fs.promises.readdir(currentDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (results.length >= MAX_FILES) break;
+      const lowerName = entry.name.toLowerCase();
+      if (entry.isDirectory()) {
+        if (depth >= MAX_DEPTH) continue;
+        if (lowerName.startsWith('.') || SKIP_SCAN_DIRS.has(lowerName)) continue;
+        await walk(path.join(currentDir, entry.name), depth + 1);
+      } else if (entry.isFile()) {
+        const ext = path.extname(lowerName);
+        if (!SUPPORTED_SCAN_EXTS.has(ext)) continue;
+        const fullPath = path.join(currentDir, entry.name);
+        try {
+          const st = await fs.promises.stat(fullPath);
+          results.push({
+            name: entry.name,
+            path: fullPath,
+            relativePath: path.relative(rootDir, fullPath).replace(/\\/g, '/'),
+            size: st.size,
+            lastModified: Math.round(st.mtimeMs),
+          });
+        } catch {
+          // Skip unreadable files
+        }
+      }
+    }
+  }
+
+  await walk(rootDir, 0);
+  return results;
+});
+
+ipcMain.handle('dialog:saveProject', async (_event, defaultName, defaultDir) => {
+  const safeName = isNonEmptyString(defaultName)
+    ? defaultName.trim().replace(/[<>:"/\\|?*]+/g, '_')
+    : 'project.lumiraw';
+  const fileName = safeName.toLowerCase().endsWith('.lumiraw') ? safeName : `${safeName}.lumiraw`;
+  const opts = {
+    title: 'Save LumiRaw Project',
+    defaultPath:
+      isNonEmptyString(defaultDir) && fs.existsSync(defaultDir)
+        ? path.join(path.resolve(defaultDir), fileName)
+        : path.join(app.getPath('documents'), fileName),
+    filters: [{ name: 'LumiRaw Project', extensions: ['lumiraw'] }],
+  };
+  const result = mainWindow
+    ? await dialog.showSaveDialog(mainWindow, opts)
+    : await dialog.showSaveDialog(opts);
+  if (result.canceled || !result.filePath) return null;
+  return result.filePath;
+});
+
+ipcMain.handle('dialog:openProject', async (_event, defaultDir) => {
+  const opts = {
+    title: 'Open LumiRaw Project',
+    properties: ['openFile'],
+    filters: [{ name: 'LumiRaw Project', extensions: ['lumiraw'] }],
+  };
+  if (isNonEmptyString(defaultDir) && fs.existsSync(defaultDir)) {
+    opts.defaultPath = path.resolve(defaultDir);
+  }
+  const result = mainWindow
+    ? await dialog.showOpenDialog(mainWindow, opts)
+    : await dialog.showOpenDialog(opts);
+  if (result.canceled || !result.filePaths.length) return null;
+  return result.filePaths[0];
 });
 
 // ---------------------------------------------------------------------------

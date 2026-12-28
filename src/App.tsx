@@ -161,6 +161,19 @@ import { LumiLogo } from './components/LumiLogo';
 import { SettingsModal } from './components/SettingsModal';
 import { SubfolderPickerModal } from './components/SubfolderPickerModal';
 import { TagAvatarCropModal } from './components/TagAvatarCropModal';
+import { CompareView } from './components/CompareView';
+import {
+  ProjectModal,
+  ProjectModalValues,
+  renderProjectIcon,
+} from './components/ProjectModal';
+import { UnsavedChangesModal } from './components/UnsavedChangesModal';
+import { resolveComparePair } from './utils/exifAndRating';
+import {
+  openProjectFromElectronDialog,
+  saveProjectToFile,
+} from './utils/projectFile';
+import { getLumiNative } from './utils/nativeBridge';
 import {
   generateAutoTagAvatarFromPhoto,
   pickDefaultTagAvatarPhoto,
@@ -374,6 +387,28 @@ export default function App() {
   const [organizerScopedPhotoIds, setOrganizerScopedPhotoIds] = useState<string[] | null>(null);
   const [navDropTarget, setNavDropTarget] = useState<string | null>(null);
   const [projectSourcesOpen, setProjectSourcesOpen] = useState(false);
+  const [projectModalState, setProjectModalState] = useState<{
+    open: boolean;
+    mode: 'new' | 'edit';
+    projectId: string | null;
+  }>({ open: false, mode: 'new', projectId: null });
+  const [unsavedDialog, setUnsavedDialog] = useState<{
+    open: boolean;
+    kind: 'close-tab' | 'quit-app';
+    projectId?: string | null;
+    title: string;
+    description: string;
+  } | null>(null);
+  const [compareLeftId, setCompareLeftId] = useState<string | null>(null);
+  const [compareRightId, setCompareRightId] = useState<string | null>(null);
+  const viewModeRef = useRef<ViewMode>(viewMode);
+  viewModeRef.current = viewMode;
+  const prevViewModeBeforeCompareRef = useRef<'grid' | 'loupe' | 'split'>('loupe');
+  useEffect(() => {
+    if (viewMode !== 'compare') {
+      prevViewModeBeforeCompareRef.current = viewMode;
+    }
+  }, [viewMode]);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [exeBuilderOpen, setExeBuilderOpen] = useState(false);
   const [rawQueue, setRawQueue] = useState<RawQueueItem[]>([]);
@@ -923,54 +958,138 @@ export default function App() {
     [activeProjectId, syncedProjects, notifyStatus]
   );
 
-  const handleCreateNewProject = useCallback(() => {
-    const nextNumber = syncedProjects.length + 1;
-    const newId = `proj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const newName = `Project ${nextNumber}`;
-    const newFolderName = `Project_${nextNumber}_Catalog`;
-    // Start brand-new projects with ZERO placeholder tags
-    const freshCategories: Category[] = [];
+  const handleOpenNewProjectModal = useCallback(() => {
+    setProjectModalState({ open: true, mode: 'new', projectId: null });
+  }, []);
 
-    const newProj: StudioProject = {
-      id: newId,
-      name: newName,
-      folderName: newFolderName,
-      sources: [],
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
-      categories: freshCategories,
+  const handleOpenEditProjectModal = useCallback((projId: string) => {
+    setProjectModalState({ open: true, mode: 'edit', projectId: projId });
+  }, []);
+
+  const handleCreateNewProject = useCallback(
+    (values?: Partial<ProjectModalValues>) => {
+      const nextNumber = syncedProjects.length + 1;
+      const newId = `proj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const newName = values?.name?.trim() || `Project ${nextNumber}`;
+      const newFolderName = newName.replace(/\s+/g, '_') + '_Catalog';
+      // Start brand-new projects with ZERO placeholder tags
+      const freshCategories: Category[] = [];
+
+      const newProj: StudioProject = {
+        id: newId,
+        name: newName,
+        description: values?.description || '',
+        color: values?.color || '#A3E635',
+        icon: values?.icon || 'camera',
+        saveDir: values?.saveDir || '',
+        isDirty: false,
+        folderName: newFolderName,
+        sources: [],
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+        categories: freshCategories,
+        photos: [],
+        contactSheetCrops: {},
+        slideOverrides: {},
+        viewMode: 'split',
+        filterMode: 'all',
+        selectedCategoryIds: [],
+        excludedCategoryIds: [],
+        focusedPhotoId: null,
+      };
+
+      const nextList = [...syncedProjects, newProj];
+      setActiveProjectId(newId);
+      startTransition(() => {
+        setProjects(nextList);
+        setFolderName(newFolderName);
+        setDirHandle(null);
+        setProjectSources([]);
+        setCategories(freshCategories);
+        setPhotos([]);
+        setContactSheetCrops({});
+        setSlideOverrides({});
+        setFilterMode('all');
+        setSelectedCategoryIds([]);
+        setExcludedCategoryIds([]);
+        setRatingFilter(null);
+        setExifFacetFilter(null);
+        setFocusedPhotoId(null);
+        setSelectedPhotoIds(new Set());
+        setLastAnchorId(null);
+        setDeletedBatches([]);
+      });
+      notifyStatus(`Created new project "${newName}".`);
+    },
+    [syncedProjects, notifyStatus]
+  );
+
+  const handleSaveProjectToDisk = useCallback(
+    async (projId: string, options?: { promptForPath?: boolean }): Promise<boolean> => {
+      const target = syncedProjects.find((p) => p.id === projId);
+      if (!target) return false;
+      const res = await saveProjectToFile(target, options);
+      if (res.method === 'cancelled') return false;
+      if (!res.ok) {
+        notifyStatus(res.error || 'Could not save .lumiraw project file.');
+        return false;
+      }
+      setProjects((prev) =>
+        prev.map((p) =>
+          p.id === projId
+            ? {
+                ...p,
+                projectFilePath: res.filePath || p.projectFilePath,
+                lastSavedAt: res.savedAt,
+                isDirty: false,
+              }
+            : p
+        )
+      );
+      notifyStatus(`Saved "${target.name}" (.lumiraw).`);
+      return true;
+    },
+    [syncedProjects, notifyStatus]
+  );
+
+  const handleOpenProjectFile = useCallback(async () => {
+    const res = await openProjectFromElectronDialog();
+    if (res.cancelled) return;
+    if (!res.ok || !res.data) {
+      if (res.error) notifyStatus(res.error);
+      return;
+    }
+    const pf = res.data;
+    const newId = pf.project.id || `proj_${Date.now()}`;
+    const existingIdx = syncedProjects.findIndex((p) => p.id === newId);
+    const hydrated: StudioProject = {
+      id: existingIdx >= 0 ? `proj_${Date.now()}` : newId,
+      name: pf.project.name,
+      description: pf.project.description || '',
+      color: pf.project.color || '#A3E635',
+      icon: pf.project.icon || 'folder',
+      saveDir: pf.project.saveDir || '',
+      projectFilePath: res.filePath,
+      lastSavedAt: Date.parse(pf.savedAt) || Date.now(),
+      isDirty: false,
+      folderName: pf.project.folderName,
+      sources: pf.sources.map((s) => ({ ...s, dirHandle: null })),
+      categories: pf.categories,
       photos: [],
-      contactSheetCrops: {},
-      slideOverrides: {},
-      viewMode: 'split',
-      filterMode: 'all',
+      contactSheetCrops: pf.contactSheetCrops || {},
+      slideOverrides: pf.slideOverrides || {},
       selectedCategoryIds: [],
-      excludedCategoryIds: [],
+      excludedCategoryIds: pf.project.excludedCategoryIds || [],
+      filterMode: pf.project.filterMode || 'all',
+      viewMode: 'split',
+      thumbnailSize: pf.project.thumbnailSize,
       focusedPhotoId: null,
+      createdAt: pf.project.createdAt,
+      updatedAt: pf.project.updatedAt,
     };
-
-    const nextList = [...syncedProjects, newProj];
-    setActiveProjectId(newId);
-    startTransition(() => {
-      setProjects(nextList);
-      setFolderName(newFolderName);
-      setDirHandle(null);
-      setProjectSources([]);
-      setCategories(freshCategories);
-      setPhotos([]);
-      setContactSheetCrops({});
-      setSlideOverrides({});
-      setFilterMode('all');
-      setSelectedCategoryIds([]);
-      setExcludedCategoryIds([]);
-      setRatingFilter(null);
-      setExifFacetFilter(null);
-      setFocusedPhotoId(null);
-      setSelectedPhotoIds(new Set());
-      setLastAnchorId(null);
-      setDeletedBatches([]);
-    });
-    notifyStatus(`Created new project "${newName}". Add tags or copy from another project.`);
+    setProjects((prev) => [...prev, hydrated]);
+    setActiveProjectId(hydrated.id);
+    notifyStatus(`Opened project "${hydrated.name}".`);
   }, [syncedProjects, notifyStatus]);
 
   const projectsRef = useRef(projects);
@@ -1010,9 +1129,8 @@ export default function App() {
     [notifyStatus]
   );
 
-  const handleDeleteProject = useCallback(
-    (projId: string, e?: React.MouseEvent) => {
-      e?.stopPropagation();
+  const closeProjectTabImmediate = useCallback(
+    (projId: string) => {
       if (syncedProjects.length <= 1) {
         notifyStatus('At least one project must remain open.');
         return;
@@ -1047,6 +1165,29 @@ export default function App() {
       notifyStatus('Closed project tab.');
     },
     [syncedProjects, activeProjectId, notifyStatus]
+  );
+
+  const handleDeleteProject = useCallback(
+    (projId: string, e?: React.MouseEvent) => {
+      e?.stopPropagation();
+      if (syncedProjects.length <= 1) {
+        notifyStatus('At least one project must remain open.');
+        return;
+      }
+      const target = syncedProjects.find((p) => p.id === projId);
+      if (target?.isDirty) {
+        setUnsavedDialog({
+          open: true,
+          kind: 'close-tab',
+          projectId: projId,
+          title: `Unsaved changes in "${target.name}"`,
+          description: 'Do you want to save this project as a .lumiraw file before closing the tab?',
+        });
+        return;
+      }
+      closeProjectTabImmediate(projId);
+    },
+    [syncedProjects, notifyStatus, closeProjectTabImmediate]
   );
 
   const handleCommitRenameProject = useCallback(
@@ -2108,6 +2249,26 @@ export default function App() {
         if (letter === 'S') {
           e.preventDefault();
           setViewMode('split');
+          return;
+        }
+        if (letter === 'C') {
+          e.preventDefault();
+          if (viewModeRef.current === 'compare') {
+            setViewMode(prevViewModeBeforeCompareRef.current || 'loupe');
+            return;
+          }
+          const visIds = filteredPhotosRef.current.map((p) => p.id);
+          const selIds = Array.from(selectedPhotoIdsRef.current);
+          const pair = resolveComparePair(visIds, selIds, focusedPhotoIdRef.current);
+          prevViewModeBeforeCompareRef.current =
+            viewModeRef.current === 'grid' || viewModeRef.current === 'split'
+              ? viewModeRef.current
+              : 'loupe';
+          if (pair.leftId && pair.rightId) {
+            setCompareLeftId(pair.leftId);
+            setCompareRightId(pair.rightId);
+          }
+          setViewMode('compare');
           return;
         }
         if (letter === 'X') {
@@ -3468,9 +3629,68 @@ export default function App() {
       if (next && viewMode === 'grid') {
         setViewMode('loupe');
       }
+      const native = getLumiNative();
+      if (native) {
+        void native.window.setFullscreen(next).catch(() => {});
+      }
       return next;
     });
   }, [viewMode]);
+
+  // Sync OS-level fullscreen changes & intercepted quit close confirmation in Electron
+  useEffect(() => {
+    const native = getLumiNative();
+    if (!native) return;
+    const offFs = native.window.onFullscreenChanged((isFull) => {
+      setLoupeFullscreen(isFull);
+    });
+    const offClose = native.window.onCloseRequested(() => {
+      const dirtyProjects = projectsRef.current.filter((p) => p.isDirty);
+      if (dirtyProjects.length === 0) {
+        void native.window.confirmClose();
+        return;
+      }
+      const names = dirtyProjects.slice(0, 3).map((p) => `"${p.name}"`).join(', ');
+      setUnsavedDialog({
+        open: true,
+        kind: 'quit-app',
+        projectId: dirtyProjects[0].id,
+        title: 'Save unsaved projects before quitting?',
+        description: `${dirtyProjects.length === 1 ? `${names} has` : `${dirtyProjects.length} projects (${names}) have`} unsaved changes.`,
+      });
+    });
+    return () => {
+      offFs();
+      offClose();
+    };
+  }, []);
+
+  // Browser beforeunload guard when any project has unsaved changes
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (projectsRef.current.some((p) => p.isDirty)) {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
+
+  // Mark active project dirty when catalog data changes after initial hydration
+  const dirtyHydratedRef = useRef(false);
+  useEffect(() => {
+    if (!dirtyHydratedRef.current) {
+      dirtyHydratedRef.current = true;
+      return;
+    }
+    if (!photos.length && !categories.length) return;
+    setProjects((prev) =>
+      prev.map((p) =>
+        p.id === activeProjectId && !p.isDirty ? { ...p, isDirty: true } : p
+      )
+    );
+  }, [photos, categories, contactSheetCrops, slideOverrides, activeProjectId]);
 
   const handleToggleLoupeShowEdited = useCallback(() => {
     setLoupeShowEdited((v) => !v);
@@ -3527,73 +3747,37 @@ export default function App() {
         };
       });
 
-      const editInSubmenu: ContextMenuItem[] = [
-        {
-          id: 'open-lightroom',
-          label: 'Adobe Lightroom',
-          icon: <ExternalLink className="w-3.5 h-3.5 text-neutral-300" />,
-          onSelect: () => {
-            void handleLaunchInExternalEditor('lightroom', effectivePhotos);
-          },
-        },
-        {
-          id: 'open-photoshop',
-          label: 'Adobe Photoshop',
-          icon: <ExternalLink className="w-3.5 h-3.5 text-neutral-300" />,
-          onSelect: () => {
-            void handleLaunchInExternalEditor('photoshop', effectivePhotos);
-          },
-        },
-        {
-          id: 'open-camera-raw',
-          label: 'Camera Raw Filter',
-          icon: <Sliders className="w-3.5 h-3.5 text-neutral-300" />,
-          onSelect: () => {
-            void handleLaunchInExternalEditor('photoshop', effectivePhotos, {
-              cameraRawFilter: true,
-            });
-          },
-        },
-      ];
+      const psBrandIcon = (
+        <span className="inline-flex items-center justify-center w-4 h-4 rounded-[3px] bg-[#001E36] border border-[#31A8FF]/70 text-[#31A8FF] text-[8.5px] font-bold leading-none font-sans shrink-0">
+          Ps
+        </span>
+      );
+      const lrBrandIcon = (
+        <span className="inline-flex items-center justify-center w-4 h-4 rounded-[3px] bg-[#001E36] border border-[#31A8FF]/70 text-[#31A8FF] text-[8.5px] font-bold leading-none font-sans shrink-0">
+          Lr
+        </span>
+      );
 
-      const zoomFitSubmenu: ContextMenuItem[] = loupeActions
+      const zoomPresetsSubmenu: ContextMenuItem[] = loupeActions
         ? [
             {
-              id: 'fit-mode-fit',
-              label: 'Fit (Entire Image)',
-              checked: loupeActions.fitMode === 'fit' && loupeActions.zoom <= 1.01,
-              onSelect: () => loupeActions.onSetFitMode('fit'),
-            },
-            {
-              id: 'fit-mode-fill',
-              label: 'Fill (Edge-to-Edge)',
-              checked: loupeActions.fitMode === 'fill',
-              onSelect: () => loupeActions.onSetFitMode('fill'),
-            },
-            {
-              id: 'fit-mode-actual',
-              label: 'Actual Size (100% / 1:1)',
-              checked: loupeActions.fitMode === 'actual',
-              onSelect: () => loupeActions.onSetFitMode('actual'),
-            },
-            { id: 'sep-zoom-presets', type: 'separator' },
-            {
               id: 'zoom-in',
-              label: 'Zoom In (+50%)',
+              label: 'Zoom In',
               icon: <ZoomIn className="w-3.5 h-3.5" />,
               onSelect: () => loupeActions.onZoomIn(),
             },
             {
               id: 'zoom-out',
-              label: 'Zoom Out (-50%)',
-              disabled: loupeActions.zoom <= 1,
+              label: 'Zoom Out',
+              disabled: loupeActions.fitMode === 'fit' && loupeActions.zoom <= 1,
               icon: <ZoomOut className="w-3.5 h-3.5" />,
               onSelect: () => loupeActions.onZoomOut(),
             },
+            { id: 'sep-zoom-pct', type: 'separator' },
             ...[
-              { id: 'zoom-200', label: 'Zoom 200%', value: 2 },
-              { id: 'zoom-400', label: 'Zoom 400%', value: 4 },
-              { id: 'zoom-800', label: 'Zoom 800%', value: 8 },
+              { id: 'zoom-200', label: '200%', value: 2 },
+              { id: 'zoom-400', label: '400%', value: 4 },
+              { id: 'zoom-800', label: '800%', value: 8 },
             ].map((preset) => ({
               id: preset.id,
               label: preset.label,
@@ -3737,10 +3921,48 @@ export default function App() {
             ]
           : []),
         {
-          id: 'edit-in-submenu',
-          label: 'Edit In',
-          icon: <ExternalLink className="w-3.5 h-3.5 text-neutral-300" />,
-          submenu: editInSubmenu,
+          id: 'open-compare-side',
+          label: 'Compare Side-by-Side',
+          shortcut: 'C',
+          icon: <Columns2 className="w-3.5 h-3.5 text-neutral-300" />,
+          onSelect: () => {
+            if (viewModeRef.current !== 'compare') {
+              prevViewModeBeforeCompareRef.current = viewModeRef.current;
+            }
+            const visIds = filteredPhotosRef.current.map((p) => p.id);
+            const pair = resolveComparePair(visIds, effectiveIds, clickedPhoto.id);
+            if (pair.leftId && pair.rightId) {
+              setCompareLeftId(pair.leftId);
+              setCompareRightId(pair.rightId);
+              setViewMode('compare');
+            }
+          },
+        },
+        {
+          id: 'open-photoshop',
+          label: 'Open in Photoshop',
+          icon: psBrandIcon,
+          onSelect: () => {
+            void handleLaunchInExternalEditor('photoshop', effectivePhotos);
+          },
+        },
+        {
+          id: 'open-camera-raw',
+          label: 'Open in Camera Raw Filter',
+          icon: psBrandIcon,
+          onSelect: () => {
+            void handleLaunchInExternalEditor('photoshop', effectivePhotos, {
+              cameraRawFilter: true,
+            });
+          },
+        },
+        {
+          id: 'open-lightroom',
+          label: 'Open in Lightroom',
+          icon: lrBrandIcon,
+          onSelect: () => {
+            void handleLaunchInExternalEditor('lightroom', effectivePhotos);
+          },
         },
         ...(loupeActions && loupeActions.canToggleEdited
           ? [
@@ -3762,13 +3984,32 @@ export default function App() {
               },
             ]
           : []),
-        ...(zoomFitSubmenu.length > 0
+        ...(loupeActions
           ? [
+              { id: 'sep-fit-modes', type: 'separator' as const },
               {
-                id: 'zoom-fit-submenu',
-                label: 'Zoom & Fit',
+                id: 'fit-mode-fit',
+                label: 'Fit',
+                checked: loupeActions.fitMode === 'fit' && loupeActions.zoom <= 1.01,
+                onSelect: () => loupeActions.onSetFitMode('fit'),
+              },
+              {
+                id: 'fit-mode-fill',
+                label: 'Fill',
+                checked: loupeActions.fitMode === 'fill',
+                onSelect: () => loupeActions.onSetFitMode('fill'),
+              },
+              {
+                id: 'fit-mode-actual',
+                label: 'Actual Size',
+                checked: loupeActions.fitMode === 'actual',
+                onSelect: () => loupeActions.onSetFitMode('actual'),
+              },
+              {
+                id: 'zoom-submenu',
+                label: 'Zoom',
                 icon: <ZoomIn className="w-3.5 h-3.5 text-neutral-300" />,
-                submenu: zoomFitSubmenu,
+                submenu: zoomPresetsSubmenu,
               },
             ]
           : []),
@@ -3996,6 +4237,20 @@ export default function App() {
         y: e.clientY,
         items: [
           { id: 'hdr-proj', type: 'header', label: proj.name },
+          {
+            id: 'proj-settings',
+            label: 'Project Settings...',
+            icon: <Settings className="w-3.5 h-3.5" />,
+            onSelect: () => handleOpenEditProjectModal(proj.id),
+          },
+          {
+            id: 'proj-save-lumiraw',
+            label: 'Save Project (.lumiraw)',
+            icon: <Download className="w-3.5 h-3.5" />,
+            onSelect: () => {
+              void handleSaveProjectToDisk(proj.id);
+            },
+          },
           {
             id: 'proj-rename',
             label: 'Rename Project',
@@ -4298,6 +4553,32 @@ export default function App() {
       >
         <Columns className="w-3 h-3" />
         <span>Split</span>
+      </button>
+      <button
+        type="button"
+        data-testid="view-mode-compare-btn"
+        onClick={() => {
+          if (viewMode === 'compare') {
+            setViewMode(prevViewModeBeforeCompareRef.current || 'loupe');
+            return;
+          }
+          prevViewModeBeforeCompareRef.current = viewMode;
+          const visIds = filteredPhotos.map((p) => p.id);
+          const selIds = Array.from(selectedPhotoIds);
+          const pair = resolveComparePair(visIds, selIds, focusedPhotoId);
+          setCompareLeftId(pair.leftId);
+          setCompareRightId(pair.rightId);
+          setViewMode('compare');
+        }}
+        title="Multi-Slot Compare (C)"
+        className={`px-1.5 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 st-seg-btn whitespace-nowrap cursor-pointer ${
+          viewMode === 'compare'
+            ? 'bg-[#1B1D21] text-white border border-neutral-700/70'
+            : 'text-neutral-400 hover:text-neutral-100 border border-transparent'
+        }`}
+      >
+        <Columns2 className="w-3 h-3" />
+        <span>Compare</span>
       </button>
     </div>
   );
@@ -4874,7 +5155,19 @@ export default function App() {
                   />
                 ) : (
                   <>
+                    <span
+                      className="w-3.5 h-3.5 flex items-center justify-center shrink-0"
+                      style={{ color: proj.color || '#A3E635' }}
+                    >
+                      {renderProjectIcon(proj.icon, 'w-3 h-3')}
+                    </span>
                     <span className="truncate max-w-[160px]">{proj.name}</span>
+                    {proj.isDirty && (
+                      <span
+                        title="Unsaved changes"
+                        className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                      />
+                    )}
                     {isDropActive && draggedCount > 0 ? (
                       <span className="font-mono text-[10px] px-1 py-0.5 rounded bg-emerald-400 text-neutral-950 font-bold leading-none">
                         +{draggedCount}
@@ -4886,12 +5179,11 @@ export default function App() {
                     )}
                     <button
                       type="button"
-                      aria-label={`Rename project ${proj.name}`}
-                      title="Rename project"
+                      aria-label={`Edit project ${proj.name}`}
+                      title="Project settings"
                       onClick={(e) => {
                         e.stopPropagation();
-                        setEditingProjectId(proj.id);
-                        setEditingProjectName(proj.name);
+                        handleOpenEditProjectModal(proj.id);
                       }}
                       className="opacity-50 group-hover:opacity-100 hover:text-white text-neutral-400 p-0.5 cursor-pointer"
                     >
@@ -4918,12 +5210,21 @@ export default function App() {
           <button
             type="button"
             data-testid="new-project-btn"
-            onClick={handleCreateNewProject}
-            title="Create a new project with its own independent photo catalog"
+            onClick={handleOpenNewProjectModal}
+            title="Create a new project (.lumiraw)"
             className="h-6 mb-1.5 ml-0.5 px-2 rounded-md bg-transparent hover:bg-[#1B1D21] border border-dashed border-neutral-800 hover:border-neutral-600 text-[11px] font-medium text-neutral-400 hover:text-amber-300 flex items-center gap-1 transition-colors shrink-0 cursor-pointer"
           >
             <Plus className="w-3 h-3" />
             <span>New</span>
+          </button>
+          <button
+            type="button"
+            data-testid="open-project-btn"
+            onClick={handleOpenProjectFile}
+            title="Open saved .lumiraw project file"
+            className="h-6 mb-1.5 ml-0.5 px-1.5 rounded-md bg-transparent hover:bg-[#1B1D21] border border-transparent hover:border-neutral-800 text-[11px] font-medium text-neutral-500 hover:text-neutral-200 flex items-center gap-1 transition-colors shrink-0 cursor-pointer"
+          >
+            <FolderOpen className="w-3 h-3" />
           </button>
         </div>
 
@@ -5157,6 +5458,42 @@ export default function App() {
               onSetRating={handleSetRatingOnPhoto}
               onTriggerQuickTagHud={handleTriggerQuickTagHud}
               onPhotoContextMenu={openPhotoContextMenu}
+              topBarLeftSlot={loupeTopLeftSlot}
+            />
+          )}
+
+          {viewMode === 'compare' && (
+            <CompareView
+              leftPhoto={
+                filteredPhotos.find((p) => p.id === compareLeftId) ||
+                focusedPhoto ||
+                filteredPhotos[0] ||
+                null
+              }
+              rightPhoto={
+                filteredPhotos.find((p) => p.id === compareRightId) ||
+                filteredPhotos[Math.min(1, Math.max(0, filteredPhotos.length - 1))] ||
+                focusedPhoto ||
+                null
+              }
+              allVisiblePhotos={filteredPhotos}
+              onSetLeftPhotoId={setCompareLeftId}
+              onSetRightPhotoId={setCompareRightId}
+              onSwap={() => {
+                setCompareLeftId(compareRightId);
+                setCompareRightId(compareLeftId);
+              }}
+              onClose={() => setViewMode(prevViewModeBeforeCompareRef.current || 'loupe')}
+              onSetRating={handleSetRatingOnPhoto}
+              onToggleReject={handleToggleReject}
+              onPickKeep={(photoId) => {
+                setFocusedPhotoId(photoId);
+                setSelectedPhotoIds(new Set([photoId]));
+                setPhotos((prev) =>
+                  prev.map((p) => (p.id === photoId ? { ...p, rejected: false } : p))
+                );
+                notifyStatus('Picked photo.');
+              }}
               topBarLeftSlot={loupeTopLeftSlot}
             />
           )}
@@ -5468,6 +5805,93 @@ export default function App() {
         subfolders={subfolderPrompt?.subfolders || []}
         onConfirm={handleConfirmSubfolderImport}
         onCancel={() => setSubfolderPrompt(null)}
+      />
+
+      {/* Unified New / Edit Project Modal (.lumiraw) */}
+      <ProjectModal
+        open={projectModalState.open}
+        mode={projectModalState.mode}
+        project={
+          projectModalState.projectId
+            ? syncedProjects.find((p) => p.id === projectModalState.projectId) || null
+            : null
+        }
+        defaultName={`Project ${syncedProjects.length + 1}`}
+        onClose={() => setProjectModalState((s) => ({ ...s, open: false }))}
+        onSubmit={(values) => {
+          if (projectModalState.mode === 'edit' && projectModalState.projectId) {
+            setProjects((prev) =>
+              prev.map((p) =>
+                p.id === projectModalState.projectId
+                  ? {
+                      ...p,
+                      name: values.name,
+                      description: values.description,
+                      color: values.color,
+                      icon: values.icon,
+                      saveDir: values.saveDir,
+                      isDirty: true,
+                      updatedAt: Date.now(),
+                    }
+                  : p
+              )
+            );
+            notifyStatus(`Updated project "${values.name}".`);
+          } else {
+            handleCreateNewProject(values);
+          }
+        }}
+        onSaveNow={() => {
+          if (projectModalState.projectId) {
+            void handleSaveProjectToDisk(projectModalState.projectId);
+          }
+        }}
+        onSaveAs={() => {
+          if (projectModalState.projectId) {
+            void handleSaveProjectToDisk(projectModalState.projectId, { promptForPath: true });
+          }
+        }}
+        onAddFolderSource={handleAddFolderSource}
+        onAddFilesSource={handleAddFilesSource}
+        onToggleSource={handleToggleProjectSource}
+        onRemoveSource={handleRemoveProjectSource}
+      />
+
+      {/* Unsaved Changes Confirmation Dialog */}
+      <UnsavedChangesModal
+        open={Boolean(unsavedDialog?.open)}
+        title={unsavedDialog?.title || 'Unsaved changes'}
+        description={unsavedDialog?.description || ''}
+        onCancel={() => setUnsavedDialog(null)}
+        onDontSave={() => {
+          const dlg = unsavedDialog;
+          setUnsavedDialog(null);
+          if (!dlg) return;
+          if (dlg.kind === 'close-tab' && dlg.projectId) {
+            closeProjectTabImmediate(dlg.projectId);
+          } else if (dlg.kind === 'quit-app') {
+            void getLumiNative()?.window.confirmClose();
+          }
+        }}
+        onSave={async () => {
+          const dlg = unsavedDialog;
+          if (!dlg) return;
+          if (dlg.kind === 'close-tab' && dlg.projectId) {
+            const saved = await handleSaveProjectToDisk(dlg.projectId);
+            if (saved) {
+              setUnsavedDialog(null);
+              closeProjectTabImmediate(dlg.projectId);
+            }
+          } else if (dlg.kind === 'quit-app') {
+            const dirty = projectsRef.current.filter((p) => p.isDirty);
+            for (const p of dirty) {
+              const saved = await handleSaveProjectToDisk(p.id);
+              if (!saved) return;
+            }
+            setUnsavedDialog(null);
+            void getLumiNative()?.window.confirmClose();
+          }
+        }}
       />
 
       {/* Global Right-Click Context Menu Portal */}

@@ -56,6 +56,11 @@ import {
 } from '../utils/workspaceEnhancements';
 import { useHorizontalWheelScroll } from '../utils/useHorizontalWheelScroll';
 import { populateExternalDragData } from '../utils/externalExport';
+import {
+  isElectronEnvironment,
+  resolvePhotoDiskPath,
+  tryStartElectronNativeDrag,
+} from '../utils/nativeBridge';
 import { EXIF_SUB_SORT_KEYS, getGridSortLabel } from '../utils/exifAndRating';
 import { TagAvatar } from './TagAvatar';
 
@@ -1237,6 +1242,15 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
       e.dataTransfer.effectAllowed = 'copyMove';
       e.dataTransfer.setData(PHOTO_DRAG_MIME, encodeDraggedPhotoIds(idsToDrag));
       const draggedPhotos = photosRef.current.filter((p) => idsToDrag.includes(p.id));
+      if (isElectronEnvironment()) {
+        const diskPaths = draggedPhotos
+          .map((p) => resolvePhotoDiskPath(p, 'jpg') || resolvePhotoDiskPath(p, 'any'))
+          .filter((p): p is string => Boolean(p));
+        if (diskPaths.length > 0 && tryStartElectronNativeDrag(diskPaths)) {
+          e.preventDefault();
+          return;
+        }
+      }
       populateExternalDragData(e.dataTransfer, draggedPhotos);
 
       const ghost = document.createElement('div');

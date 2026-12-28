@@ -21,6 +21,15 @@ import {
   formatEditSummaryLabel,
   isPhotoEdited,
 } from '../utils/xmpSidecar';
+import {
+  isElectronEnvironment,
+  resolvePhotoDiskPath,
+  tryStartElectronNativeDrag,
+} from '../utils/nativeBridge';
+import {
+  getCachedTrueFullResPreview,
+  resolveTrueFullResPreview,
+} from '../utils/rawPreviewCache';
 import { ResizeHandle } from './ResizeHandle';
 import { TagAvatar } from './TagAvatar';
 
@@ -141,10 +150,25 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
     const [fsRevealLeft, setFsRevealLeft] = useState(false);
     const [fsRevealRight, setFsRevealRight] = useState(false);
     const [fsRevealBottom, setFsRevealBottom] = useState(false);
+    const [isZHeld, setIsZHeld] = useState(false);
+    const [trueFullResState, setTrueFullResState] = useState<{
+      photoId: string;
+      url: string;
+      width: number;
+      height: number;
+      source: string;
+    } | null>(null);
+    const [isDecodingTrueFullRes, setIsDecodingTrueFullRes] = useState(false);
 
     const dragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
     const panRafRef = useRef<number | null>(null);
     const pendingPanRef = useRef<{ x: number; y: number } | null>(null);
+    const cursorPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+    const zHoldRestoreRef = useRef<{
+      fitMode: LoupeFitMode;
+      zoom: number;
+      pan: { x: number; y: number };
+    } | null>(null);
 
     const showEdited = controlledShowEdited ?? internalShowEdited;
     const compareMode = controlledCompareMode ?? internalCompareMode;
@@ -209,6 +233,8 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
 
     // Reset zoom/pan/fitMode/compare split when switching to a different photo
     useEffect(() => {
+      zHoldRestoreRef.current = null;
+      setIsZHeld(false);
       setZoom((prev) => (prev === 1 ? prev : 1));
       setFitMode((prev) => (prev === 'fit' ? prev : 'fit'));
       setPan((prev) => (prev.x === 0 && prev.y === 0 ? prev : { x: 0, y: 0 }));
@@ -233,6 +259,63 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       }, 80);
       return () => window.clearTimeout(timer);
     }, [photo?.id, photo?.fullResUrl, photo?.thumbnailUrl]);
+
+    // True 100% native-resolution RAW preview loader (bounded LRU cache, zero downscaling)
+    useEffect(() => {
+      if (!photo) {
+        setTrueFullResState(null);
+        setIsDecodingTrueFullRes(false);
+        return;
+      }
+      const needsTrueFullRes =
+        fitMode === 'actual' || zoom > 1.05 || isFullscreen || isZHeld;
+      if (!needsTrueFullRes) {
+        setIsDecodingTrueFullRes(false);
+        return;
+      }
+      const isRaw =
+        photo.format === 'RAW' || photo.format === 'NEF' || photo.format === 'RAW+JPG';
+      if (!isRaw || photo.isSample) {
+        setIsDecodingTrueFullRes(false);
+        return;
+      }
+      const cached = getCachedTrueFullResPreview(photo);
+      if (cached) {
+        setTrueFullResState({
+          photoId: photo.id,
+          url: cached.objectUrl,
+          width: cached.width,
+          height: cached.height,
+          source: cached.source,
+        });
+        if (cached.width > 0 && cached.height > 0) {
+          setNaturalSize({ w: cached.width, h: cached.height });
+        }
+        setIsDecodingTrueFullRes(false);
+        return;
+      }
+
+      let cancelled = false;
+      setIsDecodingTrueFullRes(true);
+      void resolveTrueFullResPreview(photo).then((entry) => {
+        if (cancelled) return;
+        setIsDecodingTrueFullRes(false);
+        if (!entry) return;
+        setTrueFullResState({
+          photoId: photo.id,
+          url: entry.objectUrl,
+          width: entry.width,
+          height: entry.height,
+          source: entry.source,
+        });
+        if (entry.width > 0 && entry.height > 0) {
+          setNaturalSize({ w: entry.width, h: entry.height });
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }, [photo?.id, fitMode, zoom > 1.05, isFullscreen, isZHeld]);
 
     useEffect(() => {
       return () => {
@@ -302,13 +385,134 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       };
     }, [isDraggingCompare, updateCompareSplitFromClientX]);
 
-    // Keep latest zoom/pan in refs so native non-passive wheel listener stays fresh without rebinding
+    // Keep latest zoom/pan/dims in refs so native wheel & Hold-Z listeners stay fresh
     const zoomRef = useRef(zoom);
     zoomRef.current = zoom;
     const panRef = useRef(pan);
     panRef.current = pan;
     const fitModeRef = useRef(fitMode);
     fitModeRef.current = fitMode;
+    const dprVal = typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+    const fallbackDimsRef = parseDimensionsFallback(photo?.exif?.dimensions);
+    const activeDimsRef = useRef<{ w: number; h: number } | null>(naturalSize || fallbackDimsRef);
+    activeDimsRef.current = naturalSize || fallbackDimsRef;
+    const viewportSizeRef = useRef(viewportSize);
+    viewportSizeRef.current = viewportSize;
+    const rotRef = useRef(((photo?.rotation || 0) % 360 + 360) % 360);
+    rotRef.current = ((photo?.rotation || 0) % 360 + 360) % 360;
+
+    // Helper: compute displayed fit-scale factor relative to 1:1 DPR actual pixels
+    const getActualMinScale = () => {
+      const dims = activeDimsRef.current;
+      const vp = viewportSizeRef.current;
+      if (!dims || vp.w <= 0 || vp.h <= 0) return 0.15;
+      const isRot90 = rotRef.current === 90 || rotRef.current === 270;
+      const natW = (isRot90 ? dims.h : dims.w) / dprVal;
+      const natH = (isRot90 ? dims.w : dims.h) / dprVal;
+      if (natW <= 0 || natH <= 0) return 0.15;
+      const fitScale = Math.min(vp.w / natW, vp.h / natH);
+      return Math.min(1, Math.max(0.08, fitScale));
+    };
+
+    const clampPanForMode = (
+      nextPan: { x: number; y: number },
+      mode: LoupeFitMode,
+      nextZoom: number
+    ): { x: number; y: number } => {
+      const dims = activeDimsRef.current;
+      const vp = viewportSizeRef.current;
+      if (!dims || vp.w <= 0 || vp.h <= 0) return nextPan;
+      const isRot90 = rotRef.current === 90 || rotRef.current === 270;
+      const baseW = isRot90 ? dims.h : dims.w;
+      const baseH = isRot90 ? dims.w : dims.h;
+      if (baseW <= 0 || baseH <= 0) return nextPan;
+
+      let dispW = 0;
+      let dispH = 0;
+      if (mode === 'actual') {
+        dispW = (baseW / dprVal) * nextZoom;
+        dispH = (baseH / dprVal) * nextZoom;
+      } else if (mode === 'fill') {
+        const coverScale = Math.max(vp.w / baseW, vp.h / baseH);
+        dispW = baseW * coverScale * nextZoom;
+        dispH = baseH * coverScale * nextZoom;
+      } else {
+        const fitScale = Math.min(vp.w / baseW, vp.h / baseH);
+        dispW = baseW * fitScale * nextZoom;
+        dispH = baseH * fitScale * nextZoom;
+      }
+
+      const maxPanX = Math.max(0, (dispW - vp.w) / 2);
+      const maxPanY = Math.max(0, (dispH - vp.h) / 2);
+      return {
+        x: Math.max(-maxPanX, Math.min(maxPanX, nextPan.x)),
+        y: Math.max(-maxPanY, Math.min(maxPanY, nextPan.y)),
+      };
+    };
+
+    // Hold Z -> momentary 100% (1:1 Actual Size) sharpness check centered on mouse cursor
+    useEffect(() => {
+      if (!photo) return;
+      const isEditableTarget = (target: EventTarget | null) => {
+        if (!(target instanceof HTMLElement)) return false;
+        const tag = target.tagName;
+        return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+      };
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.repeat || e.ctrlKey || e.metaKey || e.altKey) return;
+        if (e.key.toLowerCase() !== 'z') return;
+        if (isEditableTarget(e.target)) return;
+        if (zHoldRestoreRef.current) return;
+
+        zHoldRestoreRef.current = {
+          fitMode: fitModeRef.current,
+          zoom: zoomRef.current,
+          pan: { ...panRef.current },
+        };
+
+        const vp = viewportSizeRef.current;
+        const dims = activeDimsRef.current;
+        const cur = cursorPosRef.current;
+        let nextPan = { x: 0, y: 0 };
+        if (dims && vp.w > 0 && vp.h > 0) {
+          const isRot90 = rotRef.current === 90 || rotRef.current === 270;
+          const natW = (isRot90 ? dims.h : dims.w) / dprVal;
+          const natH = (isRot90 ? dims.w : dims.h) / dprVal;
+          const fitScale = Math.min(vp.w / natW, vp.h / natH);
+          const ratio = fitScale > 0 ? 1 / fitScale : 2;
+          // Center the exact image point under the cursor inside the viewport
+          nextPan = { x: -cur.x * ratio, y: -cur.y * ratio };
+        }
+
+        setIsZHeld(true);
+        setFitMode('actual');
+        setZoom(1);
+        setPan(clampPanForMode(nextPan, 'actual', 1));
+      };
+
+      const restoreZHold = () => {
+        const snap = zHoldRestoreRef.current;
+        if (!snap) return;
+        zHoldRestoreRef.current = null;
+        setIsZHeld(false);
+        setFitMode(snap.fitMode);
+        setZoom(snap.zoom);
+        setPan(snap.pan);
+      };
+
+      const onKeyUp = (e: KeyboardEvent) => {
+        if (e.key.toLowerCase() === 'z') restoreZHold();
+      };
+
+      window.addEventListener('keydown', onKeyDown);
+      window.addEventListener('keyup', onKeyUp);
+      window.addEventListener('blur', restoreZHold);
+      return () => {
+        window.removeEventListener('keydown', onKeyDown);
+        window.removeEventListener('keyup', onKeyUp);
+        window.removeEventListener('blur', restoreZHold);
+      };
+    }, [photo?.id, dprVal]);
 
     useEffect(() => {
       const el = viewportRef.current;
@@ -319,23 +523,47 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         const cursorX = e.clientX - (rect.left + rect.width / 2);
         const cursorY = e.clientY - (rect.top + rect.height / 2);
 
+        const curMode = fitModeRef.current;
         const curZoom = zoomRef.current;
         const curPan = panRef.current;
         const factor = e.deltaY < 0 ? 1.22 : 1 / 1.22;
+
+        if (curMode === 'actual') {
+          const minActual = getActualMinScale();
+          const nextZoom = Math.min(8, Math.max(minActual, Number((curZoom * factor).toFixed(3))));
+          // Snap cleanly back to Fit mode once zooming out reaches viewport fit scale
+          if (e.deltaY > 0 && nextZoom <= minActual + 0.015) {
+            setFitMode('fit');
+            setZoom(1);
+            setPan({ x: 0, y: 0 });
+            return;
+          }
+          const scaleRatio = nextZoom / curZoom;
+          const rawPan = {
+            x: cursorX - (cursorX - curPan.x) * scaleRatio,
+            y: cursorY - (cursorY - curPan.y) * scaleRatio,
+          };
+          setZoom(nextZoom);
+          setPan(clampPanForMode(rawPan, 'actual', nextZoom));
+          return;
+        }
+
         const nextZoom = Math.min(8, Math.max(1, Number((curZoom * factor).toFixed(2))));
 
-        if (nextZoom === 1 && fitModeRef.current === 'fit') {
+        if (nextZoom === 1 && curMode === 'fit') {
           setZoom(1);
           setPan({ x: 0, y: 0 });
           return;
         }
 
         const scaleRatio = nextZoom / curZoom;
-        const nextPanX = cursorX - (cursorX - curPan.x) * scaleRatio;
-        const nextPanY = cursorY - (cursorY - curPan.y) * scaleRatio;
+        const rawPan = {
+          x: cursorX - (cursorX - curPan.x) * scaleRatio,
+          y: cursorY - (cursorY - curPan.y) * scaleRatio,
+        };
 
         setZoom(nextZoom);
-        setPan({ x: nextPanX, y: nextPanY });
+        setPan(clampPanForMode(rawPan, curMode, nextZoom));
       };
       el.addEventListener('wheel', onNativeWheel, { passive: false });
       return () => el.removeEventListener('wheel', onNativeWheel);
@@ -393,26 +621,36 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
     };
 
     const handleViewportMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-      // Edge-hover reveal when in frameless fullscreen mode
-      if (isFullscreen && viewportRef.current) {
+      if (viewportRef.current) {
         const rect = viewportRef.current.getBoundingClientRect();
-        const lx = e.clientX - rect.left;
-        const ly = e.clientY - rect.top;
-        const nearLeft = lx < 96;
-        const nearRight = rect.width - lx < 96;
-        const nearBottom = rect.height - ly < 120;
-        if (nearLeft !== fsRevealLeft) setFsRevealLeft(nearLeft);
-        if (nearRight !== fsRevealRight) setFsRevealRight(nearRight);
-        if (nearBottom !== fsRevealBottom) setFsRevealBottom(nearBottom);
+        cursorPosRef.current = {
+          x: e.clientX - (rect.left + rect.width / 2),
+          y: e.clientY - (rect.top + rect.height / 2),
+        };
+        // Edge-hover reveal when in frameless fullscreen mode
+        if (isFullscreen) {
+          const lx = e.clientX - rect.left;
+          const ly = e.clientY - rect.top;
+          const nearLeft = lx < 96;
+          const nearRight = rect.width - lx < 96;
+          const nearBottom = rect.height - ly < 120;
+          if (nearLeft !== fsRevealLeft) setFsRevealLeft(nearLeft);
+          if (nearRight !== fsRevealRight) setFsRevealRight(nearRight);
+          if (nearBottom !== fsRevealBottom) setFsRevealBottom(nearBottom);
+        }
       }
 
       if (!isDragging) return;
       const dx = e.clientX - dragStartRef.current.x;
       const dy = e.clientY - dragStartRef.current.y;
-      pendingPanRef.current = {
-        x: dragStartRef.current.panX + dx,
-        y: dragStartRef.current.panY + dy,
-      };
+      pendingPanRef.current = clampPanForMode(
+        {
+          x: dragStartRef.current.panX + dx,
+          y: dragStartRef.current.panY + dy,
+        },
+        fitModeRef.current,
+        zoomRef.current
+      );
       if (panRafRef.current === null) {
         panRafRef.current = window.requestAnimationFrame(() => {
           panRafRef.current = null;
@@ -475,14 +713,30 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       },
       onSetFitMode: handleSetFitMode,
       onZoomIn: () => {
-        setFitMode('fit');
+        if (fitMode === 'actual') {
+          setZoom((z) => Math.min(8, Number((z * 1.5).toFixed(2))));
+          return;
+        }
         setZoom((z) => Math.min(8, Number((z * 1.5).toFixed(2))));
       },
       onZoomOut: () => {
-        setFitMode('fit');
+        if (fitMode === 'actual') {
+          const minActual = getActualMinScale();
+          const next = Number((zoom / 1.5).toFixed(3));
+          if (next <= minActual + 0.015) {
+            setFitMode('fit');
+            setZoom(1);
+            setPan({ x: 0, y: 0 });
+          } else {
+            setZoom(Math.max(minActual, next));
+            setPan((p) => clampPanForMode(p, 'actual', Math.max(minActual, next)));
+          }
+          return;
+        }
         setZoom((z) => {
           const next = Math.max(1, Number((z / 1.5).toFixed(2)));
           if (next <= 1) setPan({ x: 0, y: 0 });
+          else setPan((p) => clampPanForMode(p, fitMode, next));
           return next;
         });
       },
@@ -497,9 +751,15 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       Boolean(photo.fullResUrl) &&
       (zoom > 1 ||
         fitMode === 'actual' ||
+        isZHeld ||
         fullResSettledPhotoId === photo.id ||
         decodedLoupeUrlCache.has(photo.fullResUrl!));
+    const upgradedTrueUrl =
+      trueFullResState && trueFullResState.photoId === photo.id
+        ? trueFullResState.url
+        : null;
     const originalSrc =
+      upgradedTrueUrl ||
       (canUseFullRes ? photo.fullResUrl : photo.thumbnailUrl) ||
       photo.fullResUrl ||
       photo.thumbnailUrl;
@@ -531,8 +791,18 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         style.maxWidth = 'none';
         style.maxHeight = 'none';
       } else if (fitMode === 'fill' && viewportSize.w > 0 && viewportSize.h > 0) {
-        style.width = `${Math.ceil(isRot90 ? viewportSize.h : viewportSize.w)}px`;
-        style.height = `${Math.ceil(isRot90 ? viewportSize.w : viewportSize.h)}px`;
+        if (actualDims && actualDims.w > 0 && actualDims.h > 0) {
+          const dispNatW = isRot90 ? actualDims.h : actualDims.w;
+          const dispNatH = isRot90 ? actualDims.w : actualDims.h;
+          const coverScale = Math.max(viewportSize.w / dispNatW, viewportSize.h / dispNatH);
+          const unrotW = Math.ceil(actualDims.w * coverScale);
+          const unrotH = Math.ceil(actualDims.h * coverScale);
+          style.width = `${unrotW}px`;
+          style.height = `${unrotH}px`;
+        } else {
+          style.width = `${Math.ceil(isRot90 ? viewportSize.h : viewportSize.w)}px`;
+          style.height = `${Math.ceil(isRot90 ? viewportSize.w : viewportSize.h)}px`;
+        }
         style.maxWidth = 'none';
         style.maxHeight = 'none';
       }
@@ -542,19 +812,26 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
 
     const imageClassName =
       fitMode === 'fill'
-        ? 'w-full h-full object-cover max-w-none max-h-none shrink-0 pointer-events-none select-none'
+        ? 'max-w-none max-h-none shrink-0 pointer-events-none select-none'
         : fitMode === 'actual'
           ? 'object-none max-w-none max-h-none shrink-0 pointer-events-none select-none'
           : 'max-w-full max-h-full w-auto h-auto object-contain pointer-events-none select-none rounded-xs';
 
-    const fitBadgeLabel =
-      fitMode === 'fill'
-        ? 'Fill'
-        : fitMode === 'actual'
-          ? `1:1 (${Math.round(dpr * 100)}% DPR)`
-          : zoom > 1
-            ? `${Math.round(zoom * 100)}%`
-            : null;
+    const fitBadgeLabel = isDecodingTrueFullRes
+      ? 'Decoding 100% RAW…'
+      : isZHeld
+        ? trueFullResState?.photoId === photo.id && trueFullResState.source === 'libraw-wasm'
+          ? '100% RAW Hold Z'
+          : '100% Hold Z'
+        : fitMode === 'fill'
+          ? 'Fill'
+          : fitMode === 'actual'
+            ? zoom === 1
+              ? `1:1 (${Math.round(dpr * 100)}% DPR)`
+              : `${Math.round(zoom * 100)}%`
+            : zoom > 1
+              ? `${Math.round(zoom * 100)}%`
+              : null;
 
     const filmstripContent = (isFsOverlay: boolean) => (
       <div
@@ -897,6 +1174,14 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
           onMouseUp={handleMouseUp}
           onMouseLeave={handleViewportMouseLeave}
           onDoubleClick={handleDoubleClick}
+          draggable={isElectronEnvironment() && !canPan && !activeCompare && Boolean(resolvePhotoDiskPath(photo))}
+          onDragStart={(e) => {
+            if (!isElectronEnvironment() || canPan || activeCompare) return;
+            const diskPath = resolvePhotoDiskPath(photo, 'jpg') || resolvePhotoDiskPath(photo, 'any');
+            if (diskPath && tryStartElectronNativeDrag([diskPath])) {
+              e.preventDefault();
+            }
+          }}
           onContextMenu={(e) => {
             if (onPhotoContextMenu) {
               e.preventDefault();

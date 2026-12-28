@@ -165,7 +165,6 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
   const [tagSortDir, setTagSortDir] = useState<TagSortDir>('asc');
   const [copyMenuOpen, setCopyMenuOpen] = useState(false);
   const [ratingsExpanded, setRatingsExpanded] = useState(true);
-  const [ratingCompareMode, setRatingCompareMode] = useState<'gte' | 'eq'>('gte');
   const [exifExpanded, setExifExpanded] = useState(false);
   const [activeExifTab, setActiveExifTab] = useState<ExifFacetKey>('camera');
 
@@ -604,83 +603,88 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
       {onChangeRatingFilter && (
         <div
           data-testid="quick-views-ratings"
-          className="px-3 py-2 border-b border-neutral-800/70 shrink-0 space-y-1.5"
+          className="px-3 py-2 border-b border-neutral-800/70 shrink-0"
         >
           <div className="flex items-center justify-between gap-1.5">
             <button
               type="button"
               onClick={() => setRatingsExpanded((e) => !e)}
-              className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-neutral-500 hover:text-neutral-200 cursor-pointer"
+              aria-expanded={ratingsExpanded}
+              className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-neutral-500 hover:text-neutral-200 cursor-pointer st-seg-btn"
             >
-              {ratingsExpanded ? (
-                <ChevronDown className="w-3 h-3 shrink-0" />
-              ) : (
-                <ChevronRight className="w-3 h-3 shrink-0" />
-              )}
+              <ChevronRight
+                data-open={ratingsExpanded ? 'true' : 'false'}
+                className="w-3 h-3 shrink-0 st-chevron"
+              />
               <Star className="w-3 h-3 text-neutral-400 shrink-0" />
               <span>Ratings</span>
               {ratingFilter && (
                 <span className="w-1.5 h-1.5 rounded-full bg-white/80 shrink-0" />
               )}
             </button>
-            <button
-              type="button"
-              data-testid="rating-compare-mode-toggle"
-              onClick={() => {
-                const nextMode = ratingCompareMode === 'gte' ? 'eq' : 'gte';
-                setRatingCompareMode(nextMode);
-                if (ratingFilter && ratingFilter !== 'unrated') {
-                  onChangeRatingFilter({ stars: ratingFilter.stars, mode: nextMode });
-                }
-              }}
-              title={
-                ratingCompareMode === 'gte'
-                  ? 'Showing ≥ N stars (click for exact =)'
-                  : 'Showing exact = N stars (click for ≥)'
-              }
-              className="px-1.5 py-0.5 rounded bg-[#141518] hover:bg-neutral-800 border border-neutral-800 font-mono text-[10px] text-neutral-300 cursor-pointer"
-            >
-              {ratingCompareMode === 'gte' ? '≥' : '='}
-            </button>
+            <span className="text-[9.5px] font-mono text-neutral-500">
+              {ratingFilter === 'unrated'
+                ? 'Unrated'
+                : ratingFilter
+                  ? `${ratingFilter.stars}★${ratingFilter.mode === 'gte' ? '+' : ''}`
+                  : 'Click: = / + / off'}
+            </span>
           </div>
 
-          {ratingsExpanded && (
-            <div className="flex items-center gap-1">
+          <div className="st-collapse" data-open={ratingsExpanded ? 'true' : 'false'}>
+            <div className="st-collapse-inner">
+            <div className="flex items-center gap-1 pt-1.5">
               {[1, 2, 3, 4, 5].map((stars) => {
-                const isActive =
+                const activeMode =
                   ratingFilter !== null &&
                   ratingFilter !== 'unrated' &&
-                  ratingFilter.stars === stars;
-                const count =
-                  ratingCompareMode === 'gte'
-                    ? ratingCounts.atLeast[stars] || 0
-                    : ratingCounts.exact[stars] || 0;
+                  ratingFilter.stars === stars
+                    ? ratingFilter.mode
+                    : null;
+                const exactCount = ratingCounts.exact[stars] || 0;
+                const gteCount = ratingCounts.atLeast[stars] || 0;
                 return (
                   <button
                     key={`rate_${stars}`}
                     type="button"
                     data-testid={`quick-view-rating-${stars}`}
+                    data-mode={activeMode || 'off'}
                     onClick={() => {
-                      if (isActive) {
-                        onChangeRatingFilter(null);
-                      } else {
-                        onSelectFilterMode('all');
-                        onChangeRatingFilter({ stars, mode: ratingCompareMode });
-                      }
+                      const next =
+                        !ratingFilter || ratingFilter === 'unrated' || ratingFilter.stars !== stars
+                          ? { stars, mode: 'eq' as const }
+                          : ratingFilter.mode === 'eq'
+                            ? { stars, mode: 'gte' as const }
+                            : null;
+                      if (next) onSelectFilterMode('all');
+                      onChangeRatingFilter(next);
                     }}
-                    title={`${ratingCompareMode === 'gte' ? '≥ ' : '= '}${stars} star${stars > 1 ? 's' : ''} (${count} photos)`}
+                    title={
+                      activeMode === 'eq'
+                        ? `Exact ${stars}★ (${exactCount} photos) — click again for ${stars}★+`
+                        : activeMode === 'gte'
+                          ? `${stars}★ or higher (${gteCount} photos) — click again to clear`
+                          : `Click for exact ${stars}★ (${exactCount}) · twice for ${stars}★+ (${gteCount})`
+                    }
                     className={`flex-1 min-w-0 h-6 rounded-md border text-[10px] font-mono tabular-nums flex items-center justify-center gap-0.5 transition-colors cursor-pointer ${
-                      isActive
-                        ? 'bg-white/15 border-white/45 text-white font-semibold'
-                        : 'bg-[#141518] border-neutral-800 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100'
+                      activeMode === 'gte'
+                        ? 'bg-[var(--st-accent)]/20 border-[var(--st-accent)]/70 text-[var(--st-accent-text)] font-semibold'
+                        : activeMode === 'eq'
+                          ? 'bg-white/15 border-white/45 text-white font-semibold'
+                          : 'bg-[#141518] border-neutral-800 text-neutral-400 hover:bg-neutral-800 hover:text-neutral-100'
                     }`}
                   >
                     <span>{stars}</span>
                     <Star
                       className={`w-2.5 h-2.5 shrink-0 ${
-                        isActive ? 'text-white fill-white' : 'text-neutral-500'
+                        activeMode === 'gte'
+                          ? 'text-[var(--st-accent)] fill-[var(--st-accent)]'
+                          : activeMode === 'eq'
+                            ? 'text-white fill-white'
+                            : 'text-neutral-500'
                       }`}
                     />
+                    {activeMode === 'gte' && <span className="text-[9px] leading-none">+</span>}
                   </button>
                 );
               })}
@@ -705,7 +709,8 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
                 None
               </button>
             </div>
-          )}
+            </div>
+          </div>
         </div>
       )}
 
@@ -713,19 +718,19 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
       {onChangeExifFacetFilter && (
         <div
           data-testid="quick-views-camera-exif"
-          className="px-3 py-2 border-b border-neutral-800/70 shrink-0 space-y-1.5"
+          className="px-3 py-2 border-b border-neutral-800/70 shrink-0"
         >
           <button
             type="button"
             onClick={() => setExifExpanded((e) => !e)}
-            className="w-full flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-neutral-500 hover:text-neutral-200 cursor-pointer"
+            aria-expanded={exifExpanded}
+            className="w-full flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-neutral-500 hover:text-neutral-200 cursor-pointer st-seg-btn"
           >
             <span className="flex items-center gap-1.5 min-w-0">
-              {exifExpanded ? (
-                <ChevronDown className="w-3 h-3 shrink-0" />
-              ) : (
-                <ChevronRight className="w-3 h-3 shrink-0" />
-              )}
+              <ChevronRight
+                data-open={exifExpanded ? 'true' : 'false'}
+                className="w-3 h-3 shrink-0 st-chevron"
+              />
               <Camera className="w-3 h-3 text-neutral-400 shrink-0" />
               <span className="truncate">Camera &amp; EXIF</span>
             </span>
@@ -734,8 +739,9 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
             )}
           </button>
 
-          {exifExpanded && (
-            <div className="space-y-1.5">
+          <div className="st-collapse" data-open={exifExpanded ? 'true' : 'false'}>
+            <div className="st-collapse-inner">
+            <div className="space-y-1.5 pt-1.5">
               <div
                 role="tablist"
                 aria-label="Camera and exposure facets"
@@ -817,7 +823,8 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
                 </div>
               )}
             </div>
-          )}
+            </div>
+          </div>
         </div>
       )}
 

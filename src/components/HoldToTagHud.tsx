@@ -130,7 +130,7 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
           onCancelFrozen();
         }
       }}
-      className={`fixed inset-0 z-40 flex items-center justify-center ${
+      className={`fixed inset-0 z-[160] flex items-center justify-center ${
         frozen ? 'pointer-events-auto bg-black/50' : 'pointer-events-none'
       }`}
     >

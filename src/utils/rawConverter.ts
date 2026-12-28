@@ -32,21 +32,16 @@ async function getLibRawClass(): Promise<any> {
   if (libRawLoadPromise) return libRawLoadPromise;
 
   libRawLoadPromise = (async () => {
-    const urls = [
-      'https://esm.sh/libraw-wasm@1.0.2',
-      'https://cdn.jsdelivr.net/npm/libraw-wasm@1.0.2/+esm',
-    ];
-    for (const url of urls) {
-      try {
-        const mod = await import(/* @vite-ignore */ url);
-        cachedLibRawClass = mod.default || mod.LibRaw || mod;
-        return cachedLibRawClass;
-      } catch {
-        // Try next CDN fallback
-      }
+    try {
+      const mod: any = await import('libraw-wasm');
+      cachedLibRawClass = mod.default || mod.LibRaw || mod;
+      return cachedLibRawClass;
+    } catch (err) {
+      libRawLoadPromise = null;
+      throw new Error(
+        `Could not initialize local RAW sensor decoder: ${err instanceof Error ? err.message : 'unavailable'}`
+      );
     }
-    libRawLoadPromise = null;
-    throw new Error('Could not load RAW sensor decoder (offline or blocked CDN).');
   })();
 
   return libRawLoadPromise;
@@ -320,6 +315,75 @@ async function decodeFullRawSensor(
 
     const blob = await encodeRgbToJpeg(width, height, rgbData, jpegQuality);
     return { blob, dims: `${width}×${height}`, method: 'RAW Sensor' };
+  });
+}
+
+/**
+ * Decodes a Camera RAW byte buffer via local LibRaw WASM at 100% native sensor dimensions
+ * with zero downscaling (used as seamless fallback when embedded JPEG preview is smaller
+ * than sensor resolution or missing).
+ */
+export async function decodeFullRawSensorToBlob(
+  uint8Data: Uint8Array,
+  userQual = 3,
+  jpegQuality = 0.98
+): Promise<{ blob: Blob; width: number; height: number; method: string }> {
+  return runInWasmMutex(async () => {
+    const LibRaw = await getLibRawClass();
+    const rawProcessor = new LibRaw();
+
+    await rawProcessor.open(uint8Data, {
+      useCameraWb: true,
+      outputColor: 1,
+      outputBps: 8,
+      noAutoBright: true,
+      userQual,
+    });
+
+    let meta: any = {};
+    if (typeof rawProcessor.metadata === 'function') {
+      try {
+        meta = await rawProcessor.metadata();
+      } catch {
+        // Optional metadata
+      }
+    }
+
+    const imgResult = await rawProcessor.imageData();
+    const rgbData: Uint8Array =
+      imgResult instanceof Uint8Array
+        ? imgResult
+        : imgResult?.data || new Uint8Array(imgResult?.buffer || 0);
+
+    let width = Math.floor(
+      Number(
+        imgResult?.width ||
+          imgResult?.sizes?.width ||
+          meta?.width ||
+          meta?.sizes?.width ||
+          0
+      )
+    );
+    let height = Math.floor(
+      Number(
+        imgResult?.height ||
+          imgResult?.sizes?.height ||
+          meta?.height ||
+          meta?.sizes?.height ||
+          0
+      )
+    );
+
+    const totalPixels = Math.floor(rgbData.length / 3);
+    if (width > 0 && !height) height = Math.floor(totalPixels / width);
+    if (height > 0 && !width) width = Math.floor(totalPixels / height);
+
+    if (!width || !height) {
+      throw new Error('Invalid decoded RAW dimensions');
+    }
+
+    const blob = await encodeRgbToJpeg(width, height, rgbData, jpegQuality);
+    return { blob, width, height, method: 'libraw-wasm' };
   });
 }
 

@@ -280,3 +280,152 @@ export const EXIF_SUB_SORT_KEYS: Array<{
   { key: 'shutterSpeed', label: 'Shutter Speed', shortLabel: '1/s', ascHint: 'Fast → Slow', descHint: 'Slow → Fast' },
   { key: 'aperture', label: 'Aperture (f/)', shortLabel: 'f/', ascHint: 'Wide → Narrow', descHint: 'Narrow → Wide' },
 ];
+
+/**
+ * 3-state rating filter click cycle on a star button (1..5):
+ *   1st click -> exact match (`eq`, X★)
+ *   2nd click -> minimum match (`gte`, X★+)
+ *   3rd click -> clear (`null`)
+ */
+export function cycleRatingFilter(
+  current: RatingFilter,
+  stars: number
+): RatingFilter {
+  const clamped = Math.max(1, Math.min(5, Math.round(stars)));
+  if (!current || current === 'unrated' || current.stars !== clamped) {
+    return { stars: clamped, mode: 'eq' };
+  }
+  if (current.mode === 'eq') {
+    return { stars: clamped, mode: 'gte' };
+  }
+  return null;
+}
+
+/**
+ * Resolves a left/right pair of photo IDs for Side-by-Side Compare View.
+ * - 2+ selected -> first two selected photos (in visible order)
+ * - 1 selected -> selected photo + next visible photo (wrapping around or previous if last)
+ * - 0 selected -> first two visible photos
+ */
+export function resolveComparePair(
+  visibleIds: string[],
+  selectedIds: string[],
+  focusedId?: string | null
+): { leftId: string | null; rightId: string | null } {
+  if (visibleIds.length === 0) return { leftId: null, rightId: null };
+  const visibleSet = new Set(visibleIds);
+  const selectedSet = new Set(selectedIds);
+  const orderedSelected = visibleIds.filter((id) => selectedSet.has(id));
+  if (orderedSelected.length >= 2) {
+    return { leftId: orderedSelected[0], rightId: orderedSelected[1] };
+  }
+  const anchorId =
+    orderedSelected[0] ||
+    (focusedId && visibleSet.has(focusedId) ? focusedId : visibleIds[0]);
+  if (visibleIds.length === 1) {
+    return { leftId: anchorId, rightId: anchorId };
+  }
+  const idx = visibleIds.indexOf(anchorId);
+  const rightIdx = idx >= 0 && idx + 1 < visibleIds.length ? idx + 1 : Math.max(0, idx - 1);
+  return { leftId: anchorId, rightId: visibleIds[rightIdx] || anchorId };
+}
+
+export type CompareDisplayMode = 'side-by-side' | 'overlay';
+export type CompareOrientation = 'horizontal' | 'vertical';
+export type CompareSlotCount = 2 | 3 | 4;
+
+export interface ComparePaneTransform {
+  zoom: number;
+  pan: { x: number; y: number };
+}
+
+/**
+ * Restricts Overlay Slider mode strictly to 2-photo mode.
+ * When 3 or 4 slots are active, always returns 'side-by-side'.
+ */
+export function sanitizeCompareDisplayMode(
+  mode: CompareDisplayMode,
+  slotCount: CompareSlotCount
+): CompareDisplayMode {
+  return slotCount === 2 ? mode : 'side-by-side';
+}
+
+/**
+ * Fills up to `slotCount` photo IDs for Multi-Slot Compare Mode while preserving existing
+ * slot selections whenever possible and picking distinct subsequent catalog photos for new slots.
+ */
+export function resolveCompareSlotIds(
+  visibleIds: string[],
+  existingSlotIds: Array<string | null>,
+  slotCount: CompareSlotCount
+): Array<string | null> {
+  if (visibleIds.length === 0) {
+    return Array.from({ length: slotCount }, () => null);
+  }
+  const visibleSet = new Set(visibleIds);
+  const result: Array<string | null> = [];
+  const used = new Set<string>();
+
+  for (let i = 0; i < slotCount; i++) {
+    const existing = existingSlotIds[i];
+    if (existing && visibleSet.has(existing)) {
+      result.push(existing);
+      used.add(existing);
+    } else {
+      result.push(null);
+    }
+  }
+
+  // Fill empty slots with unused visible photos following the last populated photo
+  const lastFilled = [...result].reverse().find((id) => id !== null);
+  let searchStart = lastFilled ? visibleIds.indexOf(lastFilled) + 1 : 0;
+  for (let i = 0; i < slotCount; i++) {
+    if (result[i] !== null) continue;
+    let picked: string | null = null;
+    for (let step = 0; step < visibleIds.length; step++) {
+      const candidate = visibleIds[(searchStart + step) % visibleIds.length];
+      if (!used.has(candidate)) {
+        picked = candidate;
+        searchStart = (searchStart + step + 1) % visibleIds.length;
+        break;
+      }
+    }
+    result[i] = picked || visibleIds[i % visibleIds.length];
+    if (result[i]) used.add(result[i]!);
+  }
+
+  return result;
+}
+
+/**
+ * Applies a pan or zoom update to either a single slot (`sync === false` or `ctrlOverride === true`)
+ * or all slots preserving each slot's relative alignment offset (`sync === true` and `!ctrlOverride`).
+ */
+export function applyCompareTransformDelta(
+  transforms: ComparePaneTransform[],
+  sourceSlotIndex: number,
+  nextSource: ComparePaneTransform,
+  sync: boolean,
+  ctrlOverride: boolean
+): ComparePaneTransform[] {
+  const prevSource = transforms[sourceSlotIndex] || { zoom: 1, pan: { x: 0, y: 0 } };
+  if (!sync || ctrlOverride) {
+    return transforms.map((tf, i) => (i === sourceSlotIndex ? nextSource : tf));
+  }
+  const zoomRatio = prevSource.zoom > 0 ? nextSource.zoom / prevSource.zoom : 1;
+  const dx = nextSource.pan.x - prevSource.pan.x;
+  const dy = nextSource.pan.y - prevSource.pan.y;
+
+  return transforms.map((tf, i) => {
+    if (i === sourceSlotIndex) return nextSource;
+    const nextZoom = Math.min(8, Math.max(1, Number((tf.zoom * zoomRatio).toFixed(3))));
+    return {
+      zoom: nextZoom,
+      pan: {
+        x: tf.pan.x + dx,
+        y: tf.pan.y + dy,
+      },
+    };
+  });
+}
+

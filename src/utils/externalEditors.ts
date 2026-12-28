@@ -1,6 +1,6 @@
 import { ExternalEditorConfig, ExternalEditorId, PhotoAsset } from '../types/studio';
 import { getExeNativeBridgePort, isNativeBridgeAlive } from './folderOpener';
-import { getLumiNative } from './nativeBridge';
+import { getLumiNative, resolvePhotoDiskPath } from './nativeBridge';
 
 function getNativeBridgeBaseUrl(): string | null {
   const port = getExeNativeBridgePort();
@@ -330,12 +330,12 @@ export async function launchExternalEditor(
       };
     }
     const diskPaths = photos
-      .map((p) => (p.nefFile as any)?.path || (p.jpgFile as any)?.path || '')
+      .map((p) => resolvePhotoDiskPath(p, 'any'))
       .filter((p): p is string => typeof p === 'string' && p.length > 0);
     if (diskPaths.length === 0) {
       return {
         ok: false,
-        message: 'No on-disk file paths are attached to the selected photo(s).',
+        message: 'No on-disk file paths are attached to the selected photo(s). Re-import them inside LumiRaw desktop.',
       };
     }
     try {

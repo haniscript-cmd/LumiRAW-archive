@@ -835,8 +835,11 @@ const RawConverterModalImpl: React.FC<RawConverterModalProps> = ({
     const label = progressStats?.folderLabel || activeDirHandle?.name || 'Converted_JPEGs';
     const openedNative = await tryOpenNativeFolderInExe(label);
     if (!openedNative) {
+      const isElectron = Boolean(typeof window !== 'undefined' && window.lumiNative?.isElectron);
       setNativeFolderNotice(
-        `Saved to ${label}. Direct folder opening works inside the desktop .EXE app.`
+        isElectron
+          ? `Could not locate "${label}" on disk. Choose an output folder first.`
+          : `Saved to ${label}. Direct folder opening works inside the desktop .EXE app.`
       );
       window.setTimeout(() => setNativeFolderNotice(null), 4500);
     }

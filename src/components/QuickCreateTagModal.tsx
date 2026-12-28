@@ -57,7 +57,7 @@ const QuickCreateTagModalImpl: React.FC<QuickCreateTagModalProps> = ({
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
-      className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4 select-none"
+      className="fixed inset-0 z-[170] bg-black/70 flex items-center justify-center p-4 select-none"
     >
       <form
         onSubmit={handleSubmit}

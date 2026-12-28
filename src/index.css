@@ -443,3 +443,114 @@
 :root[data-theme-custom="true"][data-theme-mode="light"] input[type="range"].accent-sky-500::-moz-range-thumb {
   background: #0284C7;
 }
+
+/* ============================================================================
+   Lightweight GPU-Accelerated UI Motion System (150ms-200ms)
+   Uses ONLY transform, opacity, and CSS grid-template-rows (never JS height).
+   Strictly excluded from VirtualPhotoGrid cards to preserve 60fps scrolling.
+   ============================================================================ */
+
+:root {
+  --st-ease-crisp: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --st-dur-fast: 150ms;
+  --st-dur-med: 190ms;
+}
+
+/* Collapsible card & sidebar group reveal via grid-template-rows: 0fr -> 1fr */
+.st-collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    grid-template-rows var(--st-dur-med) var(--st-ease-crisp),
+    opacity var(--st-dur-fast) var(--st-ease-crisp);
+}
+
+.st-collapse[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.st-collapse-inner {
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Crisp GPU-composited modal, backdrop, and dropdown entrance animations */
+@keyframes stModalEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes stBackdropEnter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes stDropdownEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.st-modal-enter {
+  animation: stModalEnter var(--st-dur-med) var(--st-ease-crisp) both;
+}
+
+.st-backdrop-enter {
+  animation: stBackdropEnter var(--st-dur-fast) var(--st-ease-crisp) both;
+}
+
+.st-dropdown-enter {
+  animation: stDropdownEnter var(--st-dur-fast) var(--st-ease-crisp) both;
+}
+
+/* Smooth chevron rotation */
+.st-chevron {
+  transition: transform var(--st-dur-fast) var(--st-ease-crisp);
+}
+
+.st-chevron[data-open="true"] {
+  transform: rotate(90deg);
+}
+
+/* Smooth tab & segmented control transitions */
+.st-seg-btn {
+  transition:
+    background-color var(--st-dur-fast) var(--st-ease-crisp),
+    color var(--st-dur-fast) var(--st-ease-crisp),
+    border-color var(--st-dur-fast) var(--st-ease-crisp),
+    opacity var(--st-dur-fast) var(--st-ease-crisp);
+}
+
+/* Respect user reduced-motion preferences globally */
+@media (prefers-reduced-motion: reduce) {
+  .st-collapse,
+  .st-chevron,
+  .st-seg-btn {
+    transition: none !important;
+  }
+  .st-modal-enter,
+  .st-backdrop-enter,
+  .st-dropdown-enter {
+    animation: none !important;
+  }
+}
+

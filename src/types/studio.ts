@@ -90,6 +90,14 @@ export interface PhotoAsset {
   format: FileFormatType;
   nefFile?: File;
   jpgFile?: File;
+  /** Real absolute on-disk file path (populated in Electron desktop app) */
+  filePath?: string;
+  /** Real absolute on-disk RAW file path (populated in Electron desktop app) */
+  nefPath?: string;
+  /** Real absolute on-disk JPEG file path (populated in Electron desktop app) */
+  jpgPath?: string;
+  /** Real absolute on-disk rendered edit path (populated in Electron desktop app) */
+  editedPath?: string;
   nefHandle?: any; // FileSystemFileHandle
   jpgHandle?: any; // FileSystemFileHandle
   thumbBlob?: Blob;
@@ -161,7 +169,7 @@ export interface ContactSheetCellCrop {
 
 export type FilterMode = 'all' | 'untagged' | 'tagged' | 'edited' | 'rejected';
 export type FormatFilter = 'ALL' | 'RAW' | 'NEF' | 'JPG' | 'RAW+JPG';
-export type ViewMode = 'grid' | 'loupe' | 'split';
+export type ViewMode = 'grid' | 'loupe' | 'split' | 'compare';
 export type LoupeFitMode = 'fit' | 'fill' | 'actual';
 export type GridDisplayMode = 'grid' | 'justified' | 'list';
 export type GridSortBy =
@@ -224,6 +232,19 @@ export interface GridPreset {
 
 export type FitMode = 'contain' | 'cover';
 export type FilenameOverlayStyle = 'outline' | 'blur';
+export type WatermarkPosition = 'center' | 'bottom-right' | 'bottom-left' | 'tiled';
+
+export interface ContactSheetWatermarkConfig {
+  enabled: boolean;
+  text: string;
+  outline: boolean;
+  fontFamily: string;
+  /** Opacity percentage (5..100) */
+  opacity: number;
+  position: WatermarkPosition;
+  /** Proportional size multiplier (0.5..2.0, default 1.0) */
+  sizeScale: number;
+}
 
 export interface ExportResolutionStep {
   id: string;
@@ -304,6 +325,13 @@ export interface OrganizerFileTask {
 export interface StudioProject {
   id: string;
   name: string;
+  description?: string;
+  color?: string;
+  icon?: string;
+  saveDir?: string;
+  projectFilePath?: string;
+  lastSavedAt?: number;
+  isDirty?: boolean;
   folderName: string;
   dirHandle?: any | null;
   /** Manageable list of input sources (folders, file batches, or sample catalog) */
@@ -320,6 +348,52 @@ export interface StudioProject {
   focusedPhotoId: string | null;
   createdAt: number;
   updatedAt: number;
+}
+
+export interface LumiRawProjectFile {
+  format: 'lumiraw-project';
+  version: 1;
+  savedAt: string;
+  project: {
+    id: string;
+    name: string;
+    description?: string;
+    color?: string;
+    icon?: string;
+    saveDir?: string;
+    folderName: string;
+    createdAt: number;
+    updatedAt: number;
+    thumbnailSize?: number;
+    filterMode?: FilterMode;
+    excludedCategoryIds?: string[];
+  };
+  sources: Array<{
+    id: string;
+    name: string;
+    kind: 'folder' | 'files' | 'sample';
+    enabled: boolean;
+    photoCount: number;
+    addedAt: number;
+    relativePath?: string;
+  }>;
+  categories: Category[];
+  contactSheetCrops: Record<string, ContactSheetCellCrop>;
+  slideOverrides?: Record<string, ContactSheetSlideOverride>;
+  photos: Record<
+    string,
+    {
+      displayFilename?: string;
+      filePath?: string;
+      nefPath?: string;
+      jpgPath?: string;
+      editedPath?: string;
+      categoryIds: string[];
+      rejected: boolean;
+      rating: number;
+      rotation?: number;
+    }
+  >;
 }
 
 export interface SessionPersistenceData {

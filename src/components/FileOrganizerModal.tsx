@@ -308,8 +308,11 @@ const FileOrganizerModalImpl: React.FC<FileOrganizerModalProps> = ({
     const label = transferStats?.targetFolderLabel || activeDirHandle?.name || 'Organized';
     const openedNative = await tryOpenNativeFolderInExe(label);
     if (!openedNative) {
+      const isElectron = Boolean(typeof window !== 'undefined' && window.lumiNative?.isElectron);
       setFolderNotice(
-        `Saved to ${label}. Direct folder opening works inside the desktop .EXE app.`
+        isElectron
+          ? `Could not locate "${label}" on disk. Choose a destination folder first.`
+          : `Saved to ${label}. Direct folder opening works inside the desktop .EXE app.`
       );
       window.setTimeout(() => setFolderNotice(null), 4500);
     }

@@ -793,28 +793,38 @@ export function extractLargestJpegFromBuffer(
     for (const seg of ifdSegments) {
       segments.push(seg);
     }
-    // Fast-path: if TIFF IFDs/SubIFDs/MakerNotes already point to a large preview JPEG (>32KB),
-    // skip the expensive byte-by-byte linear scan across the entire RAW buffer!
+    // Only fast-path when an IFD pointer already gives a full-sensor-scale preview
+    // (either matching reported sensor dimensions >= 92% or >= 1.5MB), avoiding early
+    // exit on medium 1600x1200 SubIFD previews when a full-resolution JPEG exists later.
+    const sensorDims = readRawSensorDimensions(bytes);
     let bestIfdSeg: ExtractedJpegSegment | null = null;
     for (const seg of segments) {
       if (!bestIfdSeg || seg.length > bestIfdSeg.length) {
         bestIfdSeg = seg;
       }
     }
-    if (bestIfdSeg && bestIfdSeg.length > 32768) {
+    if (bestIfdSeg && bestIfdSeg.length >= 120000) {
       const extractedSlice = bytes.subarray(
         bestIfdSeg.offset,
         bestIfdSeg.offset + bestIfdSeg.length
       );
-      const innerJpegDeg = readJpegApp1OrientationDegrees(extractedSlice);
-      return {
-        jpegBytes: extractedSlice,
-        offset: bestIfdSeg.offset,
-        byteLength: bestIfdSeg.length,
-        segmentsFound: segments.length,
-        isTiffHeader: true,
-        orientationDegrees: tiffOrientationDegrees || innerJpegDeg,
-      };
+      const embDims = readJpegDimensions(extractedSlice);
+      const matchesSensor =
+        sensorDims && embDims
+          ? Math.max(embDims.width, embDims.height) >=
+            Math.max(sensorDims.width, sensorDims.height) * 0.92
+          : bestIfdSeg.length >= 1500000;
+      if (matchesSensor) {
+        const innerJpegDeg = readJpegApp1OrientationDegrees(extractedSlice);
+        return {
+          jpegBytes: extractedSlice,
+          offset: bestIfdSeg.offset,
+          byteLength: bestIfdSeg.length,
+          segmentsFound: segments.length,
+          isTiffHeader: true,
+          orientationDegrees: tiffOrientationDegrees || innerJpegDeg,
+        };
+      }
     }
   }
 
@@ -842,24 +852,115 @@ export function extractLargestJpegFromBuffer(
     return null;
   }
 
-  let largest = segments[0];
-  for (let s = 1; s < segments.length; s++) {
-    if (segments[s].length > largest.length) {
-      largest = segments[s];
+  let best = segments[0];
+  let bestArea = 0;
+  for (let s = 0; s < segments.length; s++) {
+    const seg = segments[s];
+    const dims = readJpegDimensions(bytes.subarray(seg.offset, Math.min(len, seg.offset + Math.min(seg.length, 65536))));
+    const area = dims ? dims.width * dims.height : 0;
+    if (s === 0) {
+      best = seg;
+      bestArea = area;
+    } else if (area > bestArea || (area === bestArea && seg.length > best.length)) {
+      best = seg;
+      bestArea = area;
     }
   }
 
-  const extractedSlice = bytes.subarray(largest.offset, largest.offset + largest.length);
+  const extractedSlice = bytes.subarray(best.offset, best.offset + best.length);
   const innerJpegDeg = readJpegApp1OrientationDegrees(extractedSlice);
 
   return {
     jpegBytes: extractedSlice,
-    offset: largest.offset,
-    byteLength: largest.length,
+    offset: best.offset,
+    byteLength: best.length,
     segmentsFound: segments.length,
     isTiffHeader,
     orientationDegrees: tiffOrientationDegrees || innerJpegDeg,
   };
+}
+
+/**
+ * Reads full-sensor pixel dimensions (tags 0x0100 ImageWidth & 0x0101 ImageLength) across
+ * TIFF IFDs and SubIFDs, returning the largest image plane dimensions (ignoring tiny thumbnails).
+ */
+export function readRawSensorDimensions(
+  bytes: Uint8Array
+): { width: number; height: number } | null {
+  const len = bytes.length;
+  if (len < 16) return null;
+  const isLE = isLittleEndianTiffHeader(bytes, 0);
+  const isBE = isBigEndianTiffHeader(bytes, 0);
+  if (!isLE && !isBE) return null;
+
+  const readU16 = (off: number): number => {
+    if (off < 0 || off + 2 > len) return 0;
+    return isLE ? bytes[off] | (bytes[off + 1] << 8) : (bytes[off] << 8) | bytes[off + 1];
+  };
+  const readU32 = (off: number): number => {
+    if (off < 0 || off + 4 > len) return 0;
+    return isLE
+      ? (bytes[off] |
+          (bytes[off + 1] << 8) |
+          (bytes[off + 2] << 16) |
+          (bytes[off + 3] << 24)) >>>
+          0
+      : ((bytes[off] << 24) |
+          (bytes[off + 1] << 16) |
+          (bytes[off + 2] << 8) |
+          bytes[off + 3]) >>>
+          0;
+  };
+  const readDimVal = (entryPos: number): number => {
+    const type = readU16(entryPos + 2);
+    if (type === 3) return readU16(entryPos + 8);
+    if (type === 4) return readU32(entryPos + 8);
+    return 0;
+  };
+
+  let bestW = 0;
+  let bestH = 0;
+  const visited = new Set<number>();
+
+  const scanIfd = (ifdOff: number, depth: number) => {
+    if (depth > 5 || ifdOff < 8 || ifdOff + 2 > len || visited.has(ifdOff)) return;
+    visited.add(ifdOff);
+    const count = readU16(ifdOff);
+    if (count === 0 || count > 512 || ifdOff + 2 + count * 12 > len) return;
+
+    let w = 0;
+    let h = 0;
+    const subs: number[] = [];
+
+    for (let i = 0; i < count; i++) {
+      const pos = ifdOff + 2 + i * 12;
+      const tag = readU16(pos);
+      if (tag === 0x0100) w = readDimVal(pos);
+      else if (tag === 0x0101) h = readDimVal(pos);
+      else if (tag === 0x014a) {
+        const subCount = readU32(pos + 4);
+        const val = readU32(pos + 8);
+        if (subCount === 1 && val >= 8) subs.push(val);
+        else if (subCount > 1 && subCount <= 16 && val + subCount * 4 <= len) {
+          for (let c = 0; c < subCount; c++) subs.push(readU32(val + c * 4));
+        }
+      }
+    }
+
+    if (w >= 640 && h >= 480 && w * h > bestW * bestH) {
+      bestW = w;
+      bestH = h;
+    }
+
+    for (const s of subs) scanIfd(s, depth + 1);
+    const nextIfd = readU32(ifdOff + 2 + count * 12);
+    if (nextIfd >= 8 && nextIfd < len) scanIfd(nextIfd, depth + 1);
+  };
+
+  const firstIfd = readU32(4);
+  if (firstIfd >= 8 && firstIfd < len) scanIfd(firstIfd, 0);
+
+  return bestW > 0 && bestH > 0 ? { width: bestW, height: bestH } : null;
 }
 
 /**
@@ -1665,8 +1766,10 @@ self.onmessage = async (e) => {
       if (pointers.length > 0) {
         pointers.sort((a, b) => b.length - a.length);
         for (const candidate of pointers) {
-          // Require > 120KB for fast-path IFD pointer so we don't accidentally stop at a tiny 160x120 IFD0 thumbnail when the full preview is elsewhere
-          if (candidate.length > 120000 && candidate.offset + candidate.length <= fileSize) {
+          // Only fast-path directly from header IFD pointers when the embedded JPEG is large enough
+          // to be a true full-sensor preview (>= 1.2 MB). Smaller previews fall through to full scan
+          // so we never accidentally select a 1616x1080 thumbnail over a full-res embedded JPEG.
+          if (candidate.length >= 1200000 && candidate.offset + candidate.length <= fileSize) {
             const jpegBlob = file.slice(candidate.offset, candidate.offset + candidate.length, 'image/jpeg');
             const probeLen = Math.min(candidate.length, 262144);
             const probeBuf = await jpegBlob.slice(0, probeLen).arrayBuffer();
@@ -1707,8 +1810,8 @@ self.onmessage = async (e) => {
       ? headerBytes
       : new Uint8Array(await file.slice(0, scanMax).arrayBuffer());
     let res = extractLargestJpegFromBytes(scanBytes, tiffRot, isRawContainer);
-    // If the first 16 MB only contained a small thumbnail (< 120 KB) and the file is larger, scan the full file to get the full-resolution preview!
-    if ((!res || res.jpegBytes.byteLength < 120000) && scanMax < fileSize) {
+    // If the first 16 MB only contained a small/medium preview (< 1.2 MB) and the file is larger, scan the full file to get the largest full-resolution preview!
+    if ((!res || res.jpegBytes.byteLength < 1200000) && scanMax < fileSize) {
       const fullBytes = new Uint8Array(await file.arrayBuffer());
       const fullRes = extractLargestJpegFromBytes(fullBytes, tiffRot, isRawContainer);
       if (fullRes && (!res || fullRes.jpegBytes.byteLength > res.jpegBytes.byteLength)) {

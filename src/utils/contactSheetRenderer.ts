@@ -2,6 +2,7 @@ import {
   AspectRatioPreset,
   ContactSheetCellCrop,
   ContactSheetPage,
+  ContactSheetWatermarkConfig,
   FilenameOverlayStyle,
   FitMode,
   GridPreset,
@@ -638,7 +639,8 @@ export async function renderContactSheetToCanvas(
   showFilename = true,
   selectedCellIndices?: Set<number> | number[],
   filenameStyle: FilenameOverlayStyle = 'blur',
-  isCancelled?: () => boolean
+  isCancelled?: () => boolean,
+  watermark?: ContactSheetWatermarkConfig
 ): Promise<void> {
   const width = Math.max(2, Math.round(aspectPreset.width * scale));
   const height = Math.max(2, Math.round(aspectPreset.height * scale));
@@ -863,6 +865,143 @@ export async function renderContactSheetToCanvas(
 
     ctx.restore();
   }
+
+  // Render optional sheet-wide Watermark overlay (auto-scaled proportionally to canvas resolution)
+  if (watermark && watermark.enabled && watermark.text.trim().length > 0) {
+    drawWatermarkOverlay(ctx, width, height, watermark);
+  }
+}
+
+export interface ComputedWatermarkLayout {
+  fontSize: number;
+  strokeWidth: number;
+  alpha: number;
+  marginX: number;
+  marginY: number;
+  fontString: string;
+  anchorX: number;
+  anchorY: number;
+  textAlign: CanvasTextAlign;
+  textBaseline: CanvasTextBaseline;
+  tileSpacingX: number;
+  tileSpacingY: number;
+}
+
+/**
+ * Pure resolution-independent watermark layout calculator.
+ * Font size, stroke width, margins, and tile spacing scale strictly with `Math.min(width, height)`
+ * so 480p preview, 1080p, 4K, and 8K exports render with identical visual proportions.
+ */
+export function computeWatermarkLayout(
+  width: number,
+  height: number,
+  config: ContactSheetWatermarkConfig
+): ComputedWatermarkLayout {
+  const minEdge = Math.max(120, Math.min(width, height));
+  const sizeScale = Math.max(0.5, Math.min(2.0, Number(config.sizeScale) || 1));
+  const baseFactor = config.position === 'tiled' ? 0.042 : config.position === 'center' ? 0.072 : 0.036;
+  const fontSize = Math.max(10, Math.round(minEdge * baseFactor * sizeScale));
+  const strokeWidth = Math.max(1.5, Number((fontSize * 0.14).toFixed(2)));
+  const alpha = Math.max(0.05, Math.min(1, (Number(config.opacity) || 35) / 100));
+  const marginX = Math.round(minEdge * 0.042);
+  const marginY = Math.round(minEdge * 0.038);
+
+  const rawFamily = (config.fontFamily || 'Playfair Display')
+    .replace(/["'`;\\<>]/g, '')
+    .trim();
+  const safeFamily = rawFamily || 'Playfair Display';
+  const fontString = `600 ${fontSize}px "${safeFamily}", "Plus Jakarta Sans", Georgia, sans-serif`;
+
+  let anchorX = width / 2;
+  let anchorY = height / 2;
+  let textAlign: CanvasTextAlign = 'center';
+  let textBaseline: CanvasTextBaseline = 'middle';
+
+  if (config.position === 'bottom-right') {
+    anchorX = width - marginX;
+    anchorY = height - marginY;
+    textAlign = 'right';
+    textBaseline = 'bottom';
+  } else if (config.position === 'bottom-left') {
+    anchorX = marginX;
+    anchorY = height - marginY;
+    textAlign = 'left';
+    textBaseline = 'bottom';
+  }
+
+  return {
+    fontSize,
+    strokeWidth,
+    alpha,
+    marginX,
+    marginY,
+    fontString,
+    anchorX,
+    anchorY,
+    textAlign,
+    textBaseline,
+    tileSpacingX: Math.max(fontSize * 4.5, Math.round(width * 0.34)),
+    tileSpacingY: Math.max(fontSize * 2.8, Math.round(height * 0.2)),
+  };
+}
+
+export function drawWatermarkOverlay(
+  ctx: CanvasRenderingContext2D,
+  width: number,
+  height: number,
+  config: ContactSheetWatermarkConfig
+): void {
+  const text = config.text.trim();
+  if (!text) return;
+
+  const layout = computeWatermarkLayout(width, height, config);
+
+  ctx.save();
+  ctx.globalAlpha = layout.alpha;
+  ctx.font = layout.fontString;
+  ctx.textAlign = layout.textAlign;
+  ctx.textBaseline = layout.textBaseline;
+  ctx.lineJoin = 'round';
+  ctx.miterLimit = 2;
+  ctx.lineWidth = layout.strokeWidth;
+  ctx.strokeStyle = 'rgba(0, 0, 0, 0.88)';
+  ctx.fillStyle = '#FFFFFF';
+
+  const drawStamp = (x: number, y: number, maxWidth?: number) => {
+    if (config.outline) {
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+      ctx.shadowBlur = Math.max(2, Math.round(layout.fontSize * 0.16));
+      ctx.strokeText(text, x, y, maxWidth);
+      ctx.shadowBlur = 0;
+    } else {
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
+      ctx.shadowBlur = Math.max(1.5, Math.round(layout.fontSize * 0.12));
+    }
+    ctx.fillText(text, x, y, maxWidth);
+    ctx.shadowBlur = 0;
+  };
+
+  if (config.position === 'tiled') {
+    const metrics = ctx.measureText(text);
+    const stepX = Math.max(layout.tileSpacingX, Math.ceil(metrics.width + layout.fontSize * 1.8));
+    const stepY = layout.tileSpacingY;
+    ctx.translate(width / 2, height / 2);
+    ctx.rotate((-24 * Math.PI) / 180);
+    const diag = Math.hypot(width, height) * 0.72;
+    let rowIdx = 0;
+    for (let y = -diag; y <= diag; y += stepY) {
+      const stagger = rowIdx % 2 === 1 ? stepX * 0.5 : 0;
+      for (let x = -diag - stagger; x <= diag + stagger; x += stepX) {
+        drawStamp(x, y);
+      }
+      rowIdx++;
+    }
+  } else {
+    const maxW = Math.max(60, width - layout.marginX * 2);
+    drawStamp(layout.anchorX, layout.anchorY, maxW);
+  }
+
+  ctx.restore();
 }
 
 export function canvasToJpegBlob(canvas: HTMLCanvasElement, quality = 0.96): Promise<Blob> {

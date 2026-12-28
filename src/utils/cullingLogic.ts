@@ -16,6 +16,7 @@ import {
   RatingFilter,
 } from '../types/studio';
 import { matchesExifFacetFilter, matchesRatingFilter } from './exifAndRating';
+import { getFileDiskPath } from './nativeBridge';
 import { isPhotoEdited } from './xmpSidecar';
 
 export const ASPECT_RATIO_PRESETS: AspectRatioPreset[] = [
@@ -265,6 +266,7 @@ export interface RawFileEntry {
   lastModified: number;
   file?: File;
   handle?: any;
+  diskPath?: string;
 }
 
 /**
@@ -323,6 +325,10 @@ export function pairFilesIntoAssets(entries: RawFileEntry[]): PhotoAsset[] {
     const format = hasRaw && hasJpg ? 'RAW+JPG' : hasRaw ? 'RAW' : 'JPG';
     const primaryEntry = group.nef || group.jpg!;
 
+    const nefPath = group.nef?.diskPath || getFileDiskPath(group.nef?.file) || undefined;
+    const jpgPath = group.jpg?.diskPath || getFileDiskPath(group.jpg?.file) || undefined;
+    const filePath = nefPath || jpgPath || undefined;
+
     assets.push({
       id: `asset_${key}_${idx++}`,
       basename: group.basename,
@@ -333,6 +339,9 @@ export function pairFilesIntoAssets(entries: RawFileEntry[]): PhotoAsset[] {
       format,
       nefFile: group.nef?.file,
       jpgFile: group.jpg?.file,
+      ...(filePath ? { filePath } : {}),
+      ...(nefPath ? { nefPath } : {}),
+      ...(jpgPath ? { jpgPath } : {}),
       nefHandle: group.nef?.handle,
       jpgHandle: group.jpg?.handle,
       fileSize: (group.nef?.size || 0) + (group.jpg?.size || 0),
