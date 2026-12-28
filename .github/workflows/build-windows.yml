@@ -32,15 +32,37 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --tags --force
+          tag_exists() {
+            local tag_ref="refs/tags/$1"
+            if git rev-parse -q --verify "${tag_ref}" >/dev/null 2>&1; then
+              return 0
+            fi
+            if git ls-remote --tags origin "${tag_ref}" | awk -v ref="${tag_ref}" '$2 == ref { found = 1 } END { exit !found }'; then
+              return 0
+            fi
+            return 1
+          }
           NEW_VER=$(npm version patch --no-git-tag-version)
-          echo "Bumped version to ${NEW_VER}"
+          ATTEMPTS=0
+          while tag_exists "${NEW_VER}"; do
+            ATTEMPTS=$((ATTEMPTS + 1))
+            if [ "${ATTEMPTS}" -ge 200 ]; then
+              echo "Error: Could not find an unused patch version tag after ${ATTEMPTS} attempts." >&2
+              exit 1
+            fi
+            echo "Tag ${NEW_VER} already exists — bumping patch again..."
+            NEW_VER=$(npm version patch --no-git-tag-version)
+          done
+          echo "Bumped version to unused tag ${NEW_VER}"
           echo "APP_VERSION=${NEW_VER}" >> "$GITHUB_ENV"
           git add package.json
           if [ -f package-lock.json ]; then git add package-lock.json; fi
           git commit -m "chore(release): bump version to ${NEW_VER} [skip ci]"
-          git tag -f "${NEW_VER}"
+          git tag "${NEW_VER}"
           git push origin "HEAD:${GITHUB_REF_NAME}"
           git push origin "refs/tags/${NEW_VER}"
 

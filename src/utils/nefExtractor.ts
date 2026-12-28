@@ -25,9 +25,7 @@ function isValidSecondJpegMarker(b: number): boolean {
     (b >= 0xe0 && b <= 0xef) ||
     b === 0xdb ||
     b === 0xc0 ||
-    b === 0xc1 ||
     b === 0xc2 ||
-    b === 0xc3 ||
     b === 0xc4 ||
     b === 0xfe ||
     b === 0xdd
@@ -810,11 +808,12 @@ export function extractLargestJpegFromBuffer(
       );
       const embDims = readJpegDimensions(extractedSlice);
       const matchesSensor =
-        sensorDims && embDims
+        Boolean(embDims) &&
+        (sensorDims && embDims
           ? Math.max(embDims.width, embDims.height) >=
             Math.max(sensorDims.width, sensorDims.height) * 0.92
-          : bestIfdSeg.length >= 1500000;
-      if (matchesSensor) {
+          : bestIfdSeg.length >= 1500000);
+      if (embDims && matchesSensor) {
         const innerJpegDeg = readJpegApp1OrientationDegrees(extractedSlice);
         return {
           jpegBytes: extractedSlice,
@@ -848,23 +847,69 @@ export function extractLargestJpegFromBuffer(
     i++;
   }
 
-  if (segments.length === 0) {
-    return null;
-  }
+  // Helper: distinguish displayable SOF0/SOF2, explicitly rejected SOF3/other SOF, and SOF-less minimal mocks
+  const inspectSof = (slice: Uint8Array): { dims: { width: number; height: number } | null; rejected: boolean } => {
+    const sl = slice.length;
+    if (sl < 10 || slice[0] !== 0xff || slice[1] !== 0xd8) return { dims: null, rejected: true };
+    let p = 2;
+    while (p + 8 < sl) {
+      if (slice[p] !== 0xff) { p++; continue; }
+      while (p < sl && slice[p] === 0xff) p++;
+      if (p >= sl) break;
+      const m = slice[p++];
+      if (m === 0xd9 || m === 0xda) break;
+      if ((m >= 0xd0 && m <= 0xd8) || m === 0x01 || m === 0x00) continue;
+      if (p + 1 >= sl) break;
+      const segLen = (slice[p] << 8) | slice[p + 1];
+      if (segLen < 2) break;
+      if ((m === 0xc0 || m === 0xc2) && p + 7 < sl) {
+        const h = (slice[p + 3] << 8) | slice[p + 4];
+        const w = (slice[p + 5] << 8) | slice[p + 6];
+        return w > 0 && h > 0 ? { dims: { width: w, height: h }, rejected: false } : { dims: null, rejected: true };
+      }
+      if (
+        m === 0xc1 ||
+        m === 0xc3 ||
+        (m >= 0xc5 && m <= 0xc7) ||
+        (m >= 0xc9 && m <= 0xcb) ||
+        (m >= 0xcd && m <= 0xcf)
+      ) {
+        return { dims: null, rejected: true };
+      }
+      p += segLen;
+    }
+    return { dims: null, rejected: false };
+  };
 
-  let best = segments[0];
+  // Strictly filter out non-displayable Lossless JPEG (SOF3) sensor streams — prefer SOF0 / SOF2
+  let best: ExtractedJpegSegment | null = null;
   let bestArea = 0;
+  let fallbackNoSof: ExtractedJpegSegment | null = null;
   for (let s = 0; s < segments.length; s++) {
     const seg = segments[s];
-    const dims = readJpegDimensions(bytes.subarray(seg.offset, Math.min(len, seg.offset + Math.min(seg.length, 65536))));
-    const area = dims ? dims.width * dims.height : 0;
-    if (s === 0) {
-      best = seg;
-      bestArea = area;
-    } else if (area > bestArea || (area === bestArea && seg.length > best.length)) {
+    const check = inspectSof(
+      bytes.subarray(seg.offset, Math.min(len, seg.offset + Math.min(seg.length, 65536)))
+    );
+    if (check.rejected) continue;
+    if (!check.dims) {
+      if (!fallbackNoSof || seg.length > fallbackNoSof.length) {
+        fallbackNoSof = seg;
+      }
+      continue;
+    }
+    const area = check.dims.width * check.dims.height;
+    if (!best || area > bestArea || (area === bestArea && seg.length > best.length)) {
       best = seg;
       bestArea = area;
     }
+  }
+
+  if (!best) {
+    best = fallbackNoSof;
+  }
+
+  if (!best) {
+    return null;
   }
 
   const extractedSlice = bytes.subarray(best.offset, best.offset + best.length);
@@ -964,8 +1009,8 @@ export function readRawSensorDimensions(
 }
 
 /**
- * Reads JPEG width & height directly from SOF0/SOF1/SOF2/SOF3 markers in <0.01ms
- * without decoding pixels or allocating a canvas/bitmap.
+ * Reads JPEG width & height ONLY for displayable baseline/progressive JPEGs (SOF0 0xC0 / SOF2 0xC2).
+ * Explicitly rejects Lossless JPEG (SOF3 0xC3) raw sensor streams used in Canon .CR2 IFD3.
  */
 export function readJpegDimensions(
   jpegBytes: Uint8Array
@@ -994,8 +1039,9 @@ export function readJpegDimensions(
     const segLen = (jpegBytes[pos] << 8) | jpegBytes[pos + 1];
     if (segLen < 2) break;
 
+    // Accept ONLY SOF0 (baseline) and SOF2 (progressive). Explicitly reject SOF3 (lossless RAW).
     if (
-      (marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3) &&
+      (marker === 0xc0 || marker === 0xc2) &&
       pos + 7 < len
     ) {
       const height = (jpegBytes[pos + 3] << 8) | jpegBytes[pos + 4];
@@ -1003,6 +1049,16 @@ export function readJpegDimensions(
       if (width > 0 && height > 0) {
         return { width, height };
       }
+      return null;
+    }
+    if (
+      marker === 0xc1 ||
+      marker === 0xc3 ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      return null;
     }
 
     pos += segLen;
@@ -1123,7 +1179,7 @@ export function buildSyntheticNefBuffer(
  */
 const WORKER_SCRIPT = `
 function isValidSecondJpegMarker(b) {
-  return (b >= 0xe0 && b <= 0xef) || b === 0xdb || b === 0xc0 || b === 0xc1 || b === 0xc2 || b === 0xc3 || b === 0xc4 || b === 0xfe || b === 0xdd;
+  return (b >= 0xe0 && b <= 0xef) || b === 0xdb || b === 0xc0 || b === 0xc2 || b === 0xc4 || b === 0xfe || b === 0xdd;
 }
 
 function isLittleEndianTiffHeader(bytes, offset = 0) {
@@ -1295,10 +1351,20 @@ function readJpegDimensions(jpegBytes) {
     if (pos + 1 >= len) break;
     const segLen = (jpegBytes[pos] << 8) | jpegBytes[pos + 1];
     if (segLen < 2) break;
-    if ((marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3) && pos + 7 < len) {
+    if ((marker === 0xc0 || marker === 0xc2) && pos + 7 < len) {
       const height = (jpegBytes[pos + 3] << 8) | jpegBytes[pos + 4];
       const width = (jpegBytes[pos + 5] << 8) | jpegBytes[pos + 6];
       if (width > 0 && height > 0) return { width, height };
+      return null;
+    }
+    if (
+      marker === 0xc1 ||
+      marker === 0xc3 ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf)
+    ) {
+      return null;
     }
     pos += segLen;
   }
@@ -1510,7 +1576,8 @@ function extractLargestJpegFromBytes(bytes, tiffRot, isTiff) {
       const eoi = findMatchingJpegEoi(bytes, i);
       if (eoi > i) {
         const segLen = eoi - i;
-        if (segLen > bestLen) {
+        const dims = readJpegDimensions(bytes.subarray(i, Math.min(len, i + Math.min(segLen, 65536))));
+        if (dims && segLen > bestLen) {
           bestLen = segLen;
           bestOffset = i;
         }
@@ -1778,6 +1845,7 @@ self.onmessage = async (e) => {
               const innerTag = readJpegApp1OrientationTag(probeBytes);
               const innerRot = innerTag.degrees;
               const dims = readJpegDimensions(probeBytes);
+              if (!dims) continue; // Reject Lossless JPEG (SOF3) sensor streams!
               const innerExif = readBinaryExifSummary(probeBytes);
               const mergedExif = Object.assign({}, innerExif, parsedExif);
               // Only apply outer TIFF IFD0 rotation when the embedded JPEG has NO explicit APP1 Orientation tag

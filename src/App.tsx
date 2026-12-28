@@ -128,6 +128,7 @@ import {
   addItemsToRawQueue,
   photoAssetToRawQueueItem,
 } from './utils/rawConverterQueue';
+import { decodeFullRawSensorToBlob } from './utils/rawConverter';
 import { ContextMenu, ContextMenuItem, ContextMenuState } from './components/ContextMenu';
 import { ProjectSourcesModal } from './components/ProjectSourcesModal';
 import { RawConverterModal } from './components/RawConverterModal';
@@ -2685,6 +2686,7 @@ export default function App() {
 
       let completed = 0;
       let failed = 0;
+      const sourceCounts: Record<string, number> = {};
       let latestFilename = assetsToExtract[0].displayFilename;
       let flushTimer: number | null = null;
       const pendingUpdates = new Map<
@@ -2772,7 +2774,13 @@ export default function App() {
           logWarn('raw', `Thumbnail extraction failed for ${filename || 'photo'}`, err);
         }
         if (completed >= total) {
-          logInfo('preview', `Preview extraction batch complete (${completed - failed}/${total} ok, ${failed} failed)`);
+          const sourceSummary = Object.entries(sourceCounts)
+            .map(([k, v]) => `${k}=${v}`)
+            .join(', ');
+          logInfo(
+            'preview',
+            `Preview extraction batch complete (${completed - failed}/${total} ok, ${failed} failed)${sourceSummary ? ` [${sourceSummary}]` : ''}`
+          );
           flushBatch(true);
         } else if (completed <= 6) {
           flushBatch(false);
@@ -2806,29 +2814,73 @@ export default function App() {
             id: asset.id,
             run: async (signal) => {
               if (signal.aborted) return;
+              const extLabel = (asset.rawExtension || diskPath.split('.').pop() || 'RAW').toUpperCase();
               try {
                 const res = await native.raw!.extractThumb(diskPath);
                 if (signal.aborted) return;
-                if (!res.ok || !res.jpegBytes || res.jpegBytes.byteLength === 0) {
-                  throw new Error(res.error || 'No embedded JPEG preview');
+                if (res.ok && res.jpegBytes && res.jpegBytes.byteLength > 0) {
+                  const srcTag = res.source || 'ifd-offset';
+                  sourceCounts[srcTag] = (sourceCounts[srcTag] || 0) + 1;
+                  if (completed < 8 || completed % 100 === 0) {
+                    logInfo('raw', `[${extLabel}] ${asset.displayFilename} extracted via ${srcTag}`);
+                  }
+                  const copy = new Uint8Array(res.jpegBytes.byteLength);
+                  copy.set(res.jpegBytes);
+                  const thumbBlob = new Blob([copy], { type: 'image/jpeg' });
+                  const thumbUrl = URL.createObjectURL(thumbBlob);
+                  objectUrlsRef.current.push(thumbUrl);
+                  latestFilename = asset.displayFilename;
+                  const w = res.width && res.width > 0 ? res.width : undefined;
+                  const h = res.height && res.height > 0 ? res.height : undefined;
+                  pendingUpdates.set(asset.id, {
+                    thumbUrl,
+                    fullUrl: thumbUrl,
+                    thumbBlob,
+                    fullBlob: thumbBlob,
+                    extractedByteLength: copy.byteLength,
+                    dimensions: w && h ? `${w} × ${h}` : '',
+                    width: w,
+                    height: h,
+                    orientationDegrees: res.orientationDegrees || 0,
+                    exif: res.exif
+                      ? {
+                          camera: res.exif.camera || res.exif.make,
+                          lens: res.exif.lens,
+                          focalLength: res.exif.focalLength,
+                          aperture: res.exif.aperture,
+                          shutterSpeed: res.exif.shutter,
+                          iso: res.exif.iso,
+                        }
+                      : undefined,
+                  });
+                  finishOne();
+                  return;
                 }
-                const copy = new Uint8Array(res.jpegBytes.byteLength);
-                copy.set(res.jpegBytes);
-                const thumbBlob = new Blob([copy], { type: 'image/jpeg' });
-                const thumbUrl = URL.createObjectURL(thumbBlob);
+
+                // Graceful fallback: no displayable embedded JPEG (SOF0/SOF2) found -> decode via libraw-wasm
+                logWarn(
+                  'raw',
+                  `[${extLabel}] No displayable embedded JPEG for ${asset.displayFilename}; trying libraw-fallback`,
+                  res.error
+                );
+                const ab = await native.fs.readFile(diskPath);
+                if (signal.aborted) return;
+                const decoded = await decodeFullRawSensorToBlob(new Uint8Array(ab), 2, 0.9);
+                if (signal.aborted) return;
+                sourceCounts['libraw-fallback'] = (sourceCounts['libraw-fallback'] || 0) + 1;
+                logInfo('raw', `[${extLabel}] ${asset.displayFilename} decoded via libraw-fallback (${decoded.width}×${decoded.height})`);
+                const thumbUrl = URL.createObjectURL(decoded.blob);
                 objectUrlsRef.current.push(thumbUrl);
                 latestFilename = asset.displayFilename;
-                const w = res.width && res.width > 0 ? res.width : undefined;
-                const h = res.height && res.height > 0 ? res.height : undefined;
                 pendingUpdates.set(asset.id, {
                   thumbUrl,
                   fullUrl: thumbUrl,
-                  thumbBlob,
-                  fullBlob: thumbBlob,
-                  extractedByteLength: copy.byteLength,
-                  dimensions: w && h ? `${w} × ${h}` : '',
-                  width: w,
-                  height: h,
+                  thumbBlob: decoded.blob,
+                  fullBlob: decoded.blob,
+                  extractedByteLength: decoded.blob.size,
+                  dimensions: decoded.width && decoded.height ? `${decoded.width} × ${decoded.height}` : '',
+                  width: decoded.width || undefined,
+                  height: decoded.height || undefined,
                   orientationDegrees: res.orientationDegrees || 0,
                   exif: res.exif
                     ? {
@@ -2843,7 +2895,7 @@ export default function App() {
                 });
                 finishOne();
               } catch (err) {
-                finishOne(err, asset.displayFilename);
+                finishOne(err, `[${extLabel}] ${asset.displayFilename}`);
               }
             },
           });

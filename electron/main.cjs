@@ -205,7 +205,7 @@ function registerLumiMediaProtocol() {
       if (isThumbRoute && ALLOWED_RAW_EXTENSIONS.has(ext)) {
         const res = await extractRawThumbnailFromDisk(resolved);
         if (!res.ok || !res.jpegBuffer) {
-          writeMainLog('warn', 'raw', `lumi-media thumb fallback failed for ${path.basename(resolved)}`, res.error || 'No embedded JPEG');
+          writeMainLog('warn', 'raw', `lumi-media thumb failed [${ext.slice(1).toUpperCase()}] ${path.basename(resolved)}`, res.error || 'No displayable embedded JPEG');
           return new Response(res.error || 'No embedded JPEG preview', { status: 404 });
         }
         return new Response(res.jpegBuffer, {
@@ -217,6 +217,7 @@ function registerLumiMediaProtocol() {
             'X-Lumi-Width': String(res.width || 0),
             'X-Lumi-Height': String(res.height || 0),
             'X-Lumi-Orientation': String(res.orientationDegrees || 0),
+            'X-Lumi-Source': String(res.source || 'ifd-offset'),
           },
         });
       }
@@ -1060,10 +1061,13 @@ ipcMain.handle('raw:extractThumb', async (_event, filePath) => {
       return { ok: false, error: `Unsupported RAW extension: ${ext}` };
     }
     const res = await extractRawThumbnailFromDisk(resolved);
+    const fmt = res.format || ext.slice(1).toUpperCase();
     if (!res.ok || !res.jpegBuffer) {
+      writeMainLog('warn', 'raw', `No displayable embedded JPEG [${fmt}] ${path.basename(resolved)}`, res.error || 'source=none');
       return {
         ok: false,
-        error: res.error || 'No embedded JPEG preview found',
+        source: 'none',
+        error: res.error || 'No displayable embedded JPEG preview found',
         fileSize: res.fileSize,
         exif: res.exif || {},
       };
@@ -1076,7 +1080,7 @@ ipcMain.handle('raw:extractThumb', async (_event, filePath) => {
       orientation: res.orientation || 1,
       orientationDegrees: res.orientationDegrees || 0,
       fileSize: res.fileSize || 0,
-      source: res.source || 'tiff-ifd',
+      source: res.source || 'ifd-offset',
       exif: res.exif || {},
     };
   } catch (err) {
