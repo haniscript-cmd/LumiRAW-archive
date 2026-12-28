@@ -1,0 +1,130 @@
+/**
+ * Bounded concurrency + viewport-priority task queue for RAW thumbnail extraction.
+ * Guarantees at most `maxConcurrency` simultaneous reads/extractions and always
+ * schedules prioritized (visible/near-visible) photo IDs ahead of off-screen items.
+ */
+
+export interface PrioritizedTask<T> {
+  id: string;
+  run: (signal: AbortSignal) => Promise<T>;
+  priority?: number;
+}
+
+export interface PrioritizedQueueController<T> {
+  enqueue: (task: PrioritizedTask<T>) => Promise<T>;
+  prioritize: (visibleIds: string[]) => void;
+  cancelAll: () => void;
+  getStats: () => { active: number; queued: number; maxConcurrency: number };
+}
+
+export function createPrioritizedQueue<T = unknown>(
+  maxConcurrency = 4
+): PrioritizedQueueController<T> {
+  const safeLimit = Math.max(1, Math.min(8, Math.floor(maxConcurrency) || 4));
+  const pending: Array<{
+    id: string;
+    run: (signal: AbortSignal) => Promise<T>;
+    priority: number;
+    seq: number;
+    resolve: (val: T) => void;
+    reject: (err: unknown) => void;
+  }> = [];
+
+  let active = 0;
+  let seqCounter = 0;
+  let priorityMap = new Map<string, number>();
+  let abortController = new AbortController();
+
+  const sortPending = () => {
+    pending.sort((a, b) => {
+      if (b.priority !== a.priority) return b.priority - a.priority;
+      return a.seq - b.seq;
+    });
+  };
+
+  const pump = () => {
+    while (active < safeLimit && pending.length > 0) {
+      const next = pending.shift();
+      if (!next) break;
+      active += 1;
+      const signal = abortController.signal;
+      Promise.resolve()
+        .then(() => {
+          if (signal.aborted) {
+            throw new DOMException('Queue task aborted', 'AbortError');
+          }
+          return next.run(signal);
+        })
+        .then(
+          (value) => {
+            active -= 1;
+            next.resolve(value);
+            pump();
+          },
+          (err) => {
+            active -= 1;
+            next.reject(err);
+            pump();
+          }
+        );
+    }
+  };
+
+  return {
+    enqueue(task) {
+      return new Promise<T>((resolve, reject) => {
+        const mappedPriority = priorityMap.get(task.id);
+        const priority =
+          typeof task.priority === 'number'
+            ? task.priority
+            : typeof mappedPriority === 'number'
+            ? mappedPriority
+            : 0;
+        pending.push({
+          id: task.id,
+          run: task.run,
+          priority,
+          seq: seqCounter++,
+          resolve,
+          reject,
+        });
+        sortPending();
+        pump();
+      });
+    },
+
+    prioritize(visibleIds) {
+      const nextMap = new Map<string, number>();
+      const total = visibleIds.length;
+      for (let i = 0; i < total; i++) {
+        // Higher score for earlier visible items
+        nextMap.set(visibleIds[i], 10000 + (total - i));
+      }
+      priorityMap = nextMap;
+      if (pending.length > 1) {
+        for (const item of pending) {
+          const score = nextMap.get(item.id);
+          item.priority = typeof score === 'number' ? score : 0;
+        }
+        sortPending();
+      }
+    },
+
+    cancelAll() {
+      abortController.abort();
+      abortController = new AbortController();
+      const dropped = pending.splice(0, pending.length);
+      for (const item of dropped) {
+        item.reject(new DOMException('Queue cancelled', 'AbortError'));
+      }
+    },
+
+    getStats() {
+      return {
+        active,
+        queued: pending.length,
+        maxConcurrency: safeLimit,
+      };
+    },
+  };
+}

@@ -13,6 +13,11 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { spawn } = require('child_process');
+const { extractRawThumbnailFromDisk } = require('./rawThumbExtractor.cjs');
+
+const GITHUB_UPDATE_OWNER = 'haniscript-cmd';
+const GITHUB_UPDATE_REPO = 'LumiRAW';
+const GITHUB_UPDATE_FEED_URL = `https://github.com/${GITHUB_UPDATE_OWNER}/${GITHUB_UPDATE_REPO}/releases/latest/download`;
 
 // Register safe custom protocol BEFORE app.whenReady()
 protocol.registerSchemesAsPrivileged([
@@ -33,6 +38,11 @@ let mainWindow = null;
 let allowAppClose = false;
 let isQuitting = false;
 let wasMaximizedBeforeFullscreen = false;
+/** @type {import('electron').NativeImage | null} */
+let cachedDragIcon = null;
+/** @type {any} */
+let autoUpdaterInstance = null;
+let autoUpdaterWired = false;
 
 // ---------------------------------------------------------------------------
 // Beta Diagnostics Rolling Logger (main + renderer forwarding)
@@ -171,12 +181,18 @@ const ALLOWED_MEDIA_MIME_TYPES = Object.freeze({
   '.tiff': 'image/tiff',
 });
 
+const ALLOWED_RAW_EXTENSIONS = new Set([
+  '.nef', '.nrw', '.cr2', '.cr3', '.crw', '.arw', '.srf', '.sr2',
+  '.dng', '.raf', '.orf', '.rw2', '.pef', '.srw', '.raw',
+]);
+
 function registerLumiMediaProtocol() {
   protocol.handle('lumi-media', async (request) => {
     try {
       const parsed = new URL(request.url);
       let rawPath = parsed.searchParams.get('path') || '';
-      if (!rawPath && parsed.pathname && parsed.pathname !== '/' && parsed.pathname !== '/media') {
+      const isThumbRoute = parsed.pathname === '/thumb' || parsed.pathname === 'thumb';
+      if (!rawPath && parsed.pathname && parsed.pathname !== '/' && parsed.pathname !== '/media' && !isThumbRoute) {
         rawPath = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
       }
       if (!isNonEmptyString(rawPath)) {
@@ -185,6 +201,26 @@ function registerLumiMediaProtocol() {
       }
       const resolved = assertSafeAbsolutePath(rawPath, 'media path');
       const ext = path.extname(resolved).toLowerCase();
+
+      if (isThumbRoute && ALLOWED_RAW_EXTENSIONS.has(ext)) {
+        const res = await extractRawThumbnailFromDisk(resolved);
+        if (!res.ok || !res.jpegBuffer) {
+          writeMainLog('warn', 'raw', `lumi-media thumb fallback failed for ${path.basename(resolved)}`, res.error || 'No embedded JPEG');
+          return new Response(res.error || 'No embedded JPEG preview', { status: 404 });
+        }
+        return new Response(res.jpegBuffer, {
+          status: 200,
+          headers: {
+            'Content-Type': 'image/jpeg',
+            'Content-Length': String(res.jpegBuffer.byteLength),
+            'Cache-Control': 'private, max-age=600',
+            'X-Lumi-Width': String(res.width || 0),
+            'X-Lumi-Height': String(res.height || 0),
+            'X-Lumi-Orientation': String(res.orientationDegrees || 0),
+          },
+        });
+      }
+
       const mimeType = ALLOWED_MEDIA_MIME_TYPES[ext];
       if (!mimeType) {
         writeMainLog('warn', 'preview', 'lumi-media blocked unsupported extension', resolved);
@@ -225,12 +261,21 @@ function getAppIconPath() {
 }
 
 function getDragIconPath() {
-  const ico = getAppIconPath();
-  if (ico) {
-    const img = nativeImage.createFromPath(ico);
-    if (!img.isEmpty()) return img.resize({ width: 32, height: 32 });
+  if (cachedDragIcon) return cachedDragIcon;
+  try {
+    const ico = getAppIconPath();
+    if (ico) {
+      const img = nativeImage.createFromPath(ico);
+      if (!img.isEmpty()) {
+        cachedDragIcon = img.resize({ width: 32, height: 32 });
+        return cachedDragIcon;
+      }
+    }
+  } catch (err) {
+    writeMainLog('warn', 'drag', 'Failed to cache drag icon', err);
   }
-  return nativeImage.createEmpty();
+  cachedDragIcon = nativeImage.createEmpty();
+  return cachedDragIcon;
 }
 
 function createMainWindow() {
@@ -261,6 +306,12 @@ function createMainWindow() {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.show();
       writeMainLog('info', 'window', 'Main window shown');
+      // Silent update check a few seconds after launch in packaged desktop builds
+      if (app.isPackaged) {
+        setTimeout(() => {
+          void runUpdateCheck(true);
+        }, 5000);
+      }
     }
   });
 
@@ -993,6 +1044,259 @@ ipcMain.handle('editors:launch', async (_event, payload) => {
   const child = spawn(exePath, validFiles, { detached: true, stdio: 'ignore', shell: false });
   child.unref();
   return { ok: true, fallback: false };
+});
+
+// ---------------------------------------------------------------------------
+// Bounded Main-Process RAW Embedded Thumbnail Extraction (Prevents OOM)
+// ---------------------------------------------------------------------------
+ipcMain.handle('raw:extractThumb', async (_event, filePath) => {
+  try {
+    if (!isNonEmptyString(filePath)) {
+      return { ok: false, error: 'Missing RAW file path' };
+    }
+    const resolved = assertSafeAbsolutePath(filePath, 'RAW path');
+    const ext = path.extname(resolved).toLowerCase();
+    if (!ALLOWED_RAW_EXTENSIONS.has(ext)) {
+      return { ok: false, error: `Unsupported RAW extension: ${ext}` };
+    }
+    const res = await extractRawThumbnailFromDisk(resolved);
+    if (!res.ok || !res.jpegBuffer) {
+      return {
+        ok: false,
+        error: res.error || 'No embedded JPEG preview found',
+        fileSize: res.fileSize,
+        exif: res.exif || {},
+      };
+    }
+    return {
+      ok: true,
+      jpegBytes: new Uint8Array(res.jpegBuffer),
+      width: res.width || 0,
+      height: res.height || 0,
+      orientation: res.orientation || 1,
+      orientationDegrees: res.orientationDegrees || 0,
+      fileSize: res.fileSize || 0,
+      source: res.source || 'tiff-ifd',
+      exif: res.exif || {},
+    };
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    writeMainLog('error', 'raw', `raw:extractThumb failed for ${filePath}`, msg);
+    return { ok: false, error: msg };
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Built-In GitHub Auto-Updater (electron-updater -> haniscript-cmd/LumiRAW)
+// ---------------------------------------------------------------------------
+function getCurrentAppVersion() {
+  try {
+    return app.getVersion() || '0.1.0';
+  } catch {
+    return '0.1.0';
+  }
+}
+
+function sendUpdaterStatus(payload) {
+  const full = {
+    currentVersion: getCurrentAppVersion(),
+    feedUrl: GITHUB_UPDATE_FEED_URL,
+    ...payload,
+  };
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send('updater:status', full);
+  }
+  return full;
+}
+
+function formatReleaseNotes(notes) {
+  if (!notes) return undefined;
+  if (typeof notes === 'string') return notes.slice(0, 1200);
+  if (Array.isArray(notes)) {
+    return notes
+      .map((n) => (n && typeof n.note === 'string' ? n.note : ''))
+      .filter(Boolean)
+      .join('\n')
+      .slice(0, 1200);
+  }
+  return undefined;
+}
+
+function getOrInitAutoUpdater() {
+  if (!app.isPackaged) {
+    return null;
+  }
+  if (autoUpdaterInstance) return autoUpdaterInstance;
+  try {
+    const { autoUpdater } = require('electron-updater');
+    autoUpdater.autoDownload = false;
+    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.allowDowngrade = false;
+    autoUpdater.setFeedURL({
+      provider: 'github',
+      owner: GITHUB_UPDATE_OWNER,
+      repo: GITHUB_UPDATE_REPO,
+      releaseType: 'release',
+    });
+
+    if (!autoUpdaterWired) {
+      autoUpdaterWired = true;
+      autoUpdater.on('checking-for-update', () => {
+        writeMainLog('info', 'app', `[Updater] Checking for updates at ${GITHUB_UPDATE_FEED_URL}`);
+        sendUpdaterStatus({ state: 'checking', message: 'Checking GitHub Releases…' });
+      });
+      autoUpdater.on('update-available', (info) => {
+        const ver = info && info.version ? String(info.version) : '';
+        writeMainLog('info', 'app', `[Updater] Update available: v${ver}`, { feedUrl: GITHUB_UPDATE_FEED_URL });
+        sendUpdaterStatus({
+          state: 'available',
+          version: ver,
+          releaseNotes: formatReleaseNotes(info && info.releaseNotes),
+          message: `LumiRaw v${ver} is available.`,
+        });
+      });
+      autoUpdater.on('update-not-available', (info) => {
+        const ver = info && info.version ? String(info.version) : getCurrentAppVersion();
+        writeMainLog('info', 'app', `[Updater] Up to date (v${ver})`);
+        sendUpdaterStatus({
+          state: 'not-available',
+          version: ver,
+          message: `You're up to date (v${getCurrentAppVersion()}).`,
+        });
+      });
+      autoUpdater.on('download-progress', (progress) => {
+        const pct = Math.max(0, Math.min(100, Math.round((progress && progress.percent) || 0)));
+        sendUpdaterStatus({
+          state: 'downloading',
+          progressPercent: pct,
+          bytesPerSecond: progress && progress.bytesPerSecond,
+          transferred: progress && progress.transferred,
+          total: progress && progress.total,
+          message: `Downloading update… ${pct}%`,
+        });
+      });
+      autoUpdater.on('update-downloaded', (info) => {
+        const ver = info && info.version ? String(info.version) : '';
+        writeMainLog('info', 'app', `[Updater] Update downloaded and ready to install: v${ver}`);
+        sendUpdaterStatus({
+          state: 'downloaded',
+          version: ver,
+          progressPercent: 100,
+          message: `Update v${ver} is ready to install.`,
+        });
+      });
+      autoUpdater.on('error', (err) => {
+        const msg = err && err.message ? err.message : String(err);
+        writeMainLog('warn', 'app', '[Updater] Update error', msg);
+        sendUpdaterStatus({
+          state: 'error',
+          message: msg.includes('ENOTFOUND') || msg.includes('ERR_INTERNET_DISCONNECTED')
+            ? 'Offline — unable to reach GitHub Releases.'
+            : msg,
+        });
+      });
+    }
+
+    autoUpdaterInstance = autoUpdater;
+    return autoUpdaterInstance;
+  } catch (err) {
+    writeMainLog('warn', 'app', '[Updater] Failed to initialize electron-updater', err);
+    return null;
+  }
+}
+
+async function runUpdateCheck(silent = false) {
+  if (!app.isPackaged) {
+    const status = {
+      state: 'dev-disabled',
+      currentVersion: getCurrentAppVersion(),
+      feedUrl: GITHUB_UPDATE_FEED_URL,
+      message: `Auto-updates are checked in the installed Windows app (${GITHUB_UPDATE_OWNER}/${GITHUB_UPDATE_REPO}).`,
+    };
+    if (!silent) sendUpdaterStatus(status);
+    return status;
+  }
+
+  const updater = getOrInitAutoUpdater();
+  if (!updater) {
+    const status = {
+      state: 'error',
+      currentVersion: getCurrentAppVersion(),
+      feedUrl: GITHUB_UPDATE_FEED_URL,
+      message: 'Updater module is unavailable in this build.',
+    };
+    sendUpdaterStatus(status);
+    return status;
+  }
+
+  try {
+    writeMainLog('info', 'app', `[Updater] ${silent ? 'Silent' : 'Manual'} update check started (current v${getCurrentAppVersion()})`, {
+      feedUrl: GITHUB_UPDATE_FEED_URL,
+    });
+    const result = await updater.checkForUpdates();
+    const nextVer = result && result.updateInfo && result.updateInfo.version ? String(result.updateInfo.version) : '';
+    const isNewer = Boolean(nextVer && nextVer !== getCurrentAppVersion());
+    return {
+      state: isNewer ? 'available' : 'not-available',
+      currentVersion: getCurrentAppVersion(),
+      version: nextVer || getCurrentAppVersion(),
+      feedUrl: GITHUB_UPDATE_FEED_URL,
+      message: isNewer ? `LumiRaw v${nextVer} is available.` : `You're up to date (v${getCurrentAppVersion()}).`,
+    };
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    writeMainLog('warn', 'app', '[Updater] checkForUpdates failed', msg);
+    const status = {
+      state: 'error',
+      currentVersion: getCurrentAppVersion(),
+      feedUrl: GITHUB_UPDATE_FEED_URL,
+      message: msg.includes('ENOTFOUND') || msg.includes('ERR_INTERNET_DISCONNECTED')
+        ? 'Offline — unable to reach GitHub Releases.'
+        : msg,
+    };
+    if (!silent) sendUpdaterStatus(status);
+    return status;
+  }
+}
+
+ipcMain.handle('updater:getVersion', async () => getCurrentAppVersion());
+
+ipcMain.handle('updater:check', async () => runUpdateCheck(false));
+
+ipcMain.handle('updater:download', async () => {
+  const updater = getOrInitAutoUpdater();
+  if (!updater) {
+    return { ok: false, error: 'Updates are only available in the installed Windows app.' };
+  }
+  try {
+    writeMainLog('info', 'app', '[Updater] Downloading update package...');
+    await updater.downloadUpdate();
+    return { ok: true };
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    writeMainLog('error', 'app', '[Updater] downloadUpdate failed', msg);
+    return { ok: false, error: msg };
+  }
+});
+
+ipcMain.handle('updater:installNow', async () => {
+  const updater = getOrInitAutoUpdater();
+  if (!updater) {
+    return { ok: false, error: 'Updates are only available in the installed Windows app.' };
+  }
+  try {
+    writeMainLog('info', 'app', '[Updater] Installing downloaded update and restarting...');
+    allowAppClose = true;
+    isQuitting = true;
+    setImmediate(() => {
+      updater.quitAndInstall(false, true);
+    });
+    return { ok: true };
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    writeMainLog('error', 'app', '[Updater] quitAndInstall failed', msg);
+    return { ok: false, error: msg };
+  }
 });
 
 // ---------------------------------------------------------------------------

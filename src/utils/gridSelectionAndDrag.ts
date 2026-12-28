@@ -8,17 +8,52 @@ export const PHOTO_DRAG_MIME = 'application/x-luminance-photos';
  * photo IDs and count even when browsers restrict `dataTransfer.getData()` during dragover.
  */
 let activeDraggedPhotoIdsCache: string[] = [];
+let internalOutgoingDragActive = false;
+let internalDragCooldownUntil = 0;
+
+export function markInternalDragActive(ids?: string[]): void {
+  internalOutgoingDragActive = true;
+  internalDragCooldownUntil = Date.now() + 600;
+  if (ids && ids.length > 0) {
+    activeDraggedPhotoIdsCache = Array.from(new Set(ids.filter(Boolean)));
+  }
+}
+
+export function clearInternalDragActive(cooldownMs = 350): void {
+  internalOutgoingDragActive = false;
+  internalDragCooldownUntil = cooldownMs > 0 ? Date.now() + cooldownMs : 0;
+}
+
+export function isInternalDragActive(nowMs = Date.now()): boolean {
+  return (
+    internalOutgoingDragActive ||
+    activeDraggedPhotoIdsCache.length > 0 ||
+    nowMs < internalDragCooldownUntil
+  );
+}
 
 export function setActiveDraggedPhotoIds(ids: string[]): void {
   activeDraggedPhotoIdsCache = Array.from(new Set(ids.filter(Boolean)));
+  if (activeDraggedPhotoIdsCache.length > 0) {
+    internalOutgoingDragActive = true;
+    internalDragCooldownUntil = Date.now() + 600;
+  }
 }
 
 export function getActiveDraggedPhotoIds(): string[] {
   return activeDraggedPhotoIdsCache;
 }
 
-export function clearActiveDraggedPhotoIds(): void {
+export function clearActiveDraggedPhotoIds(keepCooldownMs = 350): void {
   activeDraggedPhotoIdsCache = [];
+  internalOutgoingDragActive = false;
+  internalDragCooldownUntil = keepCooldownMs > 0 ? Date.now() + keepCooldownMs : 0;
+}
+
+export function resetAllDragFlagsForTest(): void {
+  activeDraggedPhotoIdsCache = [];
+  internalOutgoingDragActive = false;
+  internalDragCooldownUntil = 0;
 }
 
 export function encodeDraggedPhotoIds(photoIds: string[]): string {

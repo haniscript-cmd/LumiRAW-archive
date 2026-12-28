@@ -59,6 +59,8 @@ import {
   scanExternalEditors,
 } from '../utils/externalEditors';
 
+import { LumiUpdateStatus } from '../utils/nativeBridge';
+
 interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
@@ -71,6 +73,10 @@ interface SettingsModalProps {
   onDeleteCustomTheme: (themeId: string) => void;
   onExportSessionJson?: () => void;
   onImportSessionJson?: (file: File) => void;
+  updateStatus?: LumiUpdateStatus;
+  onCheckForUpdates?: () => void;
+  onDownloadUpdate?: () => void;
+  onInstallUpdate?: () => void;
 }
 
 type SettingsTabId = 'themes' | 'editors' | 'workflow' | 'grid' | 'export' | 'diagnostics';
@@ -303,6 +309,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onExportSessionJson,
   onImportSessionJson,
   initialTab,
+  updateStatus,
+  onCheckForUpdates,
+  onDownloadUpdate,
+  onInstallUpdate,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTabId>('themes');
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -1450,6 +1460,80 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 data-testid="settings-panel-diagnostics"
                 className="flex flex-col gap-3 h-full min-h-[380px]"
               >
+                <section
+                  data-testid="settings-updater-card"
+                  className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-3.5 shrink-0"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-xs font-semibold text-neutral-100">
+                          App Updates
+                        </h3>
+                        <span
+                          data-testid="settings-app-version"
+                          className="px-1.5 py-0.5 rounded bg-[#1B1D21] border border-neutral-700/70 text-[10px] font-mono tabular-nums text-neutral-300"
+                        >
+                          v{updateStatus?.currentVersion || '0.1.0'}
+                        </span>
+                      </div>
+                      <p
+                        data-testid="settings-update-message"
+                        className="text-[11px] text-neutral-400 mt-1 leading-snug"
+                      >
+                        {updateStatus?.message ||
+                          'Checks GitHub Releases (haniscript-cmd/LumiRAW) for newer NSIS installers.'}
+                      </p>
+                      {updateStatus?.state === 'downloading' && (
+                        <div className="mt-2 h-1.5 w-full max-w-xs rounded-full bg-neutral-800 overflow-hidden">
+                          <div
+                            className="h-full bg-amber-400 transition-all duration-150"
+                            style={{ width: `${Math.max(2, updateStatus.progressPercent || 0)}%` }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {updateStatus?.state === 'available' && onDownloadUpdate && (
+                        <button
+                          type="button"
+                          data-testid="settings-download-update-btn"
+                          onClick={onDownloadUpdate}
+                          className="h-7 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download v{updateStatus.version}</span>
+                        </button>
+                      )}
+                      {updateStatus?.state === 'downloaded' && onInstallUpdate && (
+                        <button
+                          type="button"
+                          data-testid="settings-install-update-btn"
+                          onClick={onInstallUpdate}
+                          className="h-7 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-neutral-950 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Restart &amp; Install</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="settings-check-updates-btn"
+                        disabled={updateStatus?.state === 'checking' || updateStatus?.state === 'downloading'}
+                        onClick={onCheckForUpdates}
+                        className="h-7 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 disabled:opacity-60 border border-neutral-700/80 text-[11px] font-medium text-neutral-100 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${updateStatus?.state === 'checking' ? 'animate-spin' : ''}`}
+                        />
+                        <span>
+                          {updateStatus?.state === 'checking' ? 'Checking…' : 'Check for Updates'}
+                        </span>
+                      </button>
+                    </div>
+                  </div>
+                </section>
+
                 <section className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-3.5 space-y-3 shrink-0">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
@@ -1631,21 +1715,45 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Footer */}
         <div className="px-5 py-3 bg-[#0F1012] border-t border-neutral-800/80 flex items-center justify-between gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={onResetSettings}
-            className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-xs text-neutral-300 inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            Reset Defaults ({DEFAULT_STUDIO_SETTINGS.themeId})
-          </button>
-          <button
-            type="button"
-            onClick={onClose}
-            className="h-8 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 text-xs font-semibold cursor-pointer"
-          >
-            Done
-          </button>
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={onResetSettings}
+              className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-xs text-neutral-300 inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset Defaults ({DEFAULT_STUDIO_SETTINGS.themeId})
+            </button>
+            <span className="hidden sm:inline font-mono text-[10.5px] text-neutral-500 tabular-nums">
+              LumiRaw v{updateStatus?.currentVersion || '0.1.0'}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            {onCheckForUpdates && activeTab !== 'diagnostics' && (
+              <button
+                type="button"
+                data-testid="settings-footer-check-updates-btn"
+                disabled={updateStatus?.state === 'checking' || updateStatus?.state === 'downloading'}
+                onClick={() => {
+                  setActiveTab('diagnostics');
+                  onCheckForUpdates();
+                }}
+                className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 disabled:opacity-60 border border-neutral-700/80 text-xs text-neutral-200 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${updateStatus?.state === 'checking' ? 'animate-spin' : ''}`}
+                />
+                <span>Check for Updates</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="h-8 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 text-xs font-semibold cursor-pointer"
+            >
+              Done
+            </button>
+          </div>
         </div>
       </div>
     </div>

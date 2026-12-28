@@ -36,10 +36,12 @@ import {
 } from '../types/studio';
 import {
   clearActiveDraggedPhotoIds,
+  clearInternalDragActive,
   computeMarqueeRect,
   encodeDraggedPhotoIds,
   findIntersectingPhotoIds,
   isMarqueeThresholdMet,
+  markInternalDragActive,
   MarqueeRect,
   mergeMarqueeSelection,
   PHOTO_DRAG_MIME,
@@ -107,6 +109,8 @@ interface VirtualPhotoGridProps {
   onRotateSelection?: () => void;
   onDeleteSelection?: () => void;
   showHoverMetadataInJustified?: boolean;
+  onPhotoDimensionsLoaded?: (photoId: string, width: number, height: number) => void;
+  onVisiblePhotoIdsChange?: (ids: string[]) => void;
 }
 
 interface CommonCardProps {
@@ -124,6 +128,7 @@ interface CommonCardProps {
   onPhotoContextMenu?: VirtualPhotoGridProps['onPhotoContextMenu'];
   onPhotoDragStart: (e: React.DragEvent, photoId: string) => void;
   onPhotoDragEnd: () => void;
+  onPhotoDimensionsLoaded?: (photoId: string, width: number, height: number) => void;
 }
 
 function getFormatBadgeLabel(photo: PhotoAsset): string {
@@ -181,6 +186,7 @@ const PhotoGridCard: React.FC<
     onPhotoContextMenu,
     onPhotoDragStart,
     onPhotoDragEnd,
+    onPhotoDimensionsLoaded,
   }) => {
     const rot = ((photo.rotation || 0) % 360 + 360) % 360;
     const rating = Math.max(0, Math.min(5, Math.round(photo.rating || 0)));
@@ -250,6 +256,12 @@ const PhotoGridCard: React.FC<
               referrerPolicy="no-referrer"
               loading="lazy"
               decoding="async"
+              onLoad={(e) => {
+                if (!onPhotoDimensionsLoaded) return;
+                const nw = e.currentTarget.naturalWidth;
+                const nh = e.currentTarget.naturalHeight;
+                if (nw > 0 && nh > 0) onPhotoDimensionsLoaded(photo.id, nw, nh);
+              }}
               style={
                 isRot90
                   ? {
@@ -511,6 +523,7 @@ const PhotoJustifiedTile: React.FC<
     onPhotoContextMenu,
     onPhotoDragStart,
     onPhotoDragEnd,
+    onPhotoDimensionsLoaded,
     showHoverMetadata = true,
   }) => {
     const rot = ((photo.rotation || 0) % 360 + 360) % 360;
@@ -573,6 +586,12 @@ const PhotoJustifiedTile: React.FC<
             referrerPolicy="no-referrer"
             loading="lazy"
             decoding="async"
+            onLoad={(e) => {
+              if (!onPhotoDimensionsLoaded) return;
+              const nw = e.currentTarget.naturalWidth;
+              const nh = e.currentTarget.naturalHeight;
+              if (nw > 0 && nh > 0) onPhotoDimensionsLoaded(photo.id, nw, nh);
+            }}
             style={
               rot === 90 || rot === 270
                 ? {
@@ -766,6 +785,7 @@ const PhotoListRow: React.FC<
     onPhotoContextMenu,
     onPhotoDragStart,
     onPhotoDragEnd,
+    onPhotoDimensionsLoaded,
   }) => {
     const rot = ((photo.rotation || 0) % 360 + 360) % 360;
     const rating = Math.max(0, Math.min(5, Math.round(photo.rating || 0)));
@@ -835,6 +855,12 @@ const PhotoListRow: React.FC<
               alt={photo.displayFilename}
               loading="lazy"
               decoding="async"
+              onLoad={(e) => {
+                if (!onPhotoDimensionsLoaded) return;
+                const nw = e.currentTarget.naturalWidth;
+                const nh = e.currentTarget.naturalHeight;
+                if (nw > 0 && nh > 0) onPhotoDimensionsLoaded(photo.id, nw, nh);
+              }}
               style={{ transform: rot !== 0 ? `rotate(${rot}deg)` : undefined }}
               className="w-full h-full object-cover pointer-events-none"
               draggable={false}
@@ -995,6 +1021,8 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
     onRotateSelection,
     onDeleteSelection,
     showHoverMetadataInJustified = true,
+    onPhotoDimensionsLoaded,
+    onVisiblePhotoIdsChange,
   }) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const [containerEl, setContainerEl] = useState<HTMLDivElement | null>(null);
@@ -1244,25 +1272,20 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
       handedOffToOs: boolean;
     } | null>(null);
 
-    const handleCardPointerDownCapture = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
-      if (!isElectronEnvironment() || e.button !== 0) return;
-      const target = e.target as HTMLElement | null;
-      if (!target || target.closest('button, input, select, textarea')) return;
-      const card = target.closest('[data-photo-card="true"]') as HTMLElement | null;
-      if (!card) return;
-      const photoId = card.getAttribute('data-photo-id');
-      if (!photoId) return;
+    const reportedDimsRef = useRef<Map<string, string>>(new Map());
+    const handlePhotoDimsLoad = useCallback(
+      (photoId: string, nw: number, nh: number) => {
+        if (!onPhotoDimensionsLoaded || nw <= 0 || nh <= 0) return;
+        const key = `${nw}x${nh}`;
+        if (reportedDimsRef.current.get(photoId) === key) return;
+        reportedDimsRef.current.set(photoId, key);
+        onPhotoDimensionsLoaded(photoId, nw, nh);
+      },
+      [onPhotoDimensionsLoaded]
+    );
 
-      const currentSelected = selectedIdsRef.current;
-      const ids = currentSelected.has(photoId) ? Array.from(currentSelected) : [photoId];
-      pointerDragRef.current = {
-        startX: e.clientX,
-        startY: e.clientY,
-        photoId,
-        ids,
-        active: false,
-        handedOffToOs: false,
-      };
+    const handleCardPointerDownCapture = useCallback((_e: React.PointerEvent<HTMLDivElement>) => {
+      // Native HTML5 onDragStart handles synchronous OS drag handoff in Electron
     }, []);
 
     useEffect(() => {
@@ -1270,118 +1293,33 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
         window.dispatchEvent(new CustomEvent('lumiraw:internal-drag-hover', { detail }));
       };
 
-      const findDropTarget = (x: number, y: number): { targetType: 'tag' | 'project' | 'nav'; targetId: string } | null => {
-        const el = document.elementFromPoint(x, y) as HTMLElement | null;
-        if (!el) return null;
-        const tagEl = el.closest('[data-drop-tag-id]') as HTMLElement | null;
-        if (tagEl) {
-          const id = tagEl.getAttribute('data-drop-tag-id');
-          if (id) return { targetType: 'tag', targetId: id };
-        }
-        const projEl = el.closest('[data-drop-project-id]') as HTMLElement | null;
-        if (projEl) {
-          const id = projEl.getAttribute('data-drop-project-id');
-          if (id) return { targetType: 'project', targetId: id };
-        }
-        const navEl = el.closest('[data-drop-nav-id]') as HTMLElement | null;
-        if (navEl) {
-          const id = navEl.getAttribute('data-drop-nav-id');
-          if (id) return { targetType: 'nav', targetId: id };
-        }
-        return null;
-      };
-
-      const onPointerMove = (e: PointerEvent) => {
-        const drag = pointerDragRef.current;
-        if (!drag || drag.handedOffToOs) return;
-
-        const dist = Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY);
-        if (!drag.active) {
-          if (dist < 6) return;
-          drag.active = true;
-          if (!selectedIdsRef.current.has(drag.photoId)) {
-            onSelectPhotoRef.current(drag.photoId, {});
-          }
-          setActiveDraggedPhotoIds(drag.ids);
-          logInfo('drag', `Started internal pointer drag (${drag.ids.length} photo(s))`);
-        }
-
-        // If pointer crosses outside the Electron window bounds, hand off cleanly to OS native drag
-        const edgeMargin = 2;
-        const outsideWindow =
-          e.clientX <= edgeMargin ||
-          e.clientY <= edgeMargin ||
-          e.clientX >= window.innerWidth - edgeMargin ||
-          e.clientY >= window.innerHeight - edgeMargin;
-
-        if (outsideWindow && isElectronEnvironment()) {
-          drag.handedOffToOs = true;
-          setPointerDragPill(null);
-          dispatchHover(null);
-          const draggedPhotos = photosRef.current.filter((p) => drag.ids.includes(p.id));
-          const diskPaths = draggedPhotos
-            .map((p) => resolvePhotoDiskPath(p, 'jpg') || resolvePhotoDiskPath(p, 'any'))
-            .filter((p): p is string => Boolean(p));
-          clearActiveDraggedPhotoIds();
-          pointerDragRef.current = null;
-          if (diskPaths.length > 0) {
-            logInfo('drag', `Pointer left window — handing off ${diskPaths.length} file(s) to OS native drag`);
-            tryStartElectronNativeDrag(diskPaths);
-          }
-          return;
-        }
-
-        setPointerDragPill({ x: e.clientX, y: e.clientY, count: drag.ids.length });
-        const hit = findDropTarget(e.clientX, e.clientY);
-        dispatchHover(hit ? { ...hit, count: drag.ids.length } : null);
-      };
-
-      const onPointerUp = (e: PointerEvent) => {
-        const drag = pointerDragRef.current;
-        pointerDragRef.current = null;
-        if (!drag || !drag.active || drag.handedOffToOs) return;
-
-        setPointerDragPill(null);
-        dispatchHover(null);
-        const hit = findDropTarget(e.clientX, e.clientY);
-        clearActiveDraggedPhotoIds();
-        if (hit) {
-          logInfo('drag', `Internal drop on ${hit.targetType}:${hit.targetId} (${drag.ids.length} photo(s))`);
-          window.dispatchEvent(
-            new CustomEvent('lumiraw:internal-photo-drop', {
-              detail: { targetType: hit.targetType, targetId: hit.targetId, photoIds: drag.ids },
-            })
-          );
-        }
-      };
-
-      const cancelPointerDrag = () => {
-        if (!pointerDragRef.current) return;
+      const cancelAnyDrag = () => {
         pointerDragRef.current = null;
         setPointerDragPill(null);
         dispatchHover(null);
-        clearActiveDraggedPhotoIds();
+        clearActiveDraggedPhotoIds(350);
+        clearInternalDragActive(350);
       };
 
-      window.addEventListener('pointermove', onPointerMove);
-      window.addEventListener('pointerup', onPointerUp);
-      window.addEventListener('pointercancel', cancelPointerDrag);
-      window.addEventListener('blur', cancelPointerDrag);
+      const onKeyDown = (e: KeyboardEvent) => {
+        if (e.key === 'Escape') cancelAnyDrag();
+      };
+
+      window.addEventListener('pointerup', cancelAnyDrag);
+      window.addEventListener('pointercancel', cancelAnyDrag);
+      window.addEventListener('dragend', cancelAnyDrag, true);
+      window.addEventListener('blur', cancelAnyDrag);
+      window.addEventListener('keydown', onKeyDown, true);
       return () => {
-        window.removeEventListener('pointermove', onPointerMove);
-        window.removeEventListener('pointerup', onPointerUp);
-        window.removeEventListener('pointercancel', cancelPointerDrag);
-        window.removeEventListener('blur', cancelPointerDrag);
+        window.removeEventListener('pointerup', cancelAnyDrag);
+        window.removeEventListener('pointercancel', cancelAnyDrag);
+        window.removeEventListener('dragend', cancelAnyDrag, true);
+        window.removeEventListener('blur', cancelAnyDrag);
+        window.removeEventListener('keydown', onKeyDown, true);
       };
     }, []);
 
     const handlePhotoDragStart = useCallback((e: React.DragEvent, photoId: string) => {
-      // In Electron, pointer-based drag handles both internal drops and OS edge hand-off
-      if (isElectronEnvironment()) {
-        e.preventDefault();
-        return;
-      }
-
       const currentSelected = selectedIdsRef.current;
       let idsToDrag: string[];
       if (currentSelected.has(photoId)) {
@@ -1391,10 +1329,25 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
         onSelectPhotoRef.current(photoId, {});
       }
 
+      markInternalDragActive(idsToDrag);
       setActiveDraggedPhotoIds(idsToDrag);
       e.dataTransfer.effectAllowed = 'copyMove';
       e.dataTransfer.setData(PHOTO_DRAG_MIME, encodeDraggedPhotoIds(idsToDrag));
       const draggedPhotos = photosRef.current.filter((p) => idsToDrag.includes(p.id));
+
+      // In Electron, hand off synchronously to Windows OLE drag inside onDragStart
+      if (isElectronEnvironment()) {
+        const diskPaths = draggedPhotos
+          .map((p) => resolvePhotoDiskPath(p, 'jpg') || resolvePhotoDiskPath(p, 'any'))
+          .filter((p): p is string => Boolean(p));
+        if (diskPaths.length > 0) {
+          e.preventDefault();
+          logInfo('drag', `Synchronous native OS drag started (${diskPaths.length} file(s))`);
+          tryStartElectronNativeDrag(diskPaths);
+          return;
+        }
+      }
+
       populateExternalDragData(e.dataTransfer, draggedPhotos);
 
       const cs = getComputedStyle(document.documentElement);
@@ -1429,7 +1382,7 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
     }, []);
 
     const handlePhotoDragEnd = useCallback(() => {
-      clearActiveDraggedPhotoIds();
+      clearActiveDraggedPhotoIds(350);
     }, []);
 
     const handleGridMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
@@ -1752,6 +1705,27 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
       for (let i = startIdx; i <= endIdx; i++) out.push({ photo: photos[i], index: i });
       return out;
     }, [displayMode, photos, minY, maxY, listPadding, listRowHeight]);
+
+    // Notify parent of visible photo IDs so background RAW extraction prioritizes viewport items
+    useEffect(() => {
+      if (!onVisiblePhotoIdsChange) return;
+      const timer = window.setTimeout(() => {
+        const ids =
+          displayMode === 'grid'
+            ? visibleGridItems.map((it) => it.photo.id)
+            : displayMode === 'justified'
+            ? visibleJustifiedItems.map((it) => it.photo.id)
+            : visibleListItems.map((it) => it.photo.id);
+        onVisiblePhotoIdsChange(ids);
+      }, 90);
+      return () => window.clearTimeout(timer);
+    }, [
+      onVisiblePhotoIdsChange,
+      displayMode,
+      visibleGridItems,
+      visibleJustifiedItems,
+      visibleListItems,
+    ]);
 
     const handleClickSort = (nextBy: GridSortBy) => {
       if (!onChangeSort) return;
@@ -2271,6 +2245,7 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
                       onPhotoContextMenu={onPhotoContextMenu}
                       onPhotoDragStart={handlePhotoDragStart}
                       onPhotoDragEnd={handlePhotoDragEnd}
+                      onPhotoDimensionsLoaded={handlePhotoDimsLoad}
                     />
                   );
                 })}
@@ -2297,6 +2272,7 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
                     onPhotoContextMenu={onPhotoContextMenu}
                     onPhotoDragStart={handlePhotoDragStart}
                     onPhotoDragEnd={handlePhotoDragEnd}
+                    onPhotoDimensionsLoaded={handlePhotoDimsLoad}
                     showHoverMetadata={showHoverMetadataInJustified}
                   />
                 ))}
@@ -2323,6 +2299,7 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
                     onPhotoContextMenu={onPhotoContextMenu}
                     onPhotoDragStart={handlePhotoDragStart}
                     onPhotoDragEnd={handlePhotoDragEnd}
+                    onPhotoDimensionsLoaded={handlePhotoDimsLoad}
                   />
                 ))}
 

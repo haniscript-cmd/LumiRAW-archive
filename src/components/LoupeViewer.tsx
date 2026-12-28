@@ -310,10 +310,12 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       }
 
       let cancelled = false;
+      const abortController = new AbortController();
       setIsDecodingTrueFullRes(true);
       if (missingDirectUrl) setPreviewError(null);
       const hangTimer = window.setTimeout(() => {
         if (cancelled) return;
+        abortController.abort();
         setIsDecodingTrueFullRes(false);
         if (missingDirectUrl) {
           logWarn('preview', `Loupe preview extraction timed out for ${photo.displayFilename}`);
@@ -321,7 +323,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         }
       }, 10000);
 
-      void resolveTrueFullResPreview(photo)
+      void resolveTrueFullResPreview(photo, abortController.signal)
         .then((entry) => {
           if (cancelled) return;
           window.clearTimeout(hangTimer);
@@ -354,6 +356,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         });
       return () => {
         cancelled = true;
+        abortController.abort();
         window.clearTimeout(hangTimer);
       };
     }, [

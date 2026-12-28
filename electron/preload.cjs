@@ -71,6 +71,21 @@ contextBridge.exposeInMainWorld('lumiNative', Object.freeze({
     browse: (editorKind) => ipcRenderer.invoke('editors:browse', editorKind),
     launch: (payload) => ipcRenderer.invoke('editors:launch', payload),
   }),
+  raw: Object.freeze({
+    extractThumb: (filePath) => ipcRenderer.invoke('raw:extractThumb', filePath),
+  }),
+  updater: Object.freeze({
+    getVersion: () => ipcRenderer.invoke('updater:getVersion'),
+    checkForUpdates: () => ipcRenderer.invoke('updater:check'),
+    downloadUpdate: () => ipcRenderer.invoke('updater:download'),
+    installUpdateNow: () => ipcRenderer.invoke('updater:installNow'),
+    onStatus: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = (_event, payload) => callback(payload);
+      ipcRenderer.on('updater:status', listener);
+      return () => ipcRenderer.removeListener('updater:status', listener);
+    },
+  }),
   logs: Object.freeze({
     append: (entry) => ipcRenderer.send('logs:append', entry),
     getAll: () => ipcRenderer.invoke('logs:getAll'),

@@ -82,6 +82,59 @@ export interface LumiNativeLogsApi {
   onEntry: (callback: (entry: LumiNativeLogEntry) => void) => () => void;
 }
 
+export interface LumiNativeRawThumbResult {
+  ok: boolean;
+  jpegBytes?: Uint8Array;
+  width?: number;
+  height?: number;
+  orientation?: number;
+  orientationDegrees?: number;
+  fileSize?: number;
+  source?: string;
+  exif?: {
+    make?: string;
+    camera?: string;
+    lens?: string;
+    shutter?: string;
+    aperture?: string;
+    iso?: number;
+    focalLength?: string;
+    dateTaken?: string;
+  };
+  error?: string;
+}
+
+export type LumiUpdateStatusState =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'not-available'
+  | 'downloading'
+  | 'downloaded'
+  | 'dev-disabled'
+  | 'error';
+
+export interface LumiUpdateStatus {
+  state: LumiUpdateStatusState;
+  currentVersion: string;
+  version?: string;
+  releaseNotes?: string;
+  progressPercent?: number;
+  bytesPerSecond?: number;
+  transferred?: number;
+  total?: number;
+  message?: string;
+  feedUrl?: string;
+}
+
+export interface LumiNativeUpdaterApi {
+  getVersion: () => Promise<string>;
+  checkForUpdates: () => Promise<LumiUpdateStatus>;
+  downloadUpdate: () => Promise<{ ok: boolean; error?: string }>;
+  installUpdateNow: () => Promise<{ ok: boolean; error?: string }>;
+  onStatus: (callback: (status: LumiUpdateStatus) => void) => () => void;
+}
+
 export interface LumiNativeBridge {
   isElectron: true;
   platform: string;
@@ -96,6 +149,10 @@ export interface LumiNativeBridge {
     copyFiles: (filePaths: string[]) => Promise<{ ok: boolean; count: number; error?: string }>;
   };
   editors: LumiNativeEditorsApi;
+  raw?: {
+    extractThumb: (filePath: string) => Promise<LumiNativeRawThumbResult>;
+  };
+  updater?: LumiNativeUpdaterApi;
   logs?: LumiNativeLogsApi;
 }
 
@@ -167,6 +224,21 @@ export function buildLumiMediaUrl(diskPath: string | undefined | null): string {
   if (!trimmed || !isElectronEnvironment()) return '';
   if (!LOCAL_RASTER_EXT_RE.test(trimmed)) return '';
   return `lumi-media://local/media?path=${encodeURIComponent(trimmed)}`;
+}
+
+const LOCAL_RAW_EXT_RE = /\.(nef|nrw|cr2|cr3|crw|arw|srf|sr2|dng|raf|orf|rw2|pef|srw|raw)$/i;
+
+export function buildLumiThumbUrl(diskPath: string | undefined | null): string {
+  if (!diskPath || typeof diskPath !== 'string') return '';
+  const trimmed = diskPath.trim();
+  if (!trimmed || !isElectronEnvironment()) return '';
+  if (LOCAL_RASTER_EXT_RE.test(trimmed)) {
+    return `lumi-media://local/media?path=${encodeURIComponent(trimmed)}`;
+  }
+  if (LOCAL_RAW_EXT_RE.test(trimmed)) {
+    return `lumi-media://local/thumb?path=${encodeURIComponent(trimmed)}`;
+  }
+  return '';
 }
 
 export function isLocalRasterPath(diskPath: string | undefined | null): boolean {

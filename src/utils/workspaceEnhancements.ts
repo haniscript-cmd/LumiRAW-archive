@@ -93,6 +93,45 @@ export function parseClampedAspectRatio(
   return Math.max(MIN_JUSTIFIED_ASPECT, Math.min(MAX_JUSTIFIED_ASPECT, ratio));
 }
 
+/**
+ * Resolves the effective aspect ratio for a photo using:
+ * 1) explicit photo.aspectRatio
+ * 2) natural photo.width / photo.height
+ * 3) parsed exif.dimensions
+ * 4) 1.5 fallback
+ * Swaps width/height when rotated 90° or 270°.
+ */
+export function resolvePhotoAspectRatio(
+  photo: Pick<PhotoAsset, 'width' | 'height' | 'aspectRatio' | 'exif' | 'rotation'>
+): number {
+  let ratio: number | null = null;
+  if (
+    typeof photo.aspectRatio === 'number' &&
+    Number.isFinite(photo.aspectRatio) &&
+    photo.aspectRatio > 0.05 &&
+    photo.aspectRatio < 20
+  ) {
+    ratio = photo.aspectRatio;
+  } else if (
+    typeof photo.width === 'number' &&
+    typeof photo.height === 'number' &&
+    photo.width > 0 &&
+    photo.height > 0
+  ) {
+    ratio = photo.width / photo.height;
+  }
+
+  if (ratio !== null) {
+    const normalizedRot = (((photo.rotation || 0) % 360) + 360) % 360;
+    if (normalizedRot === 90 || normalizedRot === 270) {
+      ratio = 1 / ratio;
+    }
+    return Math.max(MIN_JUSTIFIED_ASPECT, Math.min(MAX_JUSTIFIED_ASPECT, ratio));
+  }
+
+  return parseClampedAspectRatio(photo.exif?.dimensions, photo.rotation || 0);
+}
+
 export interface JustifiedLayoutItem {
   photo: PhotoAsset;
   index: number;
@@ -179,7 +218,7 @@ export function buildJustifiedLayout(params: {
 
   for (let i = 0; i < photos.length; i++) {
     const photo = photos[i];
-    const ratio = parseClampedAspectRatio(photo.exif?.dimensions, photo.rotation || 0);
+    const ratio = resolvePhotoAspectRatio(photo);
     rowPhotos.push({ photo, index: i, ratio });
     rowRatioSum += ratio;
 

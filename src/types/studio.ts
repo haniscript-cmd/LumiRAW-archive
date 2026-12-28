@@ -98,6 +98,11 @@ export interface PhotoAsset {
   jpgPath?: string;
   /** Real absolute on-disk rendered edit path (populated in Electron desktop app) */
   editedPath?: string;
+  /** Natural image dimensions (captured from EXIF/embedded JPEG or img onLoad) */
+  width?: number;
+  height?: number;
+  /** Cached unrotated width/height aspect ratio for Justified layout */
+  aspectRatio?: number;
   nefHandle?: any; // FileSystemFileHandle
   jpgHandle?: any; // FileSystemFileHandle
   thumbBlob?: Blob;

@@ -151,10 +151,12 @@ import {
 import {
   addCategoryToPhotos,
   clearActiveDraggedPhotoIds,
+  clearInternalDragActive,
   copyPhotosIntoTargetProject,
   decodeDraggedPhotoIds,
   getActiveDraggedPhotoIds,
   hasPhotoDragPayload,
+  isInternalDragActive,
   PHOTO_DRAG_MIME,
 } from './utils/gridSelectionAndDrag';
 import { GlobalSearchBar } from './components/GlobalSearchBar';
@@ -174,7 +176,8 @@ import {
   openProjectFromElectronDialog,
   saveProjectToFile,
 } from './utils/projectFile';
-import { buildLumiMediaUrl, getLumiNative } from './utils/nativeBridge';
+import { buildLumiMediaUrl, getLumiNative, LumiUpdateStatus } from './utils/nativeBridge';
+import { createPrioritizedQueue } from './utils/thumbQueue';
 import {
   installGlobalErrorHandlers,
   logError,
@@ -301,6 +304,155 @@ export default function App() {
 
   useEffect(() => {
     return startNativeBridgeHeartbeat();
+  }, []);
+
+  // Built-in GitHub auto-updater state & listeners
+  const [updateStatus, setUpdateStatus] = useState<LumiUpdateStatus>({
+    state: 'idle',
+    currentVersion: '0.1.0',
+  });
+  const [updateToastDismissed, setUpdateToastDismissed] = useState(false);
+
+  useEffect(() => {
+    const native = getLumiNative();
+    if (!native?.updater) return;
+    let mounted = true;
+    void native.updater
+      .getVersion()
+      .then((ver) => {
+        if (!mounted || !ver) return;
+        setUpdateStatus((prev) => ({ ...prev, currentVersion: ver }));
+      })
+      .catch(() => {});
+    const unsubscribe = native.updater.onStatus((next) => {
+      if (!mounted) return;
+      setUpdateStatus(next);
+      if (next.state === 'available' || next.state === 'downloaded') {
+        setUpdateToastDismissed(false);
+      }
+    });
+    return () => {
+      mounted = false;
+      unsubscribe();
+    };
+  }, []);
+
+  const handleCheckForUpdates = useCallback(async () => {
+    const native = getLumiNative();
+    if (!native?.updater) {
+      setUpdateStatus((prev) => ({
+        ...prev,
+        state: 'dev-disabled',
+        message: 'Auto-updates run inside the installed Windows app (haniscript-cmd/LumiRAW).',
+      }));
+      return;
+    }
+    setUpdateStatus((prev) => ({
+      ...prev,
+      state: 'checking',
+      message: 'Checking GitHub Releases…',
+    }));
+    try {
+      const res = await native.updater.checkForUpdates();
+      setUpdateStatus(res);
+      if (res.state === 'available' || res.state === 'downloaded') {
+        setUpdateToastDismissed(false);
+      }
+    } catch (err: any) {
+      setUpdateStatus((prev) => ({
+        ...prev,
+        state: 'error',
+        message: err?.message || 'Unable to check for updates.',
+      }));
+    }
+  }, []);
+
+  const handleDownloadUpdate = useCallback(async () => {
+    const native = getLumiNative();
+    if (!native?.updater) return;
+    setUpdateToastDismissed(false);
+    setUpdateStatus((prev) => ({
+      ...prev,
+      state: 'downloading',
+      progressPercent: prev.progressPercent || 0,
+      message: 'Downloading update…',
+    }));
+    const res = await native.updater.downloadUpdate();
+    if (!res.ok) {
+      setUpdateStatus((prev) => ({
+        ...prev,
+        state: 'error',
+        message: res.error || 'Failed to download update.',
+      }));
+    }
+  }, []);
+
+  const handleInstallUpdateNow = useCallback(async () => {
+    const native = getLumiNative();
+    if (!native?.updater) return;
+    await native.updater.installUpdateNow();
+  }, []);
+
+  // Bounded RAW thumbnail queue (strict max concurrency = 4) with viewport prioritization
+  const rawThumbQueueRef = useRef(createPrioritizedQueue<void>(4));
+  const pendingPhotoDimsRef = useRef<Map<string, { width: number; height: number }>>(new Map());
+  const photoDimsFlushTimerRef = useRef<number | null>(null);
+
+  const handleVisiblePhotoIdsChange = useCallback((visibleIds: string[]) => {
+    rawThumbQueueRef.current.prioritize(visibleIds);
+  }, []);
+
+  const handlePhotoDimensionsLoaded = useCallback(
+    (photoId: string, width: number, height: number) => {
+      if (width <= 0 || height <= 0) return;
+      pendingPhotoDimsRef.current.set(photoId, { width, height });
+      if (photoDimsFlushTimerRef.current !== null) return;
+      photoDimsFlushTimerRef.current = window.setTimeout(() => {
+        photoDimsFlushTimerRef.current = null;
+        if (pendingPhotoDimsRef.current.size === 0) return;
+        const batch = new Map(pendingPhotoDimsRef.current);
+        pendingPhotoDimsRef.current.clear();
+        React.startTransition(() => {
+          setPhotos((prev) => {
+            let changed = false;
+            const next = prev.map((p) => {
+              const dims = batch.get(p.id);
+              if (!dims) return p;
+              const nextRatio = dims.width / dims.height;
+              if (
+                p.width === dims.width &&
+                p.height === dims.height &&
+                typeof p.aspectRatio === 'number' &&
+                Math.abs(p.aspectRatio - nextRatio) < 0.005
+              ) {
+                return p;
+              }
+              changed = true;
+              return {
+                ...p,
+                width: dims.width,
+                height: dims.height,
+                aspectRatio: nextRatio,
+                exif:
+                  !p.exif.dimensions || p.exif.dimensions === '0 × 0'
+                    ? { ...p.exif, dimensions: `${dims.width} × ${dims.height}` }
+                    : p.exif,
+              };
+            });
+            return changed ? next : prev;
+          });
+        });
+      }, 120);
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (photoDimsFlushTimerRef.current !== null) {
+        window.clearTimeout(photoDimsFlushTimerRef.current);
+      }
+    };
   }, []);
 
   const handleUpdateSettings = useCallback((partial: Partial<StudioSettings>) => {
@@ -2540,10 +2692,12 @@ export default function App() {
         {
           thumbUrl: string;
           fullUrl: string;
-          thumbBlob: Blob;
-          fullBlob: Blob;
+          thumbBlob?: Blob;
+          fullBlob?: Blob;
           extractedByteLength: number;
           dimensions: string;
+          width?: number;
+          height?: number;
           orientationDegrees: number;
           exif?: ExtractedExifFields;
         }
@@ -2581,13 +2735,20 @@ export default function App() {
               const nextRotation = hasSavedRot
                 ? p.rotation || 0
                 : upd.orientationDegrees;
+              const nextWidth = upd.width && upd.width > 0 ? upd.width : p.width;
+              const nextHeight = upd.height && upd.height > 0 ? upd.height : p.height;
+              const nextAspectRatio =
+                nextWidth && nextHeight ? nextWidth / nextHeight : p.aspectRatio;
               return {
                 ...p,
                 thumbnailUrl: upd.thumbUrl,
                 fullResUrl: upd.fullUrl,
-                thumbBlob: upd.thumbBlob,
-                fullBlob: upd.fullBlob,
+                thumbBlob: upd.thumbBlob ?? p.thumbBlob,
+                fullBlob: upd.fullBlob ?? p.fullBlob,
                 extractedJpegSize: upd.extractedByteLength,
+                width: nextWidth,
+                height: nextHeight,
+                aspectRatio: nextAspectRatio,
                 rotation: nextRotation,
                 exif: {
                   camera: upd.exif?.camera || p.exif.camera,
@@ -2623,74 +2784,97 @@ export default function App() {
         }
       };
 
+      const parseDimsPair = (dimStr?: string): { width?: number; height?: number } => {
+        if (!dimStr) return {};
+        const m = dimStr.match(/(\d+)\s*[×xX]\s*(\d+)/);
+        if (!m) return {};
+        const w = Number(m[1]);
+        const h = Number(m[2]);
+        return w > 0 && h > 0 ? { width: w, height: h } : {};
+      };
+
+      const queue = rawThumbQueueRef.current;
+
       for (const asset of assetsToExtract) {
-        const sourceFile = asset.nefFile || asset.jpgFile;
-        if (!sourceFile) {
-          // Electron fallback when only diskPath exists (e.g., New Project Source Folder scan)
-          const native = getLumiNative();
-          const diskPath = asset.nefPath || asset.jpgPath || asset.filePath;
-          if (native && diskPath) {
-            if (asset.format === 'JPG' && instantUpdates.has(asset.id)) {
-              finishOne();
-              continue;
-            }
-            native.fs
-              .readFile(diskPath)
-              .then((ab) => {
-                const fileName = asset.displayFilename || 'photo.nef';
-                const syntheticFile = new File([ab], fileName, {
-                  lastModified: asset.lastModified || Date.now(),
-                });
-                return pool.processFile(asset.id, syntheticFile, 480, true);
-              })
-              .then(
-                ({
-                  thumbBlob,
-                  fullBlob,
-                  extractedByteLength,
-                  dimensions,
-                  orientationDegrees,
-                  exif,
-                }) => {
-                  const thumbUrl = URL.createObjectURL(thumbBlob);
-                  const fullUrl =
-                    fullBlob && fullBlob !== thumbBlob
-                      ? URL.createObjectURL(fullBlob)
-                      : thumbUrl;
-                  objectUrlsRef.current.push(thumbUrl);
-                  if (fullUrl !== thumbUrl) objectUrlsRef.current.push(fullUrl);
-                  latestFilename = asset.displayFilename;
-                  pendingUpdates.set(asset.id, {
-                    thumbUrl,
-                    fullUrl,
-                    thumbBlob,
-                    fullBlob: fullBlob || thumbBlob,
-                    extractedByteLength,
-                    dimensions,
-                    orientationDegrees: orientationDegrees || 0,
-                    exif,
-                  });
-                  finishOne();
+        const native = getLumiNative();
+        const diskPath = asset.nefPath || asset.jpgPath || asset.filePath;
+
+        // Electron fast-path for local RAW files: extract ONLY embedded JPEG bytes in main process
+        // through strict bounded concurrency queue (max 4), never transferring 30MB RAW over IPC.
+        if (native?.raw?.extractThumb && diskPath && asset.format !== 'JPG') {
+          void queue.enqueue({
+            id: asset.id,
+            run: async (signal) => {
+              if (signal.aborted) return;
+              try {
+                const res = await native.raw!.extractThumb(diskPath);
+                if (signal.aborted) return;
+                if (!res.ok || !res.jpegBytes || res.jpegBytes.byteLength === 0) {
+                  throw new Error(res.error || 'No embedded JPEG preview');
                 }
-              )
-              .catch((err) => finishOne(err, asset.displayFilename));
-            continue;
-          }
+                const copy = new Uint8Array(res.jpegBytes.byteLength);
+                copy.set(res.jpegBytes);
+                const thumbBlob = new Blob([copy], { type: 'image/jpeg' });
+                const thumbUrl = URL.createObjectURL(thumbBlob);
+                objectUrlsRef.current.push(thumbUrl);
+                latestFilename = asset.displayFilename;
+                const w = res.width && res.width > 0 ? res.width : undefined;
+                const h = res.height && res.height > 0 ? res.height : undefined;
+                pendingUpdates.set(asset.id, {
+                  thumbUrl,
+                  fullUrl: thumbUrl,
+                  thumbBlob,
+                  fullBlob: thumbBlob,
+                  extractedByteLength: copy.byteLength,
+                  dimensions: w && h ? `${w} × ${h}` : '',
+                  width: w,
+                  height: h,
+                  orientationDegrees: res.orientationDegrees || 0,
+                  exif: res.exif
+                    ? {
+                        camera: res.exif.camera || res.exif.make,
+                        lens: res.exif.lens,
+                        focalLength: res.exif.focalLength,
+                        aperture: res.exif.aperture,
+                        shutterSpeed: res.exif.shutter,
+                        iso: res.exif.iso,
+                      }
+                    : undefined,
+                });
+                finishOne();
+              } catch (err) {
+                finishOne(err, asset.displayFilename);
+              }
+            },
+          });
+          continue;
+        }
+
+        if (asset.format === 'JPG' && instantUpdates.has(asset.id)) {
           finishOne();
           continue;
         }
 
-        pool
-          .processFile(asset.id, sourceFile, 480, true)
-          .then(
-            ({
-              thumbBlob,
-              fullBlob,
-              extractedByteLength,
-              dimensions,
-              orientationDegrees,
-              exif,
-            }) => {
+        const sourceFile = asset.nefFile || asset.jpgFile;
+        if (!sourceFile) {
+          finishOne();
+          continue;
+        }
+
+        void queue.enqueue({
+          id: asset.id,
+          run: async (signal) => {
+            if (signal.aborted) return;
+            try {
+              const {
+                thumbBlob,
+                fullBlob,
+                extractedByteLength,
+                dimensions,
+                orientationDegrees,
+                exif,
+              } = await pool.processFile(asset.id, sourceFile, 480, true);
+              if (signal.aborted) return;
               const thumbUrl = URL.createObjectURL(thumbBlob);
               const fullUrl =
                 fullBlob && fullBlob !== thumbBlob
@@ -2698,7 +2882,7 @@ export default function App() {
                   : thumbUrl;
               objectUrlsRef.current.push(thumbUrl);
               if (fullUrl !== thumbUrl) objectUrlsRef.current.push(fullUrl);
-
+              const parsedDims = parseDimsPair(dimensions);
               latestFilename = asset.displayFilename;
               pendingUpdates.set(asset.id, {
                 thumbUrl,
@@ -2707,13 +2891,17 @@ export default function App() {
                 fullBlob: fullBlob || thumbBlob,
                 extractedByteLength,
                 dimensions,
+                width: parsedDims.width,
+                height: parsedDims.height,
                 orientationDegrees: orientationDegrees || 0,
                 exif,
               });
               finishOne();
+            } catch (err) {
+              finishOne(err, asset.displayFilename);
             }
-          )
-          .catch((err) => finishOne(err, asset.displayFilename));
+          },
+        });
       }
     },
     []
@@ -4728,26 +4916,38 @@ export default function App() {
     [notifyStatus]
   );
 
-  // Ensure file-drop overlay never stays stuck after any drag ends, drops, blurs, or clicks
+  // Ensure file-drop overlay never stays stuck after any drag ends, drops, blurs, Esc, or clicks
   useEffect(() => {
-    const clearDragOverlay = () => {
+    const clearDragOverlay = (cooldownMs = 350) => {
       setIsDraggingOver(false);
       setNavDropTarget(null);
-      clearActiveDraggedPhotoIds();
+      clearActiveDraggedPhotoIds(cooldownMs);
+      clearInternalDragActive(cooldownMs);
     };
-    window.addEventListener('dragend', clearDragOverlay, true);
-    window.addEventListener('drop', clearDragOverlay, true);
-    window.addEventListener('blur', clearDragOverlay);
-    window.addEventListener('mousedown', clearDragOverlay, true);
+    const onPointerOrDrag = () => clearDragOverlay(350);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') clearDragOverlay(0);
+    };
+    window.addEventListener('dragend', onPointerOrDrag, true);
+    window.addEventListener('drop', onPointerOrDrag, true);
+    window.addEventListener('pointerup', onPointerOrDrag, true);
+    window.addEventListener('pointercancel', onPointerOrDrag, true);
+    window.addEventListener('blur', onPointerOrDrag);
+    window.addEventListener('mousedown', onPointerOrDrag, true);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
-      window.removeEventListener('dragend', clearDragOverlay, true);
-      window.removeEventListener('drop', clearDragOverlay, true);
-      window.removeEventListener('blur', clearDragOverlay);
-      window.removeEventListener('mousedown', clearDragOverlay, true);
+      window.removeEventListener('dragend', onPointerOrDrag, true);
+      window.removeEventListener('drop', onPointerOrDrag, true);
+      window.removeEventListener('pointerup', onPointerOrDrag, true);
+      window.removeEventListener('pointercancel', onPointerOrDrag, true);
+      window.removeEventListener('blur', onPointerOrDrag);
+      window.removeEventListener('mousedown', onPointerOrDrag, true);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
   }, []);
 
   const isExternalFileDragEvent = (e: React.DragEvent): boolean => {
+    if (isInternalDragActive()) return false;
     const types = Array.from(e.dataTransfer?.types || []);
     if (
       types.includes('application/x-luminance-category') ||
@@ -5681,6 +5881,8 @@ export default function App() {
                 onRotateSelection={handleRotateSelection}
                 onDeleteSelection={handleDeleteSelection}
                 showHoverMetadataInJustified={studioSettings.showHoverMetadataInJustified}
+                onPhotoDimensionsLoaded={handlePhotoDimensionsLoaded}
+                onVisiblePhotoIdsChange={handleVisiblePhotoIdsChange}
               />
             </div>
           )}
@@ -5796,6 +5998,8 @@ export default function App() {
                   onRotateSelection={handleRotateSelection}
                   onDeleteSelection={handleDeleteSelection}
                   showHoverMetadataInJustified={studioSettings.showHoverMetadataInJustified}
+                  onPhotoDimensionsLoaded={handlePhotoDimensionsLoaded}
+                  onVisiblePhotoIdsChange={handleVisiblePhotoIdsChange}
                 />
               </div>
 
@@ -5851,6 +6055,66 @@ export default function App() {
               {statusMessage}
             </div>
           )}
+
+          {/* Non-intrusive GitHub Auto-Update Toast */}
+          {!updateToastDismissed &&
+            (updateStatus.state === 'available' ||
+              updateStatus.state === 'downloading' ||
+              updateStatus.state === 'downloaded') && (
+              <div
+                data-testid="app-update-toast"
+                className="fixed bottom-4 left-4 z-50 w-72 rounded-xl bg-[#141518]/98 border border-amber-500/45 shadow-2xl p-3 space-y-2 backdrop-blur-sm"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-neutral-100">
+                      {updateStatus.state === 'downloaded'
+                        ? `Update v${updateStatus.version} Ready`
+                        : updateStatus.state === 'downloading'
+                        ? 'Downloading Update…'
+                        : `LumiRaw v${updateStatus.version} Available`}
+                    </div>
+                    <div className="text-[11px] text-neutral-400 mt-0.5 leading-snug">
+                      {updateStatus.message || `Current version: v${updateStatus.currentVersion}`}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label="Dismiss update notification"
+                    onClick={() => setUpdateToastDismissed(true)}
+                    className="p-0.5 rounded text-neutral-500 hover:text-neutral-200 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                {updateStatus.state === 'downloading' && (
+                  <div className="h-1.5 w-full rounded-full bg-neutral-800 overflow-hidden">
+                    <div
+                      className="h-full bg-amber-400 transition-all duration-150"
+                      style={{ width: `${Math.max(2, updateStatus.progressPercent || 0)}%` }}
+                    />
+                  </div>
+                )}
+                {updateStatus.state === 'available' && (
+                  <button
+                    type="button"
+                    onClick={handleDownloadUpdate}
+                    className="w-full h-7 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 text-[11px] font-semibold cursor-pointer transition-colors"
+                  >
+                    Download Update
+                  </button>
+                )}
+                {updateStatus.state === 'downloaded' && (
+                  <button
+                    type="button"
+                    onClick={handleInstallUpdateNow}
+                    className="w-full h-7 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-neutral-950 text-[11px] font-semibold cursor-pointer transition-colors"
+                  >
+                    Restart &amp; Install
+                  </button>
+                )}
+              </div>
+            )}
         </div>
 
         {/* Drag & Drop Full-Screen Overlay (external OS files only) */}
@@ -6053,6 +6317,10 @@ export default function App() {
         onDeleteCustomTheme={handleDeleteCustomTheme}
         onExportSessionJson={handleExportSessionJson}
         onImportSessionJson={handleImportSessionJson}
+        updateStatus={updateStatus}
+        onCheckForUpdates={handleCheckForUpdates}
+        onDownloadUpdate={handleDownloadUpdate}
+        onInstallUpdate={handleInstallUpdateNow}
       />
 
       {/* Subfolder Discovery Modal */}

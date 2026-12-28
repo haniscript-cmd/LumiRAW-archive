@@ -207,8 +207,10 @@ async function readDiskBytesViaElectron(diskPath: string | undefined): Promise<U
  * - Never revokes thumbnail URLs owned outside this cache.
  */
 export async function resolveTrueFullResPreview(
-  photo: PhotoAsset
+  photo: PhotoAsset,
+  signal?: AbortSignal
 ): Promise<FullResPreviewEntry | null> {
+  if (signal?.aborted) return null;
   const key = cacheKeyForPhoto(photo);
   const hit = fullResCache.get(key);
   if (hit) return hit;
@@ -287,6 +289,7 @@ export async function resolveTrueFullResPreview(
         }
       }
 
+      if (signal?.aborted) return null;
       if (rawFile && rawFile.size > 0) {
         const buffer = await withTimeout(
           rawFile.arrayBuffer(),
@@ -301,6 +304,7 @@ export async function resolveTrueFullResPreview(
         }
       }
 
+      if (signal?.aborted) return null;
       if (rawBytes && rawBytes.byteLength > 0) {
         const sensorDims = readRawSensorDimensions(rawBytes);
         const extracted = extractLargestJpegFromBuffer(rawBytes);
@@ -378,6 +382,7 @@ export async function resolveTrueFullResPreview(
           return entry;
         }
 
+        if (signal?.aborted) return null;
         // Fallback: full-resolution LibRaw WASM decode with strict timeout
         try {
           logDebug('raw', `Attempting libraw-wasm full decode for ${photo.displayFilename}`);

@@ -46,6 +46,33 @@ import {
   removeItemsFromRawQueue,
 } from '../utils/rawConverterQueue';
 import { ContextMenuItem } from './ContextMenu';
+import { getLumiNative } from '../utils/nativeBridge';
+
+const RAW_CONVERTER_OUTPUT_DIR_KEY = 'lumiraw_raw_converter_output_dir_v1';
+
+function joinOutputPath(dirPath: string, fileName: string): string {
+  const sep = dirPath.includes('\\') ? '\\' : '/';
+  const cleanDir = dirPath.replace(/[\\/]+$/, '');
+  return `${cleanDir}${sep}${fileName}`;
+}
+
+function loadSavedOutputDirPath(): string {
+  try {
+    return localStorage.getItem(RAW_CONVERTER_OUTPUT_DIR_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+function saveOutputDirPath(dirPath: string): void {
+  try {
+    if (dirPath) {
+      localStorage.setItem(RAW_CONVERTER_OUTPUT_DIR_KEY, dirPath);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 export interface OtherProjectSource {
   id: string;
@@ -291,6 +318,7 @@ const RawConverterModalImpl: React.FC<RawConverterModalProps> = ({
   const [concurrency, setConcurrency] = useState(4);
   const [alwaysAskOutputDir, setAlwaysAskOutputDir] = useState(true);
   const [localOutputDirHandle, setLocalOutputDirHandle] = useState<any | null>(null);
+  const [outputDirPath, setOutputDirPath] = useState<string>(() => loadSavedOutputDirPath());
 
   const [isConverting, setIsConverting] = useState(false);
   const [statusError, setStatusError] = useState<string | null>(null);
@@ -302,6 +330,7 @@ const RawConverterModalImpl: React.FC<RawConverterModalProps> = ({
     etaMs: number;
     filesPerMin: number;
     folderLabel: string;
+    fullOutputPath?: string;
     finished: boolean;
   } | null>(null);
 
@@ -498,6 +527,19 @@ const RawConverterModalImpl: React.FC<RawConverterModalProps> = ({
 
   const handleChooseOutputDir = async () => {
     setStatusError(null);
+    const native = getLumiNative();
+    if (native) {
+      try {
+        const picked = await native.fs.pickDirectory(outputDirPath || undefined);
+        if (picked) {
+          setOutputDirPath(picked);
+          saveOutputDirPath(picked);
+        }
+      } catch {
+        setStatusError('Could not pick output directory.');
+      }
+      return;
+    }
     const pickRes = await pickDirectorySafe(activeDirHandle, 'luminance-raw-export');
     if (pickRes.status === 'picked' && pickRes.handle) {
       setLocalOutputDirHandle(pickRes.handle);
@@ -551,26 +593,58 @@ const RawConverterModalImpl: React.FC<RawConverterModalProps> = ({
       }
 
       // Always prompt for output directory on export when enabled or none chosen yet
+      const native = getLumiNative();
+      let targetNativeDirPath = outputDirPath;
       let targetDir = activeDirHandle;
-      const hasDirPicker = typeof (window as any).showDirectoryPicker === 'function';
-      if (hasDirPicker && (alwaysAskOutputDir || !targetDir)) {
-        const pickRes = await pickDirectorySafe(activeDirHandle, 'luminance-raw-export');
-        if (pickRes.status === 'cancelled') return; // User cancelled picker
-        if (pickRes.status === 'picked' && pickRes.handle) {
-          targetDir = pickRes.handle;
-          setLocalOutputDirHandle(pickRes.handle);
-          onRememberExportDirHandle(pickRes.handle);
-        } else {
-          // Embedded iframe or unavailable picker -> seamlessly download JPEGs directly
-          targetDir = null;
+
+      if (native) {
+        if (alwaysAskOutputDir || !targetNativeDirPath) {
+          const picked = await native.fs.pickDirectory(targetNativeDirPath || undefined);
+          if (!picked) return; // User cancelled picker
+          targetNativeDirPath = picked;
+          setOutputDirPath(picked);
+          saveOutputDirPath(picked);
+        }
+        targetDir = null;
+      } else {
+        const hasDirPicker = typeof (window as any).showDirectoryPicker === 'function';
+        if (hasDirPicker && (alwaysAskOutputDir || !targetDir)) {
+          const pickRes = await pickDirectorySafe(activeDirHandle, 'luminance-raw-export');
+          if (pickRes.status === 'cancelled') return; // User cancelled picker
+          if (pickRes.status === 'picked' && pickRes.handle) {
+            targetDir = pickRes.handle;
+            setLocalOutputDirHandle(pickRes.handle);
+            onRememberExportDirHandle(pickRes.handle);
+          } else {
+            // Embedded iframe or unavailable picker -> seamlessly download JPEGs directly
+            targetDir = null;
+          }
         }
       }
 
       abortRef.current = false;
       setIsConverting(true);
 
-      const folderLabel = targetDir ? `${targetDir.name}/` : 'Browser Downloads/';
-      const existingNames = targetDir ? await listDirectoryFilenames(targetDir) : new Set<string>();
+      const fullOutputPath = native && targetNativeDirPath ? targetNativeDirPath : undefined;
+      const folderLabel = fullOutputPath
+        ? fullOutputPath
+        : targetDir
+        ? `${targetDir.name}/`
+        : 'Browser Downloads/';
+      const existingNames = new Set<string>();
+      if (native && targetNativeDirPath) {
+        try {
+          const entries = await native.fs.listDir(targetNativeDirPath);
+          for (const entry of entries) {
+            if (entry.isFile && entry.name) existingNames.add(entry.name.toLowerCase());
+          }
+        } catch {
+          // Proceed with empty set if dir listing fails
+        }
+      } else if (targetDir) {
+        const list = await listDirectoryFilenames(targetDir);
+        for (const n of list) existingNames.add(n);
+      }
 
       const startTime = performance.now();
       let doneCount = 0;
@@ -585,6 +659,7 @@ const RawConverterModalImpl: React.FC<RawConverterModalProps> = ({
         etaMs: 0,
         filesPerMin: 0,
         folderLabel,
+        fullOutputPath,
         finished: false,
       });
 
@@ -633,6 +708,7 @@ const RawConverterModalImpl: React.FC<RawConverterModalProps> = ({
           etaMs,
           filesPerMin,
           folderLabel,
+          fullOutputPath,
           finished: forceFinished || finished === totalCount,
         });
       };
@@ -666,7 +742,11 @@ const RawConverterModalImpl: React.FC<RawConverterModalProps> = ({
             const finalName = resolveNonCollidingFilename(desiredName, existingNames);
             existingNames.add(finalName.toLowerCase());
 
-            if (targetDir && typeof targetDir.getFileHandle === 'function') {
+            if (native && targetNativeDirPath) {
+              const bytes = new Uint8Array(await result.blob.arrayBuffer());
+              const outFilePath = joinOutputPath(targetNativeDirPath, finalName);
+              await native.fs.writeFile(outFilePath, bytes);
+            } else if (targetDir && typeof targetDir.getFileHandle === 'function') {
               const outHandle = await targetDir.getFileHandle(finalName, { create: true });
               const writable = await outHandle.createWritable();
               await writable.write(result.blob);
@@ -714,6 +794,7 @@ const RawConverterModalImpl: React.FC<RawConverterModalProps> = ({
       isConverting,
       queue,
       activeDirHandle,
+      outputDirPath,
       alwaysAskOutputDir,
       onRememberExportDirHandle,
       onUpdateQueue,
@@ -832,14 +913,24 @@ const RawConverterModalImpl: React.FC<RawConverterModalProps> = ({
   );
 
   const handleOpenOutputFolder = async () => {
-    const label = progressStats?.folderLabel || activeDirHandle?.name || 'Converted_JPEGs';
-    const openedNative = await tryOpenNativeFolderInExe(label);
+    const target =
+      progressStats?.fullOutputPath ||
+      outputDirPath ||
+      progressStats?.folderLabel ||
+      activeDirHandle?.name ||
+      '';
+    if (!target) {
+      setNativeFolderNotice('Choose an output folder first.');
+      window.setTimeout(() => setNativeFolderNotice(null), 4000);
+      return;
+    }
+    const openedNative = await tryOpenNativeFolderInExe(target);
     if (!openedNative) {
       const isElectron = Boolean(typeof window !== 'undefined' && window.lumiNative?.isElectron);
       setNativeFolderNotice(
         isElectron
-          ? `Could not locate "${label}" on disk. Choose an output folder first.`
-          : `Saved to ${label}. Direct folder opening works inside the desktop .EXE app.`
+          ? `Could not locate "${target}" on disk. Choose an output folder first.`
+          : `Saved to ${target}. Direct folder opening works inside the desktop .EXE app.`
       );
       window.setTimeout(() => setNativeFolderNotice(null), 4500);
     }
@@ -1215,8 +1306,8 @@ const RawConverterModalImpl: React.FC<RawConverterModalProps> = ({
               onClick={handleChooseOutputDir}
               className="w-full h-8 px-3 rounded-md bg-[#141518] hover:bg-[#1B1D21] border border-neutral-800 text-xs text-neutral-300 flex items-center justify-between gap-2 transition-colors cursor-pointer"
             >
-              <span className="truncate">
-                {activeDirHandle ? activeDirHandle.name : 'Choose output folder...'}
+              <span className="truncate" title={outputDirPath || activeDirHandle?.name || ''}>
+                {outputDirPath || (activeDirHandle ? activeDirHandle.name : 'Choose output folder...')}
               </span>
               <FolderOpen className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
             </button>
