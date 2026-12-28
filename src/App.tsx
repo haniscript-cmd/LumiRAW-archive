@@ -1,0 +1,5477 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import React, {
+  startTransition,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  CheckCircle2,
+  Columns,
+  Columns2,
+  Copy,
+  Cpu,
+  Download,
+  Edit3,
+  ExternalLink,
+  Film,
+  FolderCog,
+  FolderOpen,
+  FolderPlus,
+  Grid,
+  HelpCircle,
+  Layers,
+  Maximize2,
+  Minimize2,
+  Minus,
+  Plus,
+  RotateCcw,
+  RotateCw,
+  ScanFace,
+  Search,
+  Settings,
+  Sliders,
+  SlidersHorizontal,
+  Square,
+  Star,
+  Tag,
+  Trash2,
+  UploadCloud,
+  X,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import {
+  Category,
+  CategoryAvatarCrop,
+  ContactSheetCellCrop,
+  ContactSheetSlideOverride,
+  CustomThemeDefinition,
+  DiscoveredSubfolder,
+  ExifFacetFilter,
+  FilterMode,
+  FormatFilter,
+  GridDisplayMode,
+  GridSortBy,
+  GridSortDir,
+  PanelLayoutSizes,
+  PhotoAsset,
+  ProjectSource,
+  RatingFilter,
+  RawQueueItem,
+  SessionPersistenceData,
+  StudioProject,
+  StudioSettings,
+  ViewMode,
+  WorkspaceId,
+} from './types/studio';
+import {
+  computeFilteredPhotos,
+  computeNextFocusAfterFilteredChange,
+  computeNextSelection,
+  deletePhotosFromCatalog,
+  FILE_INPUT_ACCEPT_STRING,
+  filterCategoriesByPrefix,
+  isSupportedPhotoExtension,
+  normalizeShortcutKey,
+  pairFilesIntoAssets,
+  rankCategoriesForRapidHold,
+  RawFileEntry,
+  reorderCategories,
+  resolveCategoryByQuickKey,
+  rotatePhotos,
+  toggleCategoryOnPhotos,
+} from './utils/cullingLogic';
+import {
+  isPhotoEdited,
+  parseXmpSidecarText,
+  partitionMediaAndSidecars,
+} from './utils/xmpSidecar';
+import {
+  launchExternalEditor,
+  normalizeExternalEditors,
+} from './utils/externalEditors';
+import { ExternalEditorId } from './types/studio';
+import { ExtractedExifFields, NefWorkerPool } from './utils/nefExtractor';
+import {
+  DEFAULT_CATEGORIES,
+  generateSampleStudioAssets,
+} from './utils/sampleStudioGenerator';
+import {
+  applySessionToAssets,
+  clearSavedStudioSessionFromIndexedDB,
+  DEFAULT_PANEL_LAYOUT_SIZES,
+  exportSessionJsonFile,
+  loadFullStudioSessionFromIndexedDB,
+  loadPanelLayoutSizes,
+  loadSessionFromLocal,
+  saveFullStudioSessionToIndexedDB,
+  saveLightweightProjectsMetaToLocal,
+  savePanelLayoutSizes,
+  saveSessionToLocal,
+} from './utils/sessionStorage';
+import { CategorySidebar } from './components/CategorySidebar';
+import { VirtualPhotoGrid } from './components/VirtualPhotoGrid';
+import { LoupeContextMenuActions, LoupeViewer } from './components/LoupeViewer';
+import { HoldToTagHud } from './components/HoldToTagHud';
+import { QuickCreateTagModal } from './components/QuickCreateTagModal';
+import { ResizeHandle } from './components/ResizeHandle';
+import { ContactSheetModal } from './components/ContactSheetModal';
+import { FileOrganizerModal } from './components/FileOrganizerModal';
+import {
+  addItemsToRawQueue,
+  photoAssetToRawQueueItem,
+} from './utils/rawConverterQueue';
+import { ContextMenu, ContextMenuItem, ContextMenuState } from './components/ContextMenu';
+import { ProjectSourcesModal } from './components/ProjectSourcesModal';
+import { RawConverterModal } from './components/RawConverterModal';
+import { ShortcutsModal } from './components/ShortcutsModal';
+import { StandaloneExeModal } from './components/StandaloneExeModal';
+import {
+  createProjectSource,
+  discoverSubfoldersFromDirHandle,
+  discoverSubfoldersFromFileList,
+  ensureProjectSources,
+  filterPhotosByEnabledSources,
+  findParentSourceForFolder,
+  mergeIncomingSourcePhotos,
+  reconcileResyncedSourcePhotos,
+  removeProjectSource,
+  renameProjectSource,
+  syncSourcePhotoCounts,
+  toggleProjectSourceEnabled,
+} from './utils/projectSources';
+import {
+  addCategoryToPhotos,
+  clearActiveDraggedPhotoIds,
+  copyPhotosIntoTargetProject,
+  decodeDraggedPhotoIds,
+  getActiveDraggedPhotoIds,
+  hasPhotoDragPayload,
+  PHOTO_DRAG_MIME,
+} from './utils/gridSelectionAndDrag';
+import { GlobalSearchBar } from './components/GlobalSearchBar';
+import { LumiLogo } from './components/LumiLogo';
+import { SettingsModal } from './components/SettingsModal';
+import { SubfolderPickerModal } from './components/SubfolderPickerModal';
+import { TagAvatarCropModal } from './components/TagAvatarCropModal';
+import {
+  generateAutoTagAvatarFromPhoto,
+  pickDefaultTagAvatarPhoto,
+} from './utils/faceAvatar';
+import {
+  DEFAULT_STUDIO_SETTINGS,
+  loadStudioSettings,
+  saveStudioSettings,
+} from './utils/settingsStore';
+import {
+  applyThemeToDocument,
+  loadCustomThemes,
+  saveCustomThemes,
+} from './utils/themeSystem';
+import { applyFontSettingsToDocument } from './utils/fontSystem';
+import { loadAndRegisterAllUploadedFonts } from './utils/fontStorage';
+import {
+  copyPhotosToClipboard,
+  exportPhotosToDirectory,
+} from './utils/externalExport';
+import {
+  isDesktopWrapperEnvironment,
+  pickDirectorySafe,
+  startNativeBridgeHeartbeat,
+  tryWindowControl,
+} from './utils/folderOpener';
+import { useHorizontalWheelScroll } from './utils/useHorizontalWheelScroll';
+import {
+  clampGridColumns,
+  sortPhotosForGrid,
+} from './utils/workspaceEnhancements';
+import { getGridSortLabel, setRatingOnPhotos } from './utils/exifAndRating';
+
+function getInitialCategories(): Category[] {
+  if (
+    typeof window !== 'undefined' &&
+    Array.isArray((window as any).__INITIAL_CATEGORIES__) &&
+    (window as any).__INITIAL_CATEGORIES__.length > 0
+  ) {
+    return (window as any).__INITIAL_CATEGORIES__;
+  }
+  return [];
+}
+
+export default function App() {
+  // Multi-Project Workspace State (clean empty zero-state startup)
+  const [projects, setProjects] = useState<StudioProject[]>(() => [
+    {
+      id: 'proj_default_1',
+      name: 'Project 1',
+      folderName: 'Catalog_1',
+      sources: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      categories: getInitialCategories(),
+      photos: [],
+      contactSheetCrops: {},
+      slideOverrides: {},
+      viewMode: 'split',
+      filterMode: 'all',
+      selectedCategoryIds: [],
+      excludedCategoryIds: [],
+      focusedPhotoId: null,
+    },
+  ]);
+  const [activeProjectId, setActiveProjectId] = useState<string>('proj_default_1');
+  const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
+  const [editingProjectName, setEditingProjectName] = useState<string>('');
+
+  // Active Project Studio State
+  const [folderName, setFolderName] = useState<string>('Catalog_1');
+  const [dirHandle, setDirHandle] = useState<any | null>(null);
+  const [projectSources, setProjectSources] = useState<ProjectSource[]>([]);
+  const [categories, setCategories] = useState<Category[]>(getInitialCategories);
+  const [photos, setPhotos] = useState<PhotoAsset[]>([]);
+  const [contactSheetCrops, setContactSheetCrops] = useState<
+    Record<string, ContactSheetCellCrop>
+  >({});
+  const [slideOverrides, setSlideOverrides] = useState<
+    Record<string, ContactSheetSlideOverride>
+  >({});
+  const [isSessionRestored, setIsSessionRestored] = useState(false);
+  const [lastAutoSaveTime, setLastAutoSaveTime] = useState<number | null>(null);
+
+  // Studio Settings & Dynamic Theme System
+  const [studioSettings, setStudioSettings] = useState<StudioSettings>(loadStudioSettings);
+  const [customThemes, setCustomThemes] = useState<CustomThemeDefinition[]>(loadCustomThemes);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [loupeFullscreen, setLoupeFullscreen] = useState(false);
+  const [loupeShowEdited, setLoupeShowEdited] = useState(false);
+  const [loupeCompareMode, setLoupeCompareMode] = useState(false);
+  const [avatarCropCategoryId, setAvatarCropCategoryId] = useState<string | null>(null);
+  const avatarAttemptedRef = useRef<Set<string>>(new Set());
+  const avatarInFlightRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    saveStudioSettings(studioSettings);
+  }, [studioSettings]);
+
+  useEffect(() => {
+    saveCustomThemes(customThemes);
+  }, [customThemes]);
+
+  useEffect(() => {
+    applyThemeToDocument(studioSettings.themeId, customThemes);
+  }, [studioSettings.themeId, customThemes]);
+
+  // Register any locally uploaded Beta preview fonts stored in IndexedDB on startup
+  useEffect(() => {
+    void loadAndRegisterAllUploadedFonts();
+  }, []);
+
+  // Apply active Display / Sans / Mono font families immediately to CSS variables
+  useEffect(() => {
+    applyFontSettingsToDocument(studioSettings.fonts);
+  }, [studioSettings.fonts]);
+
+  useEffect(() => {
+    return startNativeBridgeHeartbeat();
+  }, []);
+
+  const handleUpdateSettings = useCallback((partial: Partial<StudioSettings>) => {
+    setStudioSettings((prev) => ({ ...prev, ...partial }));
+  }, []);
+
+  const handleResetSettings = useCallback(() => {
+    setStudioSettings({ ...DEFAULT_STUDIO_SETTINGS });
+  }, []);
+
+  const handleSaveCustomTheme = useCallback((theme: CustomThemeDefinition) => {
+    setCustomThemes((prev) => [...prev, theme]);
+  }, []);
+
+  const handleDeleteCustomTheme = useCallback((themeId: string) => {
+    setCustomThemes((prev) => prev.filter((t) => t.id !== themeId));
+    setStudioSettings((prev) =>
+      prev.themeId === themeId ? { ...prev, themeId: 'dark-lime' } : prev
+    );
+  }, []);
+
+  // Navigation & Filtering State
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [viewMode, setViewMode] = useState<ViewMode>('split');
+  const [filterMode, setFilterMode] = useState<FilterMode>('all');
+  const [selectedCategoryIds, setSelectedCategoryIds] = useState<string[]>([]);
+  const [excludedCategoryIds, setExcludedCategoryIds] = useState<string[]>([]);
+  const [ratingFilter, setRatingFilter] = useState<RatingFilter>(null);
+  const [exifFacetFilter, setExifFacetFilter] = useState<ExifFacetFilter>(null);
+  const [formatFilter, setFormatFilter] = useState<FormatFilter>('ALL');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [thumbnailSize, setThumbnailSize] = useState(220);
+  const [gridCols, setGridCols] = useState(() => clampGridColumns(loadStudioSettings().defaultGridCols));
+  const [gridDisplayMode, setGridDisplayMode] = useState<GridDisplayMode>(() => loadStudioSettings().defaultGridDisplayMode);
+  const [gridSortBy, setGridSortBy] = useState<GridSortBy>(() => loadStudioSettings().defaultGridSortBy);
+  const [gridSortDir, setGridSortDir] = useState<GridSortDir>(() => loadStudioSettings().defaultGridSortDir);
+  const [gridColumns, setGridColumns] = useState(() => clampGridColumns(loadStudioSettings().defaultGridCols));
+  const [autoAdvance, setAutoAdvance] = useState(() => loadStudioSettings().defaultAutoAdvance);
+  const [activeBank, setActiveBank] = useState(0);
+  const globalSearchInputRef = useRef<HTMLInputElement>(null);
+  const projectTabsWheelRef = useHorizontalWheelScroll<HTMLDivElement>();
+  const secondaryToolbarWheelRef = useHorizontalWheelScroll<HTMLDivElement>();
+  const ctrlTagAccumulatedRef = useRef<boolean>(false);
+  const [subfolderPrompt, setSubfolderPrompt] = useState<{
+    rootFolderName: string;
+    rootEntries: RawFileEntry[];
+    rootDirHandle: any | null;
+    subfolders: DiscoveredSubfolder[];
+    intent: { mode: 'auto' | 'append' | 'replace' | 'resync'; resyncSourceId?: string };
+  } | null>(null);
+
+  // Selection & Focus State
+  const [selectedPhotoIds, setSelectedPhotoIds] = useState<Set<string>>(() => new Set());
+  const [focusedPhotoId, setFocusedPhotoId] = useState<string | null>(null);
+  const [lastAnchorId, setLastAnchorId] = useState<string | null>(null);
+
+  // Resizable Panel Layout Sizes (persisted in localStorage)
+  const [panelSizes, setPanelSizes] = useState<PanelLayoutSizes>(loadPanelLayoutSizes);
+  const splitContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => savePanelLayoutSizes(panelSizes), 220);
+    return () => window.clearTimeout(t);
+  }, [panelSizes]);
+
+  // Hold-to-Tag HUD, Freeze Mode (Alt+Shift), Prefix Search & Quick Create Tag (Alt+Ctrl) State
+  const [isHoldingAlt, setIsHoldingAlt] = useState(false);
+  const [isHudFrozen, setIsHudFrozen] = useState(false);
+  const [hudSearchQuery, setHudSearchQuery] = useState('');
+  const [stagedPhotoCategories, setStagedPhotoCategories] = useState<Record<
+    string,
+    string[]
+  > | null>(null);
+  const [modifiedDuringHold, setModifiedDuringHold] = useState(false);
+  const holdStartFocusedIdRef = useRef<string | null>(null);
+  const preHoldPhotoCategoriesRef = useRef<Record<string, string[]> | null>(null);
+  const freezeArmedRef = useRef<boolean>(false);
+  const pendingHoldUsageIdsRef = useRef<Set<string>>(new Set());
+  const altGraphHeldRef = useRef<boolean>(false);
+  const holdCategoriesSnapshotRef = useRef<Category[] | null>(null);
+
+  const [quickCreateTagOpen, setQuickCreateTagOpen] = useState(false);
+  const [quickCreateInitialName, setQuickCreateInitialName] = useState('');
+
+  // Active Full-Window Workspace, Modals, RAW Converter Queue, Context Menu & Undo Delete State
+  const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceId>('catalog');
+  const [isDesktopApp] = useState<boolean>(() => isDesktopWrapperEnvironment());
+  const [isWindowMaximized, setIsWindowMaximized] = useState(false);
+  const [contactSheetScopedPhotoIds, setContactSheetScopedPhotoIds] = useState<string[] | null>(
+    null
+  );
+  const [organizerScopedPhotoIds, setOrganizerScopedPhotoIds] = useState<string[] | null>(null);
+  const [navDropTarget, setNavDropTarget] = useState<string | null>(null);
+  const [projectSourcesOpen, setProjectSourcesOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [exeBuilderOpen, setExeBuilderOpen] = useState(false);
+  const [rawQueue, setRawQueue] = useState<RawQueueItem[]>([]);
+  const [lastExportDirHandle, setLastExportDirHandle] = useState<any | null>(null);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [deletedBatches, setDeletedBatches] = useState<PhotoAsset[][]>([]);
+  const pendingImportIntentRef = useRef<{
+    mode: 'auto' | 'append' | 'replace' | 'resync';
+    resyncSourceId?: string;
+  }>({ mode: 'auto' });
+
+  // Drag & Drop + Worker Import Progress State
+  const [isDraggingOver, setIsDraggingOver] = useState(false);
+  const [importProgress, setImportProgress] = useState<{
+    processed: number;
+    total: number;
+    activeFilename: string;
+  } | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  const workerPoolRef = useRef<NefWorkerPool | null>(null);
+  const objectUrlsRef = useRef<string[]>([]);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const projectFileInputRef = useRef<HTMLInputElement>(null);
+
+  // Initialize Web Worker Pool
+  useEffect(() => {
+    workerPoolRef.current = new NefWorkerPool();
+    return () => {
+      workerPoolRef.current?.destroy();
+      for (const u of objectUrlsRef.current) {
+        URL.revokeObjectURL(u);
+      }
+    };
+  }, []);
+
+  // Clear Alt Hold-to-Tag state whenever the user Alt+Tabs away or the window loses focus
+  useEffect(() => {
+    const clearAltHoldOnBlur = () => {
+      altGraphHeldRef.current = false;
+      holdCategoriesSnapshotRef.current = null;
+      setIsHoldingAlt(false);
+      setModifiedDuringHold(false);
+      holdStartFocusedIdRef.current = null;
+    };
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        clearAltHoldOnBlur();
+      }
+    };
+    window.addEventListener('blur', clearAltHoldOnBlur);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('blur', clearAltHoldOnBlur);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, []);
+
+  // Restore full persisted session (projects, uploaded photos, blobs, tags, rotations, crops, categories) from IndexedDB + localStorage on mount
+  useEffect(() => {
+    let cancelled = false;
+    loadFullStudioSessionFromIndexedDB()
+      .then((restored) => {
+        if (cancelled) return;
+        if (restored) {
+          if (restored.dirHandle) {
+            setDirHandle(restored.dirHandle);
+          }
+          if (Array.isArray(restored.projects) && restored.projects.length > 0) {
+            const normalizedProjects = restored.projects.map((p) => {
+              const ensured = ensureProjectSources(
+                p.folderName,
+                p.dirHandle || null,
+                p.photos,
+                p.sources
+              );
+              return {
+                ...p,
+                sources: ensured.sources,
+                photos: ensured.photos,
+              };
+            });
+            setProjects(normalizedProjects);
+            const targetProj =
+              normalizedProjects.find((p) => p.id === restored.activeProjectId) ||
+              normalizedProjects[0];
+            setActiveProjectId(targetProj.id);
+            setFolderName(targetProj.folderName);
+            setDirHandle(targetProj.dirHandle || restored.dirHandle || null);
+            setProjectSources(targetProj.sources || []);
+            setCategories(Array.isArray(targetProj.categories) ? targetProj.categories : []);
+            setPhotos(targetProj.photos);
+            setContactSheetCrops(targetProj.contactSheetCrops || {});
+            setSlideOverrides(targetProj.slideOverrides || {});
+            if (targetProj.viewMode) setViewMode(targetProj.viewMode);
+            if (targetProj.filterMode) setFilterMode(targetProj.filterMode);
+            setSelectedCategoryIds(targetProj.selectedCategoryIds || []);
+            setExcludedCategoryIds(targetProj.excludedCategoryIds || []);
+            const firstId = targetProj.focusedPhotoId || targetProj.photos[0]?.id || null;
+            setFocusedPhotoId(firstId);
+            setSelectedPhotoIds(firstId ? new Set([firstId]) : new Set());
+          } else {
+            const ensured = ensureProjectSources(
+              restored.folderName,
+              restored.dirHandle || null,
+              restored.photos
+            );
+            setFolderName(restored.folderName);
+            setProjectSources(ensured.sources);
+            if (restored.categories.length > 0) {
+              setCategories(restored.categories);
+            }
+            setPhotos(ensured.photos);
+            if (restored.contactSheetCrops) {
+              setContactSheetCrops(restored.contactSheetCrops);
+            }
+            if (restored.slideOverrides) {
+              setSlideOverrides(restored.slideOverrides);
+            }
+            if (restored.viewMode) {
+              setViewMode(restored.viewMode);
+            }
+            if (restored.filterMode) {
+              setFilterMode(restored.filterMode);
+            }
+            if (restored.selectedCategoryIds) {
+              setSelectedCategoryIds(restored.selectedCategoryIds);
+            }
+            if (restored.excludedCategoryIds) {
+              setExcludedCategoryIds(restored.excludedCategoryIds);
+            }
+            if (ensured.photos.length > 0) {
+              setFocusedPhotoId(ensured.photos[0].id);
+              setSelectedPhotoIds(new Set([ensured.photos[0].id]));
+            } else {
+              setFocusedPhotoId(null);
+              setSelectedPhotoIds(new Set());
+            }
+          }
+          setLastAutoSaveTime(Date.now());
+        } else {
+          // Fallback to localStorage metadata if IndexedDB is empty
+          const saved = loadSessionFromLocal(folderName);
+          if (saved) {
+            if (saved.categories.length > 0) {
+              setCategories(saved.categories);
+            }
+            if (saved.contactSheetCrops) {
+              setContactSheetCrops(saved.contactSheetCrops);
+            }
+            setPhotos((prev) => applySessionToAssets(prev, saved));
+          }
+        }
+        setIsSessionRestored(true);
+      })
+      .catch(() => {
+        if (!cancelled) setIsSessionRestored(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const isImportingBatch = importProgress !== null;
+
+  // Keep latest focusedPhotoId in a ref so navigating photos never rebuilds syncedProjects or triggers auto-save stalls
+  const focusedPhotoIdRef = useRef<string | null>(focusedPhotoId);
+  focusedPhotoIdRef.current = focusedPhotoId;
+
+  // Keep active project's sources counts synchronized with live photos array
+  const liveProjectSources = useMemo(
+    () => syncSourcePhotoCounts(projectSources, photos),
+    [projectSources, photos]
+  );
+
+  // Keep active project synchronized inside `projects` array (without churning on focusedPhotoId arrow navigation)
+  const syncedProjects = useMemo(() => {
+    return projects.map((proj) =>
+      proj.id === activeProjectId
+        ? {
+            ...proj,
+            folderName,
+            dirHandle,
+            sources: liveProjectSources,
+            categories,
+            photos,
+            contactSheetCrops,
+            slideOverrides,
+            viewMode,
+            filterMode,
+            selectedCategoryIds,
+            excludedCategoryIds,
+            focusedPhotoId: focusedPhotoIdRef.current,
+          }
+        : proj
+    );
+  }, [
+    projects,
+    activeProjectId,
+    folderName,
+    dirHandle,
+    liveProjectSources,
+    categories,
+    photos,
+    contactSheetCrops,
+    slideOverrides,
+    viewMode,
+    filterMode,
+    selectedCategoryIds,
+    excludedCategoryIds,
+  ]);
+
+  // Other projects that have tags — ONLY depends on `projects` & `activeProjectId`, never active project edits!
+  const otherProjectsWithTags = useMemo(
+    () =>
+      projects
+        .filter((p) => p.id !== activeProjectId && p.categories.length > 0)
+        .map((p) => ({
+          id: p.id,
+          name: p.name,
+          categories: p.categories,
+        })),
+    [projects, activeProjectId]
+  );
+
+  // Debounced non-blocking auto-save (never blocks UI thread with giant localStorage JSON.stringify or arrow-key churn)
+  const latestSavePayloadRef = useRef({
+    folderName,
+    categories,
+    photos,
+    contactSheetCrops,
+    slideOverrides,
+    viewMode,
+    filterMode,
+    selectedCategoryIds,
+    excludedCategoryIds,
+    focusedPhotoId,
+    autoAdvance,
+    thumbnailSize,
+    syncedProjects,
+    activeProjectId,
+    dirHandle,
+  });
+  latestSavePayloadRef.current = {
+    folderName,
+    categories,
+    photos,
+    contactSheetCrops,
+    slideOverrides,
+    viewMode,
+    filterMode,
+    selectedCategoryIds,
+    excludedCategoryIds,
+    focusedPhotoId,
+    autoAdvance,
+    thumbnailSize,
+    syncedProjects,
+    activeProjectId,
+    dirHandle,
+  };
+
+  // Persist lightweight localStorage backup only when leaving/hiding the tab (never stalls interactive culling)
+  useEffect(() => {
+    const flushLightweightMeta = () => {
+      const snap = latestSavePayloadRef.current;
+      saveLightweightProjectsMetaToLocal(snap.syncedProjects, snap.activeProjectId);
+    };
+    const handleVisibility = () => {
+      if (document.hidden) flushLightweightMeta();
+    };
+    window.addEventListener('pagehide', flushLightweightMeta);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flushLightweightMeta);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!isSessionRestored || isImportingBatch) return;
+
+    let idleId: number | null = null;
+    const timer = window.setTimeout(() => {
+      const snap = latestSavePayloadRef.current;
+      const runSave = () => {
+        saveSessionToLocal(
+          snap.folderName,
+          snap.categories,
+          snap.photos,
+          snap.contactSheetCrops,
+          snap.slideOverrides,
+          snap.excludedCategoryIds
+        );
+        saveFullStudioSessionToIndexedDB(
+          {
+            folderName: snap.folderName,
+            categories: snap.categories,
+            photos: snap.photos,
+            contactSheetCrops: snap.contactSheetCrops,
+            slideOverrides: snap.slideOverrides,
+            viewMode: snap.viewMode,
+            filterMode: snap.filterMode,
+            selectedCategoryIds: snap.selectedCategoryIds,
+            excludedCategoryIds: snap.excludedCategoryIds,
+            focusedPhotoId: snap.focusedPhotoId,
+            autoAdvance: snap.autoAdvance,
+            thumbnailSize: snap.thumbnailSize,
+            savedAt: Date.now(),
+            projects: snap.syncedProjects,
+            activeProjectId: snap.activeProjectId,
+            dirHandle: snap.dirHandle,
+          },
+          true
+        ).then(() => {
+          // Only set once when null so background auto-saves never force pointless full-App re-renders
+          setLastAutoSaveTime((prev) => prev || Date.now());
+        });
+      };
+
+      if (typeof (window as any).requestIdleCallback === 'function') {
+        idleId = (window as any).requestIdleCallback(runSave, { timeout: 2000 });
+      } else {
+        runSave();
+      }
+    }, 1400);
+
+    return () => {
+      window.clearTimeout(timer);
+      if (idleId !== null && typeof (window as any).cancelIdleCallback === 'function') {
+        (window as any).cancelIdleCallback(idleId);
+      }
+    };
+  }, [
+    isSessionRestored,
+    isImportingBatch,
+    folderName,
+    categories,
+    photos,
+    contactSheetCrops,
+    slideOverrides,
+    viewMode,
+    filterMode,
+    selectedCategoryIds,
+    excludedCategoryIds,
+    autoAdvance,
+    thumbnailSize,
+    activeProjectId,
+    projects.length,
+  ]);
+
+  // Hide photos belonging to toggled-off sources without deleting their tags or metadata
+  const visibleSourcePhotos = useMemo(
+    () => filterPhotosByEnabledSources(photos, liveProjectSources),
+    [photos, liveProjectSources]
+  );
+
+  // Compute visible filtered AND sorted photos (including disabled sources, excluded tags, rating & EXIF facets)
+  const filteredPhotos = useMemo(() => {
+    const filtered = computeFilteredPhotos(
+      visibleSourcePhotos,
+      filterMode,
+      selectedCategoryIds,
+      formatFilter,
+      searchQuery,
+      excludedCategoryIds,
+      ratingFilter,
+      exifFacetFilter
+    );
+    return sortPhotosForGrid(filtered, categories, gridSortBy, gridSortDir);
+  }, [
+    visibleSourcePhotos,
+    filterMode,
+    selectedCategoryIds,
+    formatFilter,
+    searchQuery,
+    excludedCategoryIds,
+    ratingFilter,
+    exifFacetFilter,
+    categories,
+    gridSortBy,
+    gridSortDir,
+  ]);
+
+  const activeFilterChips = useMemo(() => {
+    const chips: Array<{ id: string; label: string; tone?: 'amber' | 'rose' | 'sky'; onRemove: () => void }> = [];
+    if (filterMode === 'untagged') {
+      chips.push({ id: 'mode-untagged', label: 'Untagged', onRemove: () => setFilterMode('all') });
+    } else if (filterMode === 'tagged') {
+      chips.push({ id: 'mode-tagged', label: 'Tagged', onRemove: () => setFilterMode('all') });
+    } else if (filterMode === 'edited') {
+      chips.push({ id: 'mode-edited', label: 'Edited', tone: 'amber', onRemove: () => setFilterMode('all') });
+    } else if (filterMode === 'rejected') {
+      chips.push({ id: 'mode-rejected', label: 'Rejected', tone: 'rose', onRemove: () => setFilterMode('all') });
+    }
+    if (ratingFilter) {
+      const label =
+        ratingFilter === 'unrated'
+          ? 'Unrated'
+          : `${ratingFilter.mode === 'gte' ? '≥' : ''}${'★'.repeat(ratingFilter.stars)}`;
+      chips.push({ id: 'rating', label, tone: 'amber', onRemove: () => setRatingFilter(null) });
+    }
+    if (exifFacetFilter) {
+      chips.push({
+        id: `exif-${exifFacetFilter.key}`,
+        label: exifFacetFilter.value,
+        tone: 'sky',
+        onRemove: () => setExifFacetFilter(null),
+      });
+    }
+    for (const cid of selectedCategoryIds) {
+      const cat = categories.find((c) => c.id === cid);
+      if (cat) {
+        chips.push({
+          id: `tag-${cid}`,
+          label: cat.name,
+          onRemove: () => setSelectedCategoryIds((prev) => prev.filter((id) => id !== cid)),
+        });
+      }
+    }
+    for (const cid of excludedCategoryIds) {
+      const cat = categories.find((c) => c.id === cid);
+      if (cat) {
+        chips.push({
+          id: `excl-${cid}`,
+          label: `− ${cat.name}`,
+          tone: 'rose',
+          onRemove: () => setExcludedCategoryIds((prev) => prev.filter((id) => id !== cid)),
+        });
+      }
+    }
+    if (formatFilter !== 'ALL') {
+      chips.push({
+        id: 'format',
+        label: formatFilter,
+        onRemove: () => setFormatFilter('ALL'),
+      });
+    }
+    if (searchQuery.trim().length > 0) {
+      chips.push({
+        id: 'search',
+        label: `"${searchQuery.trim()}"`,
+        onRemove: () => setSearchQuery(''),
+      });
+    }
+    return chips;
+  }, [filterMode, ratingFilter, exifFacetFilter, selectedCategoryIds, excludedCategoryIds, formatFilter, searchQuery, categories]);
+
+  // Track previous filteredPhotos so removing a photo from a filtered category advances to the next photo at the same index instead of jumping to index 0
+  const prevFilteredPhotosRef = useRef<PhotoAsset[]>(filteredPhotos);
+  // Tracks when the user intentionally deselected all photos via Ctrl+Click so the focus recovery effect doesn't immediately re-select photo #1
+  const userClearedSelectionRef = useRef(false);
+
+  useEffect(() => {
+    const prevFiltered = prevFilteredPhotosRef.current;
+    const listChanged = prevFiltered !== filteredPhotos;
+    prevFilteredPhotosRef.current = filteredPhotos;
+
+    if (listChanged) {
+      userClearedSelectionRef.current = false;
+    }
+
+    if (filteredPhotos.length === 0) {
+      setFocusedPhotoId(null);
+      return;
+    }
+    if (!focusedPhotoId && userClearedSelectionRef.current && !listChanged) {
+      return;
+    }
+    const stillVisible =
+      focusedPhotoId && filteredPhotos.some((p) => p.id === focusedPhotoId);
+    if (!stillVisible) {
+      const nextId =
+        computeNextFocusAfterFilteredChange(prevFiltered, filteredPhotos, focusedPhotoId) ||
+        filteredPhotos[0].id;
+      setFocusedPhotoId(nextId);
+      setSelectedPhotoIds(new Set([nextId]));
+      setLastAnchorId(nextId);
+    }
+  }, [filteredPhotos, focusedPhotoId]);
+
+  const focusedPhotoIndex = useMemo(() => {
+    if (!focusedPhotoId) return -1;
+    return filteredPhotos.findIndex((p) => p.id === focusedPhotoId);
+  }, [filteredPhotos, focusedPhotoId]);
+
+  const focusedPhoto =
+    focusedPhotoIndex >= 0 ? filteredPhotos[focusedPhotoIndex] : filteredPhotos[0] || null;
+
+  // Target photos for Hold-to-Tag, Rotation, or Sidebar Tagging
+  const targetPhotosForTagging = useMemo(() => {
+    if (selectedPhotoIds.size > 0) {
+      const list = filteredPhotos.filter((p) => selectedPhotoIds.has(p.id));
+      if (list.length > 0) return list;
+    }
+    return focusedPhoto ? [focusedPhoto] : [];
+  }, [filteredPhotos, selectedPhotoIds, focusedPhoto]);
+
+  // Helper to show temporary status toast
+  const notifyStatus = useCallback((msg: string) => {
+    setStatusMessage(msg);
+    setTimeout(() => {
+      setStatusMessage((prev) => (prev === msg ? null : prev));
+    }, 3200);
+  }, []);
+
+  // Multi-Project Management Handlers (Non-blocking transition + preserves per-project dirHandle)
+  const handleSwitchProject = useCallback(
+    (targetId: string) => {
+      if (targetId === activeProjectId) return;
+      const target = syncedProjects.find((p) => p.id === targetId);
+      if (!target) return;
+
+      const snapshotToStore = syncedProjects.map((p) =>
+        p.id === activeProjectId ? { ...p, updatedAt: Date.now() } : p
+      );
+
+      setActiveProjectId(target.id);
+      startTransition(() => {
+        const ensured = ensureProjectSources(
+          target.folderName,
+          target.dirHandle || null,
+          target.photos,
+          target.sources
+        );
+        setProjects(snapshotToStore);
+        setFolderName(target.folderName);
+        setDirHandle(target.dirHandle || null);
+        setProjectSources(ensured.sources);
+        setCategories(target.categories);
+        setPhotos(ensured.photos);
+        setContactSheetCrops(target.contactSheetCrops || {});
+        setSlideOverrides(target.slideOverrides || {});
+        setViewMode(target.viewMode || 'split');
+        setFilterMode(target.filterMode || 'all');
+        setSelectedCategoryIds(target.selectedCategoryIds || []);
+        setExcludedCategoryIds(target.excludedCategoryIds || []);
+        const focusId = target.focusedPhotoId || ensured.photos[0]?.id || null;
+        setFocusedPhotoId(focusId);
+        setSelectedPhotoIds(focusId ? new Set([focusId]) : new Set());
+        setLastAnchorId(focusId);
+        setDeletedBatches([]);
+      });
+      notifyStatus(`Switched to project "${target.name}" (${target.photos.length} photos)`);
+    },
+    [activeProjectId, syncedProjects, notifyStatus]
+  );
+
+  const handleCreateNewProject = useCallback(() => {
+    const nextNumber = syncedProjects.length + 1;
+    const newId = `proj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const newName = `Project ${nextNumber}`;
+    const newFolderName = `Project_${nextNumber}_Catalog`;
+    // Start brand-new projects with ZERO placeholder tags
+    const freshCategories: Category[] = [];
+
+    const newProj: StudioProject = {
+      id: newId,
+      name: newName,
+      folderName: newFolderName,
+      sources: [],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      categories: freshCategories,
+      photos: [],
+      contactSheetCrops: {},
+      slideOverrides: {},
+      viewMode: 'split',
+      filterMode: 'all',
+      selectedCategoryIds: [],
+      excludedCategoryIds: [],
+      focusedPhotoId: null,
+    };
+
+    const nextList = [...syncedProjects, newProj];
+    setActiveProjectId(newId);
+    startTransition(() => {
+      setProjects(nextList);
+      setFolderName(newFolderName);
+      setDirHandle(null);
+      setProjectSources([]);
+      setCategories(freshCategories);
+      setPhotos([]);
+      setContactSheetCrops({});
+      setSlideOverrides({});
+      setFilterMode('all');
+      setSelectedCategoryIds([]);
+      setExcludedCategoryIds([]);
+      setRatingFilter(null);
+      setExifFacetFilter(null);
+      setFocusedPhotoId(null);
+      setSelectedPhotoIds(new Set());
+      setLastAnchorId(null);
+      setDeletedBatches([]);
+    });
+    notifyStatus(`Created new project "${newName}". Add tags or copy from another project.`);
+  }, [syncedProjects, notifyStatus]);
+
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+
+  const handleCopyTagsFromProject = useCallback(
+    (sourceProjectId: string) => {
+      const source = projectsRef.current.find((p) => p.id === sourceProjectId);
+      if (!source || source.categories.length === 0) return;
+
+      let addedCount = 0;
+      setCategories((prev) => {
+        const existingNames = new Set(prev.map((c) => c.name.trim().toLowerCase()));
+        const cloned: Category[] = [];
+        const baseNow = Date.now();
+        source.categories.forEach((cat, idx) => {
+          if (!existingNames.has(cat.name.trim().toLowerCase())) {
+            addedCount++;
+            cloned.push({
+              id: `cat_${baseNow}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+              name: cat.name,
+              color: cat.color,
+              createdAt: baseNow + idx,
+              viewCount: 0,
+            });
+          }
+        });
+        return cloned.length > 0 ? [...prev, ...cloned] : prev;
+      });
+
+      notifyStatus(
+        addedCount > 0
+          ? `Copied ${addedCount} tag${addedCount === 1 ? '' : 's'} from "${source.name}".`
+          : `All tags from "${source.name}" already exist in this project.`
+      );
+    },
+    [notifyStatus]
+  );
+
+  const handleDeleteProject = useCallback(
+    (projId: string, e?: React.MouseEvent) => {
+      e?.stopPropagation();
+      if (syncedProjects.length <= 1) {
+        notifyStatus('At least one project must remain open.');
+        return;
+      }
+      const remaining = syncedProjects.filter((p) => p.id !== projId);
+      setProjects(remaining);
+      if (projId === activeProjectId) {
+        const nextActive = remaining[remaining.length - 1];
+        setActiveProjectId(nextActive.id);
+        startTransition(() => {
+          const ensured = ensureProjectSources(
+            nextActive.folderName,
+            nextActive.dirHandle || null,
+            nextActive.photos,
+            nextActive.sources
+          );
+          setFolderName(nextActive.folderName);
+          setDirHandle(nextActive.dirHandle || null);
+          setProjectSources(ensured.sources);
+          setCategories(nextActive.categories);
+          setPhotos(ensured.photos);
+          setContactSheetCrops(nextActive.contactSheetCrops || {});
+          setSlideOverrides(nextActive.slideOverrides || {});
+          setFilterMode(nextActive.filterMode || 'all');
+          setSelectedCategoryIds(nextActive.selectedCategoryIds || []);
+          setExcludedCategoryIds(nextActive.excludedCategoryIds || []);
+          const focusId = nextActive.focusedPhotoId || ensured.photos[0]?.id || null;
+          setFocusedPhotoId(focusId);
+          setSelectedPhotoIds(focusId ? new Set([focusId]) : new Set());
+        });
+      }
+      notifyStatus('Closed project tab.');
+    },
+    [syncedProjects, activeProjectId, notifyStatus]
+  );
+
+  const handleCommitRenameProject = useCallback(
+    (projId: string) => {
+      const trimmed = editingProjectName.trim();
+      setEditingProjectId(null);
+      if (!trimmed) return;
+      setProjects((prev) =>
+        prev.map((p) => (p.id === projId ? { ...p, name: trimmed } : p))
+      );
+    },
+    [editingProjectName]
+  );
+
+  // Live refs so grid/loupe/sidebar callbacks remain 100% referentially stable across photo navigation & selection
+  const filteredPhotosRef = useRef(filteredPhotos);
+  filteredPhotosRef.current = filteredPhotos;
+  const focusedPhotoIndexRef = useRef(focusedPhotoIndex);
+  focusedPhotoIndexRef.current = focusedPhotoIndex;
+  const selectedPhotoIdsRef = useRef(selectedPhotoIds);
+  selectedPhotoIdsRef.current = selectedPhotoIds;
+  const lastAnchorIdRef = useRef(lastAnchorId);
+  lastAnchorIdRef.current = lastAnchorId;
+  const targetPhotosForTaggingRef = useRef(targetPhotosForTagging);
+  targetPhotosForTaggingRef.current = targetPhotosForTagging;
+  const photosRef = useRef(photos);
+  photosRef.current = photos;
+  const categoriesRef = useRef(categories);
+  categoriesRef.current = categories;
+  const selectedCategoryIdsRef = useRef(selectedCategoryIds);
+  selectedCategoryIdsRef.current = selectedCategoryIds;
+
+  // Navigate to previous or next photo in filtered list (stable identity forever)
+  const navigateRelative = useCallback((delta: number) => {
+    const list = filteredPhotosRef.current;
+    if (list.length === 0) return;
+    const currentIdx = focusedPhotoIndexRef.current >= 0 ? focusedPhotoIndexRef.current : 0;
+    const nextIdx = Math.max(0, Math.min(list.length - 1, currentIdx + delta));
+    const nextPhoto = list[nextIdx];
+    if (nextPhoto) {
+      setFocusedPhotoId(nextPhoto.id);
+      setSelectedPhotoIds(new Set([nextPhoto.id]));
+      setLastAnchorId(nextPhoto.id);
+    }
+  }, []);
+
+  const handleNavigatePrev = useCallback(() => navigateRelative(-1), [navigateRelative]);
+  const handleNavigateNext = useCallback(() => navigateRelative(1), [navigateRelative]);
+
+  const handleSelectPhotoInGrid = useCallback(
+    (
+      photoId: string,
+      modifiers: { ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean }
+    ) => {
+      const { selectedIds, anchorId } = computeNextSelection(
+        filteredPhotosRef.current,
+        selectedPhotoIdsRef.current,
+        lastAnchorIdRef.current,
+        photoId,
+        modifiers
+      );
+      userClearedSelectionRef.current = selectedIds.size === 0;
+      setSelectedPhotoIds(selectedIds);
+      setFocusedPhotoId(
+        selectedIds.has(photoId)
+          ? photoId
+          : Array.from(selectedIds).pop() ?? null
+      );
+      setLastAnchorId(anchorId);
+    },
+    []
+  );
+
+  const handleSetGridSelection = useCallback((nextIds: Set<string>, focusId?: string | null) => {
+    userClearedSelectionRef.current = nextIds.size === 0;
+    setSelectedPhotoIds(nextIds);
+    if (nextIds.size === 0) {
+      setFocusedPhotoId(null);
+      setLastAnchorId(null);
+    } else {
+      const nextFocus =
+        focusId && nextIds.has(focusId)
+          ? focusId
+          : Array.from(nextIds).pop() ?? null;
+      setFocusedPhotoId(nextFocus);
+      if (nextFocus) {
+        setLastAnchorId(nextFocus);
+      }
+    }
+  }, []);
+
+  const handleDoubleClickPhoto = useCallback((photoId: string) => {
+    setFocusedPhotoId(photoId);
+    setSelectedPhotoIds(new Set([photoId]));
+    setViewMode('loupe');
+  }, []);
+
+  const handleSelectPhotoById = useCallback((photoId: string) => {
+    setFocusedPhotoId(photoId);
+    setSelectedPhotoIds(new Set([photoId]));
+  }, []);
+
+  // Rotate selected photo(s) or a specific photo by +90 (E) or -90 (Q) degrees (stable identity)
+  const handleRotatePhotos = useCallback(
+    (deltaDegrees: 90 | -90, specificPhotoId?: string) => {
+      const targetIds = specificPhotoId
+        ? [specificPhotoId]
+        : targetPhotosForTaggingRef.current.map((p) => p.id);
+      if (targetIds.length === 0) return;
+
+      setPhotos((prev) => rotatePhotos(prev, targetIds, deltaDegrees));
+      notifyStatus(
+        `Rotated ${targetIds.length === 1 ? 'photo' : `${targetIds.length} photos`} ${
+          deltaDegrees > 0 ? '90° Clockwise (E)' : '90° Counter-Clockwise (Q)'
+        }`
+      );
+    },
+    [notifyStatus]
+  );
+
+  const handleRotatePhotoById = useCallback(
+    (photoId: string, delta: 90 | -90) => handleRotatePhotos(delta, photoId),
+    [handleRotatePhotos]
+  );
+
+  // Update individual photo crop/zoom inside Contact Sheet Modal
+  const handleUpdateContactSheetCrop = useCallback(
+    (photoId: string, crop: ContactSheetCellCrop) => {
+      setContactSheetCrops((prev) => ({
+        ...prev,
+        [photoId]: crop,
+      }));
+    },
+    []
+  );
+
+  const handleResetContactSheetCrops = useCallback((photoIds: string[]) => {
+    setContactSheetCrops((prev) => {
+      const next = { ...prev };
+      for (const id of photoIds) {
+        delete next[id];
+      }
+      return next;
+    });
+  }, []);
+
+  // Photo counts per category + Rapid Hold usage/recency ranked order
+  const photoCountByCategoryId = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const p of photos) {
+      for (const cid of p.categoryIds) {
+        counts[cid] = (counts[cid] || 0) + 1;
+      }
+    }
+    return counts;
+  }, [photos]);
+
+  const rankedRapidHoldCategories = useMemo(
+    () => rankCategoriesForRapidHold(categories, photoCountByCategoryId),
+    [categories, photoCountByCategoryId]
+  );
+
+  // Keep Rapid Hold slot assignments (1..0) stable for the entire hold/freeze session so tags never jump mid-hold
+  const isHudActive = isHoldingAlt || isHudFrozen;
+  if (isHudActive && holdCategoriesSnapshotRef.current === null) {
+    holdCategoriesSnapshotRef.current = rankedRapidHoldCategories;
+  } else if (!isHudActive && holdCategoriesSnapshotRef.current !== null) {
+    holdCategoriesSnapshotRef.current = null;
+  }
+  const activeRapidHoldCategories =
+    isHudActive && holdCategoriesSnapshotRef.current
+      ? holdCategoriesSnapshotRef.current
+      : rankedRapidHoldCategories;
+
+  // Record tag usage & recency so Rapid Hold floats most-used / most-recent tags to the top
+  const recordCategoryUsage = useCallback((categoryIds: string[]) => {
+    if (categoryIds.length === 0) return;
+    const uniqueIds = Array.from(new Set(categoryIds));
+    const idOrder = new Map<string, number>();
+    uniqueIds.forEach((id, idx) => idOrder.set(id, idx));
+    const baseNow = Date.now();
+
+    setCategories((prev) =>
+      prev.map((c) => {
+        const offset = idOrder.get(c.id);
+        if (offset === undefined) return c;
+        return {
+          ...c,
+          usageCount: (c.usageCount || 0) + 1,
+          lastUsedAt: baseNow + offset,
+        };
+      })
+    );
+  }, []);
+
+  // Toggle category on active selection (stable identity)
+  const handleToggleCategoryOnSelection = useCallback(
+    (categoryId: string, markHoldModified = false) => {
+      const targets = targetPhotosForTaggingRef.current;
+      const targetIds = targets.map((p) => p.id);
+      if (targetIds.length === 0) return;
+
+      const isAdding = !targets.every((p) => p.categoryIds.includes(categoryId));
+
+      setPhotos((prev) => {
+        const { updatedPhotos } = toggleCategoryOnPhotos(prev, targetIds, categoryId);
+        return updatedPhotos;
+      });
+
+      if (markHoldModified) {
+        setModifiedDuringHold(true);
+        // Defer usage rank update until Alt is released so HUD buttons don't jump mid-hold
+        if (isAdding) {
+          pendingHoldUsageIdsRef.current.add(categoryId);
+        }
+      } else if (isAdding) {
+        recordCategoryUsage([categoryId]);
+      }
+    },
+    [recordCategoryUsage]
+  );
+
+  const handleAssignCategoryFromSidebar = useCallback(
+    (catId: string) => handleToggleCategoryOnSelection(catId, false),
+    [handleToggleCategoryOnSelection]
+  );
+
+  // Toggle category on a specific photo ID
+  const handleToggleCategoryOnPhotoId = useCallback(
+    (photoId: string, categoryId: string) => {
+      const targetPhoto = photosRef.current.find((p) => p.id === photoId);
+      const isAdding = targetPhoto ? !targetPhoto.categoryIds.includes(categoryId) : false;
+
+      setPhotos((prev) => {
+        const { updatedPhotos } = toggleCategoryOnPhotos(prev, [photoId], categoryId);
+        return updatedPhotos;
+      });
+
+      if (isAdding) {
+        recordCategoryUsage([categoryId]);
+      }
+    },
+    [recordCategoryUsage]
+  );
+
+  // Toggle Reject flag ('X') on target photos or specific photo (stable identity)
+  const handleToggleReject = useCallback((specificPhotoId?: string) => {
+    const ids = specificPhotoId
+      ? new Set([specificPhotoId])
+      : new Set(targetPhotosForTaggingRef.current.map((p) => p.id));
+    if (ids.size === 0) return;
+
+    setPhotos((prev) =>
+      prev.map((p) => (ids.has(p.id) ? { ...p, rejected: !p.rejected } : p))
+    );
+  }, []);
+
+  // Set star rating (0..5) on selected photos or explicit photo IDs (repeat same rating clears to 0)
+  const handleSetRating = useCallback(
+    (desiredRating: number, explicitIds?: string[]) => {
+      const ids =
+        explicitIds && explicitIds.length > 0
+          ? new Set(explicitIds)
+          : new Set(targetPhotosForTaggingRef.current.map((p) => p.id));
+      if (ids.size === 0) return;
+
+      const { updatedPhotos, appliedRating } = setRatingOnPhotos(
+        photosRef.current,
+        ids,
+        desiredRating,
+        true
+      );
+      if (updatedPhotos !== photosRef.current) {
+        setPhotos(updatedPhotos);
+      }
+      const countLabel = ids.size > 1 ? ` (${ids.size} photos)` : '';
+      notifyStatus(
+        appliedRating > 0
+          ? `Rated ${'★'.repeat(appliedRating)}${countLabel}`
+          : `Cleared star rating${countLabel}`
+      );
+    },
+    [notifyStatus]
+  );
+
+  const handleSetRatingOnPhoto = useCallback(
+    (photoId: string, desiredRating: number) => {
+      handleSetRating(desiredRating, [photoId]);
+    },
+    [handleSetRating]
+  );
+
+  // Delete photo(s) from Catalog (with Undo support, stable identity)
+  const handleDeletePhotosFromCatalog = useCallback(
+    (specificPhotoId?: string) => {
+      const targetIds = specificPhotoId
+        ? [specificPhotoId]
+        : targetPhotosForTaggingRef.current.map((p) => p.id);
+      if (targetIds.length === 0) return;
+
+      const { remainingPhotos, deletedPhotos, nextFocusedId } = deletePhotosFromCatalog(
+        photosRef.current,
+        filteredPhotosRef.current,
+        targetIds
+      );
+      if (deletedPhotos.length === 0) return;
+
+      setDeletedBatches((prev) => [...prev, deletedPhotos]);
+      setPhotos(remainingPhotos);
+      setFocusedPhotoId(nextFocusedId);
+      setSelectedPhotoIds(nextFocusedId ? new Set([nextFocusedId]) : new Set());
+      setLastAnchorId(nextFocusedId);
+      notifyStatus(
+        deletedPhotos.length === 1
+          ? `Deleted ${deletedPhotos[0].displayFilename} from catalog.`
+          : `Deleted ${deletedPhotos.length} photos from catalog.`
+      );
+    },
+    [notifyStatus]
+  );
+
+  // Purge all Rejected (X) photos from Catalog (stable identity)
+  const handlePurgeRejectedPhotos = useCallback(() => {
+    const allPhotos = photosRef.current;
+    const rejectedIds = allPhotos.filter((p) => p.rejected).map((p) => p.id);
+    if (rejectedIds.length === 0) return;
+
+    const { remainingPhotos, deletedPhotos, nextFocusedId } = deletePhotosFromCatalog(
+      allPhotos,
+      filteredPhotosRef.current,
+      rejectedIds
+    );
+    if (deletedPhotos.length === 0) return;
+
+    setDeletedBatches((prev) => [...prev, deletedPhotos]);
+    setPhotos(remainingPhotos);
+    setFocusedPhotoId(nextFocusedId);
+    setSelectedPhotoIds(nextFocusedId ? new Set([nextFocusedId]) : new Set());
+    notifyStatus(`Removed ${deletedPhotos.length} rejected photo(s) from catalog.`);
+  }, [notifyStatus]);
+
+  // Undo last catalog deletion
+  const handleUndoLastDelete = useCallback(() => {
+    if (deletedBatches.length === 0) return;
+    const lastBatch = deletedBatches[deletedBatches.length - 1];
+    setDeletedBatches((prev) => prev.slice(0, -1));
+    setPhotos((prev) => {
+      const existingIds = new Set(prev.map((p) => p.id));
+      const restored = [...prev, ...lastBatch.filter((p) => !existingIds.has(p.id))];
+      return restored.sort((a, b) =>
+        a.basename.localeCompare(b.basename, undefined, { numeric: true, sensitivity: 'base' })
+      );
+    });
+    if (lastBatch[0]) {
+      setFocusedPhotoId(lastBatch[0].id);
+      setSelectedPhotoIds(new Set(lastBatch.map((p) => p.id)));
+    }
+    notifyStatus(`Restored ${lastBatch.length} deleted photo(s) to catalog.`);
+  }, [deletedBatches, notifyStatus]);
+
+  // Snapshot target photo categories for Freeze mode staging
+  const buildTargetCategorySnapshot = useCallback((): Record<string, string[]> => {
+    const snap: Record<string, string[]> = {};
+    for (const p of targetPhotosForTagging) {
+      snap[p.id] = [...p.categoryIds];
+    }
+    return snap;
+  }, [targetPhotosForTagging]);
+
+  const enterHudFreezeMode = useCallback(() => {
+    if (targetPhotosForTagging.length === 0) return;
+    setStagedPhotoCategories((prev) => prev || buildTargetCategorySnapshot());
+    setIsHudFrozen(true);
+    setIsHoldingAlt(false);
+    freezeArmedRef.current = false;
+  }, [targetPhotosForTagging.length, buildTargetCategorySnapshot]);
+
+  const handleToggleHudFreeze = useCallback(() => {
+    if (isHudFrozen) {
+      setIsHudFrozen(false);
+      setIsHoldingAlt(false);
+      setStagedPhotoCategories(null);
+      freezeArmedRef.current = false;
+    } else {
+      enterHudFreezeMode();
+    }
+  }, [isHudFrozen, enterHudFreezeMode]);
+
+  // Toggle a category inside Frozen HUD (mutates stagedPhotoCategories ONLY — does NOT apply until Space/Enter)
+  const handleToggleStagedCategory = useCallback(
+    (categoryId: string) => {
+      const targetIds = targetPhotosForTagging.map((p) => p.id);
+      if (targetIds.length === 0) return;
+
+      setStagedPhotoCategories((prev) => {
+        const base = prev ? { ...prev } : buildTargetCategorySnapshot();
+        const allHave = targetIds.every((id) => (base[id] || []).includes(categoryId));
+        for (const id of targetIds) {
+          const curr = base[id] || [];
+          base[id] = allHave
+            ? curr.filter((c) => c !== categoryId)
+            : curr.includes(categoryId)
+            ? curr
+            : [...curr, categoryId];
+        }
+        return base;
+      });
+      setModifiedDuringHold(true);
+    },
+    [targetPhotosForTagging, buildTargetCategorySnapshot]
+  );
+
+  // Commit staged tags from Freeze mode (Space = stay on selection; Enter = advance to next photo)
+  const commitFrozenTags = useCallback(
+    (advanceToNext: boolean) => {
+      const newlyUsedIds = new Set<string>(pendingHoldUsageIdsRef.current);
+      if (stagedPhotoCategories) {
+        const stagedMap = stagedPhotoCategories;
+        const preSnap = preHoldPhotoCategoriesRef.current;
+        for (const [pid, nextCatIds] of Object.entries(stagedMap)) {
+          const beforeIds =
+            preSnap?.[pid] ||
+            photosRef.current.find((p) => p.id === pid)?.categoryIds ||
+            [];
+          for (const cid of nextCatIds) {
+            if (!beforeIds.includes(cid)) {
+              newlyUsedIds.add(cid);
+            }
+          }
+        }
+        setPhotos((prev) =>
+          prev.map((p) =>
+            stagedMap[p.id] ? { ...p, categoryIds: stagedMap[p.id] } : p
+          )
+        );
+      }
+
+      pendingHoldUsageIdsRef.current.clear();
+      if (newlyUsedIds.size > 0) {
+        recordCategoryUsage(Array.from(newlyUsedIds));
+      }
+
+      setIsHudFrozen(false);
+      setIsHoldingAlt(false);
+      setStagedPhotoCategories(null);
+      setHudSearchQuery('');
+      setModifiedDuringHold(false);
+      freezeArmedRef.current = false;
+      holdStartFocusedIdRef.current = null;
+      preHoldPhotoCategoriesRef.current = null;
+
+      if (advanceToNext) {
+        navigateRelative(1);
+      }
+    },
+    [stagedPhotoCategories, navigateRelative, recordCategoryUsage]
+  );
+
+  // Cancel Freeze mode WITHOUT applying staged tags (and revert any changes made during the same hold before freezing)
+  const cancelFrozenHud = useCallback(() => {
+    const preSnap = preHoldPhotoCategoriesRef.current;
+    if (preSnap) {
+      setPhotos((prev) =>
+        prev.map((p) => (preSnap[p.id] ? { ...p, categoryIds: preSnap[p.id] } : p))
+      );
+    }
+    pendingHoldUsageIdsRef.current.clear();
+    setIsHudFrozen(false);
+    setIsHoldingAlt(false);
+    setStagedPhotoCategories(null);
+    setHudSearchQuery('');
+    setModifiedDuringHold(false);
+    freezeArmedRef.current = false;
+    holdStartFocusedIdRef.current = null;
+    preHoldPhotoCategoriesRef.current = null;
+  }, []);
+
+  // Commit Hold-to-Tag session (Alt released without Freeze) and auto-advance if modified
+  const commitHoldSessionAndMaybeAdvance = useCallback(() => {
+    const focusAlreadyChangedByFilter =
+      holdStartFocusedIdRef.current !== null &&
+      focusedPhotoId !== holdStartFocusedIdRef.current;
+
+    const shouldAdvance =
+      modifiedDuringHold &&
+      autoAdvance &&
+      !focusAlreadyChangedByFilter &&
+      (viewMode === 'loupe' || viewMode === 'split' || targetPhotosForTagging.length === 1);
+
+    if (pendingHoldUsageIdsRef.current.size > 0) {
+      const usedIds = Array.from(pendingHoldUsageIdsRef.current);
+      pendingHoldUsageIdsRef.current.clear();
+      recordCategoryUsage(usedIds);
+    }
+
+    setIsHoldingAlt(false);
+    setIsHudFrozen(false);
+    setStagedPhotoCategories(null);
+    setHudSearchQuery('');
+    setModifiedDuringHold(false);
+    freezeArmedRef.current = false;
+    holdStartFocusedIdRef.current = null;
+    preHoldPhotoCategoriesRef.current = null;
+
+    if (shouldAdvance) {
+      navigateRelative(1);
+    }
+  }, [
+    modifiedDuringHold,
+    autoAdvance,
+    focusedPhotoId,
+    viewMode,
+    targetPhotosForTagging.length,
+    navigateRelative,
+    recordCategoryUsage,
+  ]);
+
+  // Open Quick-Create Tag Modal (Alt+Ctrl or "+ New Tag" button at bottom of HUD)
+  const handleOpenQuickCreateTag = useCallback(() => {
+    setQuickCreateInitialName(hudSearchQuery.trim());
+    setIsHoldingAlt(false);
+    freezeArmedRef.current = false;
+    setQuickCreateTagOpen(true);
+  }, [hudSearchQuery]);
+
+  // Create new tag and immediately assign it to the currently selected photo(s)
+  const handleQuickCreateAndAssignTag = useCallback(
+    (name: string, color: string) => {
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const existing = categories.find(
+        (c) => c.name.trim().toLowerCase() === trimmed.toLowerCase()
+      );
+      const targetId =
+        existing?.id || `cat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+      const selectedIdsList = targetPhotosForTagging.map((p) => p.id);
+      const nowTs = Date.now();
+
+      if (!existing) {
+        const newCat: Category = {
+          id: targetId,
+          name: trimmed,
+          color,
+          createdAt: nowTs,
+          viewCount: 0,
+          usageCount: selectedIdsList.length > 0 ? 1 : 0,
+          lastUsedAt: selectedIdsList.length > 0 ? nowTs : undefined,
+        };
+        setCategories((prev) => [...prev, newCat]);
+      } else if (selectedIdsList.length > 0) {
+        recordCategoryUsage([targetId]);
+      }
+
+      if (selectedIdsList.length > 0) {
+        if (isHudFrozen) {
+          // Stage onto frozen HUD so user sees it immediately ON
+          setStagedPhotoCategories((prev) => {
+            const base = prev ? { ...prev } : buildTargetCategorySnapshot();
+            for (const pid of selectedIdsList) {
+              const curr = base[pid] || [];
+              if (!curr.includes(targetId)) {
+                base[pid] = [...curr, targetId];
+              }
+            }
+            return base;
+          });
+          setModifiedDuringHold(true);
+        } else {
+          setPhotos((prev) =>
+            prev.map((p) =>
+              selectedIdsList.includes(p.id) && !p.categoryIds.includes(targetId)
+                ? { ...p, categoryIds: [...p.categoryIds, targetId] }
+                : p
+            )
+          );
+        }
+        notifyStatus(
+          `Created "${trimmed}" & assigned to ${selectedIdsList.length} photo${
+            selectedIdsList.length === 1 ? '' : 's'
+          }.`
+        );
+      } else {
+        notifyStatus(`Created tag "${trimmed}".`);
+      }
+      holdCategoriesSnapshotRef.current = null;
+      setHudSearchQuery('');
+    },
+    [
+      categories,
+      targetPhotosForTagging,
+      isHudFrozen,
+      buildTargetCategorySnapshot,
+      notifyStatus,
+      recordCategoryUsage,
+    ]
+  );
+
+  // Global Keyboard Shortcuts, Rapid Hold (Alt), Live Prefix Search, Freeze (Alt+Shift), & Quick Create (Alt+Ctrl)
+  // Uses a ref-backed handler so window listeners mount ONCE and never churn on arrow navigation or HUD typing
+  const keyHandlersRef = useRef<{
+    onKeyDown: (e: KeyboardEvent) => void;
+    onKeyUp: (e: KeyboardEvent) => void;
+  }>({ onKeyDown: () => {}, onKeyUp: () => {} });
+
+  keyHandlersRef.current = (() => {
+    const isInputFocused = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName.toUpperCase();
+      return (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        target.isContentEditable
+      );
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target;
+      const inputFocused = isInputFocused(target);
+      const isHudSearchInput =
+        target instanceof HTMLElement &&
+        target.getAttribute('data-testid') === 'hud-prefix-search-input';
+      const isSidebarAddTagInput =
+        target instanceof HTMLElement &&
+        target.getAttribute('data-testid') === 'sidebar-add-tag-input';
+
+      // Ignore all global shortcuts while Quick Create Tag modal is open
+      if (quickCreateTagOpen) {
+        if (e.key === 'Escape' || e.code === 'Escape') {
+          e.preventDefault();
+          setQuickCreateTagOpen(false);
+        }
+        return;
+      }
+
+      // If a regular text input (like filename search) is focused, stay out of its way
+      if (inputFocused && !isHudSearchInput && !isSidebarAddTagInput) return;
+
+      // When focused in the sidebar Add Tag input, keep typing normal characters/Persian/Backspace,
+      // while STILL allowing modifier shortcuts (Alt, Alt+Shift, Alt+Ctrl, Ctrl+Shift+E/M, Esc), Frozen HUD keys, and Arrow navigation!
+      if (isSidebarAddTagInput && !isHudFrozen) {
+        const val = (target as HTMLInputElement).value || '';
+        const isArrowNav =
+          e.key === 'ArrowUp' ||
+          e.key === 'ArrowDown' ||
+          ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && val.length === 0);
+        const isAllowedModifierShortcut =
+          e.key === 'Alt' ||
+          e.key === 'AltGraph' ||
+          e.code === 'AltLeft' ||
+          e.code === 'AltRight' ||
+          e.altKey ||
+          e.key === 'Escape' ||
+          ((e.ctrlKey || e.metaKey) && e.shiftKey);
+        if (!isArrowNav && !isAllowedModifierShortcut) {
+          return;
+        }
+      }
+
+      // Prevent OS Alt+Tab window switching from conflicting with Alt hold-to-tag
+      if (e.altKey && (e.key === 'Tab' || e.code === 'Tab')) {
+        setIsHoldingAlt(false);
+        setModifiedDuringHold(false);
+        freezeArmedRef.current = false;
+        holdStartFocusedIdRef.current = null;
+        return;
+      }
+
+      const { letter, digit, isHoldTrigger, isQuestionMark } = normalizeShortcutKey(e);
+
+      // Ctrl + Tab / Ctrl + Shift + Tab: Cycle between projects
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !altGraphHeldRef.current &&
+        !e.altKey &&
+        (e.key === 'Tab' || e.code === 'Tab')
+      ) {
+        if (syncedProjects.length > 1) {
+          e.preventDefault();
+          const curIdx = syncedProjects.findIndex((p) => p.id === activeProjectId);
+          const dir = e.shiftKey ? -1 : 1;
+          const nextIdx = (curIdx + dir + syncedProjects.length) % syncedProjects.length;
+          handleSwitchProject(syncedProjects[nextIdx].id);
+        }
+        return;
+      }
+
+      // Workspace Switching Shortcuts: Ctrl+Shift+E / M / R
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && letter === 'E') {
+        e.preventDefault();
+        setContactSheetScopedPhotoIds(null);
+        setActiveWorkspace('contact-sheet');
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && letter === 'M') {
+        e.preventDefault();
+        setOrganizerScopedPhotoIds(null);
+        setActiveWorkspace('file-organizer');
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && letter === 'R') {
+        e.preventDefault();
+        setActiveWorkspace('raw-converter');
+        return;
+      }
+      // Quick Export selected photo(s) to a single chosen folder: Ctrl/Cmd + E
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && letter === 'E') {
+        e.preventDefault();
+        handleQuickExportSelected();
+        return;
+      }
+      // Copy selected photo(s) to clipboard: Ctrl/Cmd + C (skip if user has text selected)
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && letter === 'C') {
+        const activeSel = typeof window !== 'undefined' ? window.getSelection()?.toString() : '';
+        if (!activeSel) {
+          e.preventDefault();
+          handleCopySelectedPhotos();
+          return;
+        }
+      }
+      // Focus Global Search: Ctrl/Cmd + K
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && letter === 'K') {
+        e.preventDefault();
+        globalSearchInputRef.current?.focus();
+        globalSearchInputRef.current?.select();
+        return;
+      }
+      // Toggle Catalog & People Sidebar: Ctrl/Cmd + B
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && letter === 'B') {
+        e.preventDefault();
+        setSidebarCollapsed((c) => !c);
+        return;
+      }
+      // Toggle Split Left Photo Panel: Ctrl/Cmd + \
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.code === 'Backslash' || e.key === '\\')) {
+        e.preventDefault();
+        setViewMode((vm) => (vm === 'split' ? 'loupe' : 'split'));
+        return;
+      }
+
+      // Close open modals, context menu, frozen HUD (without applying), or stuck drag overlay on Escape
+      if (e.key === 'Escape' || e.code === 'Escape') {
+        setIsDraggingOver(false);
+        setContextMenu(null);
+        if (isHudFrozen) {
+          e.preventDefault();
+          cancelFrozenHud();
+          return;
+        }
+        if (isHoldingAlt) {
+          setIsHoldingAlt(false);
+          setHudSearchQuery('');
+          setModifiedDuringHold(false);
+          freezeArmedRef.current = false;
+          holdStartFocusedIdRef.current = null;
+          preHoldPhotoCategoriesRef.current = null;
+          return;
+        }
+        if (loupeFullscreen) {
+          e.preventDefault();
+          setLoupeFullscreen(false);
+          return;
+        }
+        const hasOverlayOpen =
+          shortcutsOpen ||
+          exeBuilderOpen ||
+          settingsOpen ||
+          projectSourcesOpen ||
+          Boolean(subfolderPrompt);
+        if (hasOverlayOpen) {
+          setShortcutsOpen(false);
+          setExeBuilderOpen(false);
+          setSettingsOpen(false);
+          setProjectSourcesOpen(false);
+          setSubfolderPrompt(null);
+          return;
+        }
+        if (activeWorkspace !== 'catalog') {
+          setActiveWorkspace('catalog');
+        }
+        return;
+      }
+
+      // If an overlay dialog or secondary workspace is open, don't trigger background catalog shortcuts
+      if (
+        activeWorkspace !== 'catalog' ||
+        shortcutsOpen ||
+        exeBuilderOpen ||
+        settingsOpen ||
+        projectSourcesOpen ||
+        Boolean(subfolderPrompt)
+      ) {
+        return;
+      }
+
+      // Alt + Ctrl (Left Alt + Left Ctrl, ignoring right-Alt AltGr for Persian typing): Quick Create New Tag Popup
+      const isAltGraphEvent =
+        (typeof e.getModifierState === 'function' && e.getModifierState('AltGraph')) ||
+        e.key === 'AltGraph' ||
+        e.code === 'AltRight';
+      if (isAltGraphEvent) {
+        altGraphHeldRef.current = true;
+      }
+      const isAltGraph = isAltGraphEvent || altGraphHeldRef.current;
+      // On Windows international/Persian keyboards, Right Alt (AltGr) synthesizes ctrlKey=true; treat that as Alt, not Ctrl
+      const hasGenuineCtrl = e.ctrlKey && !isAltGraph;
+
+      const isLeftAltCtrlCombo =
+        !isAltGraph &&
+        !e.shiftKey &&
+        ((e.code === 'ControlLeft' && e.altKey) ||
+          (e.code === 'AltLeft' && e.ctrlKey));
+      if (isLeftAltCtrlCombo) {
+        e.preventDefault();
+        handleOpenQuickCreateTag();
+        return;
+      }
+
+      // Freeze Mode active (Alt + Shift released): Space = Apply & Stay, Enter = Apply & Next
+      if (isHudFrozen) {
+        if ((e.code === 'Space' || e.key === ' ') && !isHudSearchInput) {
+          e.preventDefault();
+          commitFrozenTags(false);
+          return;
+        }
+        if (e.key === 'Enter' || e.code === 'Enter') {
+          e.preventDefault();
+          commitFrozenTags(true);
+          return;
+        }
+      }
+
+      // Tab or F while HUD is open (and not typing in search): Toggle Freeze/Pin Mode
+      if (
+        (isHoldingAlt || isHudFrozen) &&
+        !isHudSearchInput &&
+        !hasGenuineCtrl &&
+        !e.metaKey &&
+        !e.shiftKey &&
+        (e.code === 'Tab' || e.key === 'Tab' || e.code === 'KeyF' || e.key.toLowerCase() === 'f')
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleToggleHudFreeze();
+        return;
+      }
+
+      // Hold-to-Tag Trigger: Alt only (including AltRight / AltGraph on Windows)
+      if (!hasGenuineCtrl && !e.metaKey && isHoldTrigger) {
+        e.preventDefault();
+        if (!isHoldingAlt && !isHudFrozen) {
+          holdStartFocusedIdRef.current = focusedPhotoId;
+          preHoldPhotoCategoriesRef.current = buildTargetCategorySnapshot();
+          holdCategoriesSnapshotRef.current = rankedRapidHoldCategories;
+          setIsHoldingAlt(true);
+          setModifiedDuringHold(false);
+          setHudSearchQuery('');
+        }
+        return;
+      }
+
+      const hudVisible = isHoldingAlt || isHudFrozen;
+      const isAltModifierActive = e.altKey || isHoldingAlt || isAltGraph;
+
+      // While Rapid Hold HUD is visible (Alt held OR Frozen): Ctrl+N opens New Tag, '/' focuses search, typing filters
+      if (hudVisible && hasGenuineCtrl && !e.altKey && !e.metaKey && (e.code === 'KeyN' || e.key.toLowerCase() === 'n')) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleOpenQuickCreateTag();
+        return;
+      }
+
+      if (hudVisible && !isHudSearchInput) {
+        if (e.key === '/' && !hasGenuineCtrl && !e.metaKey) {
+          e.preventDefault();
+          const input = document.querySelector<HTMLInputElement>('[data-testid="hud-prefix-search-input"]');
+          input?.focus();
+          return;
+        }
+        if (e.key === 'Backspace' || e.code === 'Backspace') {
+          e.preventDefault();
+          setHudSearchQuery((q) => q.slice(0, -1));
+          return;
+        }
+        // Printable non-digit, non-space character -> append to live prefix search
+        if (!hasGenuineCtrl && !e.metaKey && digit === null && e.key !== ' ') {
+          const isPersianChar = e.key.length === 1 && /[\u0600-\u06FF]/.test(e.key);
+          const isBasicLetter = e.key.length === 1 && /^[a-zA-Z0-9_\-.]$/.test(e.key);
+          const isAltMacLetter =
+            isAltModifierActive && /^Key([A-Z])$/.test(e.code) && !isPersianChar;
+          if (isPersianChar || isBasicLetter || isAltMacLetter) {
+            e.preventDefault();
+            const ch = isAltMacLetter ? e.code.slice(3).toLowerCase() : e.key;
+            setHudSearchQuery((q) => q + ch);
+            return;
+          }
+        }
+      }
+
+      // Ctrl + Number (1..9, 0): Toggle tag filters on/off; Ctrl+0 clears all tag filters.
+      // First press resets to that tag (or clears it if it was already the sole active filter);
+      // keeping Ctrl held while pressing numbers toggles each tag in/out of the active filter set.
+      if (digit !== null && hasGenuineCtrl && !e.altKey && !e.metaKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (digit === '0') {
+          ctrlTagAccumulatedRef.current = false;
+          setSelectedCategoryIds([]);
+          setExcludedCategoryIds([]);
+          notifyStatus('Cleared all tag filters');
+          return;
+        }
+        const cat = resolveCategoryByQuickKey(digit, categories, activeBank);
+        if (cat) {
+          setFilterMode((fm) => (fm === 'untagged' || fm === 'rejected' ? 'all' : fm));
+          setExcludedCategoryIds((prev) => prev.filter((id) => id !== cat.id));
+          if (!ctrlTagAccumulatedRef.current) {
+            ctrlTagAccumulatedRef.current = true;
+            const prevSel = selectedCategoryIdsRef.current;
+            if (prevSel.length === 1 && prevSel[0] === cat.id) {
+              setSelectedCategoryIds([]);
+              notifyStatus(`Cleared tag filter: ${cat.name}`);
+            } else {
+              setSelectedCategoryIds([cat.id]);
+              notifyStatus(`Filter tag: ${cat.name} (Ctrl+${digit} again to off · Ctrl+0 clear all)`);
+            }
+          } else {
+            const prevSel = selectedCategoryIdsRef.current;
+            if (prevSel.includes(cat.id)) {
+              setSelectedCategoryIds(prevSel.filter((id) => id !== cat.id));
+              notifyStatus(`Removed tag filter: ${cat.name}`);
+            } else {
+              setSelectedCategoryIds([...prevSel, cat.id]);
+              notifyStatus(`Combined tag filter: +${cat.name}`);
+            }
+          }
+        }
+        return;
+      }
+
+      // Shift + 1..5 / Shift + 0: Star Rating shortcut (repeat same rating clears to 0)
+      if (
+        digit !== null &&
+        Number(digit) >= 0 &&
+        Number(digit) <= 5 &&
+        e.shiftKey &&
+        !hasGenuineCtrl &&
+        !e.altKey &&
+        !e.metaKey &&
+        !isHudSearchInput &&
+        !hudVisible
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleSetRating(Number(digit));
+        return;
+      }
+
+      // Number keys 1..9, 0 (Top row, Numpad, IME keyCode, or Persian numerals):
+      // Even when HUD search input is focused, Alt+1..0 still tags immediately instead of being swallowed
+      if (
+        digit !== null &&
+        !hasGenuineCtrl &&
+        !e.metaKey &&
+        (!isHudSearchInput || isAltModifierActive)
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        const isSearchingInHud = hudVisible && hudSearchQuery.trim().length > 0;
+        const baseOrder = hudVisible ? activeRapidHoldCategories : categories;
+        const pool = isSearchingInHud
+          ? filterCategoriesByPrefix(baseOrder, hudSearchQuery)
+          : baseOrder;
+        const cat = resolveCategoryByQuickKey(digit, pool, isSearchingInHud ? 0 : activeBank);
+        if (cat) {
+          if (isHudFrozen) {
+            handleToggleStagedCategory(cat.id);
+          } else {
+            const inHoldMode = isAltModifierActive;
+            if (inHoldMode && !isHoldingAlt) {
+              holdStartFocusedIdRef.current = focusedPhotoId;
+              preHoldPhotoCategoriesRef.current = buildTargetCategorySnapshot();
+              holdCategoriesSnapshotRef.current = rankedRapidHoldCategories;
+              setIsHoldingAlt(true);
+            }
+            handleToggleCategoryOnSelection(cat.id, inHoldMode);
+            if (!inHoldMode) {
+              notifyStatus(`Toggled [${digit}] ${cat.name}`);
+            }
+          }
+        }
+        return;
+      }
+
+      // If HUD search input is focused, let normal typing occur inside it
+      if (isHudSearchInput) return;
+
+      // Select All Visible: Ctrl/Cmd + A
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && letter === 'A') {
+        e.preventDefault();
+        setSelectedPhotoIds(new Set(filteredPhotos.map((p) => p.id)));
+        notifyStatus(`Selected all ${filteredPhotos.length} visible photos.`);
+        return;
+      }
+
+      // Undo Delete: Ctrl/Cmd + Z
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && letter === 'Z') {
+        e.preventDefault();
+        handleUndoLastDelete();
+        return;
+      }
+
+      // Delete / Backspace: Remove selected photo(s) from catalog (only when HUD is NOT open)
+      if (
+        !hudVisible &&
+        (e.key === 'Delete' ||
+          e.key === 'Backspace' ||
+          e.code === 'Delete' ||
+          e.code === 'Backspace')
+      ) {
+        e.preventDefault();
+        handleDeletePhotosFromCatalog();
+        return;
+      }
+
+      // Bank Switching: Tab (only when Alt is NOT pressed)
+      if (!e.altKey && (e.key === 'Tab' || e.code === 'Tab')) {
+        const totalBanks = Math.max(1, Math.ceil(categories.length / 10));
+        if (totalBanks > 1) {
+          e.preventDefault();
+          setActiveBank((b) => (b + 1) % totalBanks);
+        }
+        return;
+      }
+
+      // Rotation (Q / E), View Mode Switching (G / L / S), Reject (X), & Arrow Navigation
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && !isHudFrozen) {
+        if (letter === 'Q') {
+          e.preventDefault();
+          handleRotatePhotos(-90);
+          return;
+        }
+        if (letter === 'E') {
+          e.preventDefault();
+          handleRotatePhotos(90);
+          return;
+        }
+        if (letter === 'G') {
+          e.preventDefault();
+          setViewMode('grid');
+          return;
+        }
+        if (letter === 'L' || letter === 'V') {
+          e.preventDefault();
+          setViewMode('loupe');
+          return;
+        }
+        if (letter === 'S') {
+          e.preventDefault();
+          setViewMode('split');
+          return;
+        }
+        if (letter === 'X') {
+          e.preventDefault();
+          handleToggleReject();
+          return;
+        }
+        // Toggle Catalog & People Sidebar: [
+        if (e.key === '[' || e.code === 'BracketLeft') {
+          e.preventDefault();
+          setSidebarCollapsed((c) => !c);
+          return;
+        }
+        // Toggle Split Left Photo Panel: ]
+        if (e.key === ']' || e.code === 'BracketRight') {
+          e.preventDefault();
+          setViewMode((vm) => (vm === 'split' ? 'loupe' : 'split'));
+          return;
+        }
+        // Focus Global Search: /
+        if (e.key === '/' && !e.shiftKey) {
+          e.preventDefault();
+          globalSearchInputRef.current?.focus();
+          globalSearchInputRef.current?.select();
+          return;
+        }
+        // Cycle Grid Display Mode (Standard -> Justified -> List): M
+        if (letter === 'M') {
+          e.preventDefault();
+          setGridDisplayMode((prev) => {
+            const next = prev === 'grid' ? 'justified' : prev === 'justified' ? 'list' : 'grid';
+            notifyStatus(
+              next === 'grid'
+                ? 'Display mode: Standard Grid'
+                : next === 'justified'
+                ? 'Display mode: Lightroom Justified'
+                : 'Display mode: Explorer List'
+            );
+            return next;
+          });
+          return;
+        }
+        // Cycle Grid Sort (O) / Reverse Direction (Shift+O)
+        if (letter === 'O') {
+          e.preventDefault();
+          if (e.shiftKey) {
+            setGridSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
+          } else {
+            const cycleOrder: GridSortBy[] = ['filename', 'date', 'tag', 'rating', 'camera'];
+            setGridSortBy((prev) => {
+              const idx = cycleOrder.indexOf(prev);
+              const next = cycleOrder[(idx + 1) % cycleOrder.length];
+              notifyStatus(`Sort: ${getGridSortLabel(next)}`);
+              return next;
+            });
+          }
+          return;
+        }
+        // Frameless Fullscreen Photo Viewer: Shift+F (leaves plain F as Auto-Advance)
+        if (letter === 'F' && e.shiftKey) {
+          e.preventDefault();
+          if (focusedPhotoId || filteredPhotos.length > 0) {
+            setLoupeFullscreen((prev) => {
+              const next = !prev;
+              if (next && viewMode === 'grid') {
+                setViewMode('loupe');
+              }
+              return next;
+            });
+          }
+          return;
+        }
+        // Toggle Show Edited (Before / After) when photo has sidecar/rendered edit: \
+        if (e.key === '\\' && !e.shiftKey) {
+          e.preventDefault();
+          if (focusedPhoto && isPhotoEdited(focusedPhoto)) {
+            setLoupeShowEdited((v) => !v);
+            setLoupeCompareMode(false);
+          } else {
+            notifyStatus('No .xmp sidecar or rendered edit on this photo.');
+          }
+          return;
+        }
+        // Toggle Before / After Compare slider: Y
+        if (letter === 'Y' && !e.shiftKey) {
+          e.preventDefault();
+          if (focusedPhoto && isPhotoEdited(focusedPhoto)) {
+            setLoupeCompareMode((v) => !v);
+          } else {
+            notifyStatus('No .xmp sidecar or rendered edit to compare on this photo.');
+          }
+          return;
+        }
+        // Toggle Auto-Advance: F
+        if (letter === 'F') {
+          e.preventDefault();
+          setAutoAdvance((a) => {
+            const next = !a;
+            notifyStatus(`Auto-Advance: ${next ? 'ON' : 'OFF'}`);
+            return next;
+          });
+          return;
+        }
+        // Preview Size Zoom Out (-) / Zoom In (+ or =) across 1..10 columns
+        if (e.key === '-' || e.code === 'Minus' || e.code === 'NumpadSubtract') {
+          e.preventDefault();
+          setGridCols((c) => clampGridColumns(c + 1));
+          return;
+        }
+        if (
+          e.key === '+' ||
+          e.key === '=' ||
+          e.code === 'Equal' ||
+          e.code === 'NumpadAdd'
+        ) {
+          e.preventDefault();
+          setGridCols((c) => clampGridColumns(c - 1));
+          return;
+        }
+        if (isQuestionMark && e.shiftKey) {
+          e.preventDefault();
+          setShortcutsOpen((o) => !o);
+          return;
+        }
+        if (e.key === 'ArrowRight' || e.code === 'ArrowRight') {
+          e.preventDefault();
+          navigateRelative(1);
+          return;
+        }
+        if (e.key === 'ArrowLeft' || e.code === 'ArrowLeft') {
+          e.preventDefault();
+          navigateRelative(-1);
+          return;
+        }
+        if (e.key === 'ArrowDown' || e.code === 'ArrowDown') {
+          e.preventDefault();
+          const step = viewMode === 'loupe' ? 1 : Math.max(1, gridColumns);
+          navigateRelative(step);
+          return;
+        }
+        if (e.key === 'ArrowUp' || e.code === 'ArrowUp') {
+          e.preventDefault();
+          const step = viewMode === 'loupe' ? 1 : Math.max(1, gridColumns);
+          navigateRelative(-step);
+          return;
+        }
+      }
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      const { isHoldTrigger } = normalizeShortcutKey(e);
+      if (e.key === 'Control' || e.code === 'ControlLeft' || e.code === 'ControlRight') {
+        ctrlTagAccumulatedRef.current = false;
+      }
+      if (e.key === 'AltGraph' || e.code === 'AltRight') {
+        altGraphHeldRef.current = false;
+      }
+      if (isHoldTrigger && isHoldingAlt) {
+        e.preventDefault();
+        if (freezeArmedRef.current) {
+          enterHudFreezeMode();
+        } else {
+          commitHoldSessionAndMaybeAdvance();
+        }
+      }
+    };
+
+    return { onKeyDown: handleKeyDown, onKeyUp: handleKeyUp };
+  })();
+
+  useEffect(() => {
+    const down = (e: KeyboardEvent) => keyHandlersRef.current.onKeyDown(e);
+    const up = (e: KeyboardEvent) => keyHandlersRef.current.onKeyUp(e);
+    const resetCtrl = () => {
+      ctrlTagAccumulatedRef.current = false;
+    };
+    window.addEventListener('keydown', down, { capture: true });
+    window.addEventListener('keyup', up, { capture: true });
+    window.addEventListener('blur', resetCtrl);
+    return () => {
+      window.removeEventListener('keydown', down, { capture: true });
+      window.removeEventListener('keyup', up, { capture: true });
+      window.removeEventListener('blur', resetCtrl);
+    };
+  }, []);
+
+  // Process raw File entries through our pairing, multi-source manager & Web Worker extraction pipeline
+  const ingestRawFileEntries = useCallback(
+    async (
+      entries: RawFileEntry[],
+      sourceFolderName: string,
+      handle: any | null = null,
+      options?: {
+        mode?: 'auto' | 'append' | 'replace' | 'resync';
+        sourceKind?: ProjectSource['kind'];
+        resyncSourceId?: string;
+        parentSourceId?: string;
+        relativePath?: string;
+        explicitSourceId?: string;
+      }
+    ) => {
+      // Partition incoming files so .xmp sidecars & companion rendered edits (e.g. DSC_1234-Edit.jpg)
+      // attach to their parent photo instead of creating duplicate catalog entries.
+      const { mediaEntries, xmpByStem, renderedEditByStem } = partitionMediaAndSidecars(entries);
+      const pairedAssets = pairFilesIntoAssets(mediaEntries);
+      if (pairedAssets.length === 0) {
+        notifyStatus('No supported RAW or .JPG files found in the selected source.');
+        return;
+      }
+
+      // Synchronously attach companion flags & rendered edit preview URLs
+      const sidecarEnrichedAssets: PhotoAsset[] = pairedAssets.map((asset) => {
+        const stem = asset.basename.toLowerCase();
+        const xmpEntry = xmpByStem.get(stem);
+        const renderedEntry = renderedEditByStem.get(stem);
+        if (!xmpEntry && !renderedEntry) return asset;
+        const editedPreviewUrl = renderedEntry?.file
+          ? URL.createObjectURL(renderedEntry.file)
+          : undefined;
+        return {
+          ...asset,
+          ...(xmpEntry
+            ? {
+                hasXmpSidecar: true,
+                xmpFileName: xmpEntry.name,
+                xmpModifiedAt: xmpEntry.lastModified,
+              }
+            : {}),
+          ...(renderedEntry
+            ? {
+                hasRenderedEdit: true,
+                editedFileName: renderedEntry.name,
+                editedFile: renderedEntry.file,
+                editedPreviewUrl,
+              }
+            : {}),
+          isEdited: true,
+        };
+      });
+
+      const mode = options?.mode || 'auto';
+      const sourceKind: ProjectSource['kind'] =
+        options?.sourceKind || (handle ? 'folder' : 'files');
+
+      const currentPhotos = photos;
+      const onlySamplesOrEmpty =
+        currentPhotos.length === 0 || currentPhotos.every((p) => Boolean(p.isSample));
+
+      const shouldResync = mode === 'resync' && Boolean(options?.resyncSourceId);
+      const shouldAppend =
+        !shouldResync &&
+        (mode === 'append' || (mode === 'auto' && !onlySamplesOrEmpty));
+
+      // Apply any saved session tags/rotations for this folder name when replacing
+      const savedSession = !shouldAppend && !shouldResync ? loadSessionFromLocal(sourceFolderName) : null;
+      const hydratedAssets = savedSession
+        ? applySessionToAssets(sidecarEnrichedAssets, savedSession)
+        : sidecarEnrichedAssets;
+
+      // Asynchronously parse .xmp XML payloads so crop/rotation/filter metadata lands without blocking import
+      if (xmpByStem.size > 0) {
+        const parseTargets = Array.from(xmpByStem.entries()).filter(
+          ([, entry]) => Boolean(entry.file)
+        );
+        if (parseTargets.length > 0) {
+          void Promise.all(
+            parseTargets.map(async ([stem, entry]) => {
+              try {
+                if (!entry.file) return null;
+                const xml = await entry.file.text();
+                return { stem, parsed: parseXmpSidecarText(xml), entry };
+              } catch {
+                return null;
+              }
+            })
+          ).then((results) => {
+            const byStem = new Map<string, { parsed: ReturnType<typeof parseXmpSidecarText>; entry: RawFileEntry }>();
+            for (const r of results) {
+              if (r) byStem.set(r.stem, { parsed: r.parsed, entry: r.entry });
+            }
+            if (byStem.size === 0) return;
+            setPhotos((prev) =>
+              prev.map((p) => {
+                const match = byStem.get(p.basename.toLowerCase());
+                if (!match) return p;
+                return {
+                  ...p,
+                  hasXmpSidecar: true,
+                  xmpFileName: match.entry.name,
+                  xmpModifiedAt: match.entry.lastModified,
+                  xmpCrop: match.parsed.crop,
+                  xmpAdjustments: match.parsed.adjustments,
+                  xmpCssFilter: match.parsed.cssFilter,
+                  isEdited: Boolean(p.hasRenderedEdit || match.parsed.hasAnyEdit || true),
+                };
+              })
+            );
+          });
+        }
+      }
+
+      let assetsToExtract: PhotoAsset[] = [];
+
+      if (shouldResync && options?.resyncSourceId) {
+        const resyncId = options.resyncSourceId;
+        const targetSource = projectSources.find((s) => s.id === resyncId);
+        const label = targetSource?.name || sourceFolderName;
+        const res = reconcileResyncedSourcePhotos(
+          currentPhotos,
+          hydratedAssets,
+          resyncId,
+          label
+        );
+        setPhotos(res.nextPhotos);
+        setProjectSources((prev) =>
+          prev.map((s) =>
+            s.id === resyncId
+              ? {
+                  ...s,
+                  dirHandle: handle || s.dirHandle,
+                  lastSyncedAt: Date.now(),
+                }
+              : s
+          )
+        );
+        assetsToExtract = res.newlyAdded;
+        notifyStatus(
+          res.newlyAdded.length > 0
+            ? `Resynced "${label}": +${res.newlyAdded.length} new, ${res.preservedCount} kept`
+            : `"${label}" is up to date (${res.preservedCount} files verified)`
+        );
+      } else if (shouldAppend) {
+        const newSource = createProjectSource({
+          id: options?.explicitSourceId,
+          name: sourceFolderName,
+          kind: sourceKind,
+          dirHandle: handle,
+          photoCount: hydratedAssets.length,
+          parentSourceId: options?.parentSourceId,
+          relativePath: options?.relativePath,
+        });
+        const merged = mergeIncomingSourcePhotos(
+          currentPhotos,
+          hydratedAssets,
+          newSource.id,
+          newSource.name
+        );
+        if (merged.addedAssets.length === 0) {
+          notifyStatus(`All files from "${sourceFolderName}" are already in this project.`);
+          return;
+        }
+        newSource.photoCount = merged.addedAssets.length;
+        setPhotos(merged.nextPhotos);
+        setProjectSources((prev) => [...prev, newSource]);
+        if (!dirHandle && handle) {
+          setDirHandle(handle);
+        }
+        if (currentPhotos.length === 0) {
+          setFocusedPhotoId(merged.addedAssets[0].id);
+          setSelectedPhotoIds(new Set([merged.addedAssets[0].id]));
+        }
+        assetsToExtract = merged.addedAssets;
+        notifyStatus(
+          `Added source "${newSource.name}" (+${merged.addedAssets.length} photo${merged.addedAssets.length === 1 ? '' : 's'})`
+        );
+      } else {
+        const newSource = createProjectSource({
+          id: options?.explicitSourceId,
+          name: sourceFolderName,
+          kind: sourceKind,
+          dirHandle: handle,
+          photoCount: hydratedAssets.length,
+          parentSourceId: options?.parentSourceId,
+          relativePath: options?.relativePath,
+        });
+        const taggedAssets = hydratedAssets.map((a) => ({
+          ...a,
+          sourceId: newSource.id,
+          sourceLabel: newSource.name,
+        }));
+
+        setFolderName(sourceFolderName);
+        setDirHandle(handle);
+        setProjectSources([newSource]);
+
+        // Update active project tab title to reflect imported folder if still default
+        setProjects((prev) =>
+          prev.map((p) =>
+            p.id === activeProjectId
+              ? {
+                  ...p,
+                  folderName: sourceFolderName,
+                  name: p.name.startsWith('Project ') ? sourceFolderName : p.name,
+                }
+              : p
+          )
+        );
+
+        setPhotos(taggedAssets);
+        setFocusedPhotoId(taggedAssets[0]?.id || null);
+        setSelectedPhotoIds(
+          taggedAssets[0] ? new Set([taggedAssets[0].id]) : new Set()
+        );
+        assetsToExtract = taggedAssets;
+      }
+
+      // Stream thumbnail & upright EXIF-oriented extraction via Web Worker Pool non-blockingly
+      const pool = workerPoolRef.current;
+      if (!pool || assetsToExtract.length === 0) return;
+
+      const total = assetsToExtract.length;
+      setImportProgress({
+        processed: 0,
+        total,
+        activeFilename: assetsToExtract[0].displayFilename,
+      });
+
+      let completed = 0;
+      let latestFilename = hydratedAssets[0].displayFilename;
+      let flushTimer: number | null = null;
+      const pendingUpdates = new Map<
+        string,
+        {
+          thumbUrl: string;
+          fullUrl: string;
+          thumbBlob: Blob;
+          fullBlob: Blob;
+          extractedByteLength: number;
+          dimensions: string;
+          orientationDegrees: number;
+          exif?: ExtractedExifFields;
+        }
+      >();
+
+      const flushBatch = (isFinal: boolean) => {
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        setImportProgress(
+          !isFinal && completed < total
+            ? {
+                processed: completed,
+                total,
+                activeFilename: latestFilename,
+              }
+            : null
+        );
+
+        if (pendingUpdates.size === 0) return;
+        const batch = new Map(pendingUpdates);
+        pendingUpdates.clear();
+
+        React.startTransition(() => {
+          setPhotos((prev) =>
+            prev.map((p) => {
+              const upd = batch.get(p.id);
+              if (!upd) return p;
+              const hasSavedRot = Boolean(
+                savedSession &&
+                  (savedSession.assignments[p.basename] ||
+                    savedSession.assignments[p.displayFilename])
+              );
+              const nextRotation = hasSavedRot
+                ? p.rotation || 0
+                : upd.orientationDegrees;
+              return {
+                ...p,
+                thumbnailUrl: upd.thumbUrl,
+                fullResUrl: upd.fullUrl,
+                thumbBlob: upd.thumbBlob,
+                fullBlob: upd.fullBlob,
+                extractedJpegSize: upd.extractedByteLength,
+                rotation: nextRotation,
+                exif: {
+                  camera: upd.exif?.camera || p.exif.camera,
+                  lens: upd.exif?.lens || p.exif.lens,
+                  focalLength: upd.exif?.focalLength || p.exif.focalLength,
+                  aperture: upd.exif?.aperture || p.exif.aperture,
+                  shutterSpeed: upd.exif?.shutterSpeed || p.exif.shutterSpeed,
+                  iso: upd.exif?.iso || p.exif.iso,
+                  dimensions: upd.dimensions || p.exif.dimensions,
+                },
+              };
+            })
+          );
+        });
+      };
+
+      for (const asset of assetsToExtract) {
+        const sourceFile = asset.nefFile || asset.jpgFile;
+        if (!sourceFile) {
+          completed++;
+          if (completed >= total) flushBatch(true);
+          continue;
+        }
+
+        pool
+          .processFile(asset.id, sourceFile, 480, true)
+          .then(
+            ({
+              thumbBlob,
+              fullBlob,
+              extractedByteLength,
+              dimensions,
+              orientationDegrees,
+              exif,
+            }) => {
+              const thumbUrl = URL.createObjectURL(thumbBlob);
+              const fullUrl =
+                fullBlob && fullBlob !== thumbBlob
+                  ? URL.createObjectURL(fullBlob)
+                  : thumbUrl;
+              objectUrlsRef.current.push(thumbUrl);
+              if (fullUrl !== thumbUrl) objectUrlsRef.current.push(fullUrl);
+
+              completed++;
+              latestFilename = asset.displayFilename;
+              pendingUpdates.set(asset.id, {
+                thumbUrl,
+                fullUrl,
+                thumbBlob,
+                fullBlob: fullBlob || thumbBlob,
+                extractedByteLength,
+                dimensions,
+                orientationDegrees: orientationDegrees || 0,
+                exif,
+              });
+
+              if (completed <= 6 || completed >= total) {
+                flushBatch(completed >= total);
+              } else if (flushTimer === null) {
+                flushTimer = window.setTimeout(() => {
+                  flushTimer = null;
+                  flushBatch(completed >= total);
+                }, 160);
+              }
+            }
+          )
+          .catch(() => {
+            completed++;
+            if (completed >= total) {
+              flushBatch(true);
+            }
+          });
+      }
+    },
+    [activeProjectId, dirHandle, notifyStatus, photos, projectSources]
+  );
+
+  // Loading Method 1: Native File System Access API (`window.showDirectoryPicker`)
+  const handlePickNativeDirectory = useCallback(async (): Promise<any | null> => {
+    const win = window as any;
+    const intent = pendingImportIntentRef.current;
+    pendingImportIntentRef.current = { mode: 'auto' };
+
+    if (typeof win.showDirectoryPicker !== 'function') {
+      pendingImportIntentRef.current = intent;
+      folderInputRef.current?.click();
+      return null;
+    }
+
+    try {
+      const handle = await win.showDirectoryPicker({ mode: 'readwrite' });
+      const folderLabel = handle.name || 'Local_RAW_Folder';
+      const { rootEntries, subfolders } = await discoverSubfoldersFromDirHandle(
+        handle,
+        (ext) => isSupportedPhotoExtension(ext) || (ext || '').toUpperCase() === 'XMP',
+        4
+      );
+
+      if (
+        studioSettings.promptSubfolderDiscovery &&
+        intent.mode !== 'resync' &&
+        subfolders.length > 0
+      ) {
+        setSubfolderPrompt({
+          rootFolderName: folderLabel,
+          rootEntries: rootEntries as RawFileEntry[],
+          rootDirHandle: handle,
+          subfolders,
+          intent,
+        });
+        return handle;
+      }
+
+      // Auto-link as child source if manually added folder sits inside an existing folder source
+      const parentMatch =
+        intent.mode !== 'replace' && intent.mode !== 'resync'
+          ? await findParentSourceForFolder(projectSources, folderLabel, handle)
+          : null;
+
+      await ingestRawFileEntries(rootEntries as RawFileEntry[], folderLabel, handle, {
+        mode: intent.mode,
+        sourceKind: 'folder',
+        resyncSourceId: intent.resyncSourceId,
+        parentSourceId: parentMatch?.parentSourceId,
+        relativePath: parentMatch?.relativePath,
+      });
+      return handle;
+    } catch {
+      pendingImportIntentRef.current = intent;
+      folderInputRef.current?.click();
+      return null;
+    }
+  }, [ingestRawFileEntries, projectSources, studioSettings.promptSubfolderDiscovery]);
+
+  // Loading Method 2 & 3: Direct File Input / webkitdirectory / Drag & Drop
+  const handleFileListSelected = useCallback(
+    async (fileList: FileList | File[]) => {
+      const files = Array.from(fileList);
+      if (files.length === 0) return;
+
+      const intent = pendingImportIntentRef.current;
+      pendingImportIntentRef.current = { mode: 'auto' };
+
+      const firstRelPath = (files[0] as any).webkitRelativePath as string | undefined;
+      const hasRelFolder = Boolean(firstRelPath && firstRelPath.includes('/'));
+
+      if (hasRelFolder && studioSettings.promptSubfolderDiscovery && intent.mode !== 'resync') {
+        const { rootFolderName, rootFiles, subfolders } = discoverSubfoldersFromFileList(
+          files,
+          (ext) => isSupportedPhotoExtension(ext) || (ext || '').toUpperCase() === 'XMP'
+        );
+        if (subfolders.length > 0) {
+          setSubfolderPrompt({
+            rootFolderName: rootFolderName || 'Selected Folder',
+            rootEntries: rootFiles.map((file) => ({
+              name: file.name,
+              size: file.size,
+              lastModified: file.lastModified,
+              file,
+            })),
+            rootDirHandle: null,
+            subfolders,
+            intent,
+          });
+          return;
+        }
+      }
+
+      const entries: RawFileEntry[] = files.map((file) => ({
+        name: file.name,
+        size: file.size,
+        lastModified: file.lastModified,
+        file,
+      }));
+
+      const inferredFolder = hasRelFolder
+        ? firstRelPath!.split('/')[0]
+        : `Imported_Batch_${files.length}_Files`;
+
+      const parentMatch =
+        hasRelFolder && intent.mode !== 'replace' && intent.mode !== 'resync'
+          ? await findParentSourceForFolder(projectSources, inferredFolder, null, firstRelPath)
+          : null;
+
+      await ingestRawFileEntries(entries, inferredFolder, null, {
+        mode: intent.mode,
+        sourceKind: hasRelFolder ? 'folder' : 'files',
+        resyncSourceId: intent.resyncSourceId,
+        parentSourceId: parentMatch?.parentSourceId,
+        relativePath: parentMatch?.relativePath,
+      });
+    },
+    [ingestRawFileEntries, projectSources, studioSettings.promptSubfolderDiscovery]
+  );
+
+  // Confirm handler for Subfolder Discovery modal: creates parent source + linked child subfolder sources
+  const handleConfirmSubfolderImport = useCallback(
+    async (selectedPaths: string[]) => {
+      if (!subfolderPrompt) return;
+      const prompt = subfolderPrompt;
+      setSubfolderPrompt(null);
+
+      const selectedSet = new Set(selectedPaths);
+      const chosenSubs = prompt.subfolders.filter((s) => selectedSet.has(s.relativePath));
+
+      const parentId = `src_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const parentMatch =
+        prompt.intent.mode !== 'replace'
+          ? await findParentSourceForFolder(projectSources, prompt.rootFolderName, prompt.rootDirHandle)
+          : null;
+
+      const rootAssets = pairFilesIntoAssets(prompt.rootEntries).map((a) => ({
+        ...a,
+        sourceId: parentId,
+        sourceLabel: prompt.rootFolderName,
+      }));
+
+      const newSources: ProjectSource[] = [
+        createProjectSource({
+          id: parentId,
+          name: prompt.rootFolderName,
+          kind: 'folder',
+          dirHandle: prompt.rootDirHandle,
+          photoCount: rootAssets.length,
+          parentSourceId: parentMatch?.parentSourceId,
+          relativePath: parentMatch?.relativePath,
+        }),
+      ];
+
+      let allIncoming: PhotoAsset[] = [...rootAssets];
+      for (const sub of chosenSubs) {
+        const subId = `src_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        const subEntries: RawFileEntry[] = sub.entries
+          ? (sub.entries as RawFileEntry[])
+          : (sub.files || []).map((file) => ({
+              name: file.name,
+              size: file.size,
+              lastModified: file.lastModified,
+              file,
+            }));
+        const paired = pairFilesIntoAssets(subEntries).map((a) => ({
+          ...a,
+          id: `${subId}::${a.id}`,
+          sourceId: subId,
+          sourceLabel: `${prompt.rootFolderName} / ${sub.name}`,
+        }));
+        newSources.push(
+          createProjectSource({
+            id: subId,
+            name: sub.name,
+            kind: 'folder',
+            dirHandle: sub.dirHandle ?? null,
+            photoCount: paired.length,
+            parentSourceId: parentId,
+            relativePath: sub.relativePath,
+          })
+        );
+        allIncoming = allIncoming.concat(paired);
+      }
+
+      const shouldReplace =
+        prompt.intent.mode === 'replace' ||
+        (prompt.intent.mode === 'auto' &&
+          (photos.length === 0 || photos.every((p) => Boolean(p.isSample))));
+
+      if (shouldReplace) {
+        setFolderName(prompt.rootFolderName);
+        setDirHandle(prompt.rootDirHandle);
+        setProjectSources(newSources);
+        setPhotos(allIncoming);
+        if (allIncoming[0]) {
+          setFocusedPhotoId(allIncoming[0].id);
+          setSelectedPhotoIds(new Set([allIncoming[0].id]));
+        }
+      } else {
+        setProjectSources((prev) => [...prev, ...newSources]);
+        setPhotos((prev) => [...prev, ...allIncoming]);
+        if (!dirHandle && prompt.rootDirHandle) setDirHandle(prompt.rootDirHandle);
+      }
+
+      notifyStatus(
+        `Imported "${prompt.rootFolderName}" + ${chosenSubs.length} subfolder${chosenSubs.length === 1 ? '' : 's'} (${allIncoming.length} photos).`
+      );
+    },
+    [subfolderPrompt, projectSources, photos, dirHandle, notifyStatus]
+  );
+
+  // Copy selected photos to system clipboard (Ctrl+C & Context Menu)
+  const handleCopySelectedPhotos = useCallback(
+    async (explicitIds?: string[]) => {
+      const targetIds = explicitIds && explicitIds.length > 0
+        ? explicitIds
+        : Array.from(selectedPhotoIdsRef.current);
+      const targetPhotos = photos.filter((p) => targetIds.includes(p.id));
+      const res = await copyPhotosToClipboard(
+        targetPhotos.length > 0 ? targetPhotos : focusedPhoto ? [focusedPhoto] : [],
+        studioSettings.copyIncludesFilenamesText
+      );
+      notifyStatus(res.message);
+    },
+    [photos, focusedPhoto, studioSettings.copyIncludesFilenamesText, notifyStatus]
+  );
+
+  // Quick Export selected photos directly to ONE chosen folder (Ctrl+E & Context Menu)
+  const handleQuickExportSelected = useCallback(
+    async (explicitIds?: string[]) => {
+      const targetIds = explicitIds && explicitIds.length > 0
+        ? explicitIds
+        : Array.from(selectedPhotoIdsRef.current);
+      const targetPhotos =
+        targetIds.length > 0
+          ? photos.filter((p) => targetIds.includes(p.id))
+          : focusedPhoto
+            ? [focusedPhoto]
+            : [];
+      if (targetPhotos.length === 0) {
+        notifyStatus('Select one or more photos first to export.');
+        return;
+      }
+
+      const remembered = studioSettings.rememberExportDirectories ? lastExportDirHandle : null;
+      const hasFsApi = typeof (window as any).showDirectoryPicker === 'function';
+      let chosenHandle: any | null = null;
+      let fellBackFromIframe = false;
+      if (hasFsApi) {
+        const pickRes = await pickDirectorySafe(remembered, 'luminance-quick-export');
+        if (pickRes.status === 'cancelled') {
+          notifyStatus('Quick export cancelled.');
+          return;
+        }
+        if (pickRes.status === 'picked' && pickRes.handle) {
+          chosenHandle = pickRes.handle;
+          if (studioSettings.rememberExportDirectories) {
+            setLastExportDirHandle(chosenHandle);
+          }
+        } else {
+          // Cross-origin iframe or picker error -> gracefully fall back to browser Downloads
+          fellBackFromIframe = pickRes.status === 'blocked_iframe';
+        }
+      }
+
+      const res = await exportPhotosToDirectory(
+        targetPhotos,
+        chosenHandle,
+        studioSettings.quickExportRawPairMode
+      );
+      notifyStatus(
+        res.method === 'disk'
+          ? `Exported ${res.exportedCount} file(s) directly to "${res.folderName}".`
+          : fellBackFromIframe
+            ? `Folder picker unavailable inside embedded preview — downloaded ${res.exportedCount} file(s) instead.`
+            : `Downloaded ${res.exportedCount} file(s) to your browser Downloads folder.`
+      );
+    },
+    [
+      photos,
+      focusedPhoto,
+      lastExportDirHandle,
+      studioSettings.rememberExportDirectories,
+      studioSettings.quickExportRawPairMode,
+      notifyStatus,
+    ]
+  );
+
+  // Multi-Source Project Management Handlers
+  const handleOpenProjectSources = useCallback(() => setProjectSourcesOpen(true), []);
+  const handleCloseProjectSources = useCallback(() => setProjectSourcesOpen(false), []);
+
+  const handleAddFolderSource = useCallback(() => {
+    pendingImportIntentRef.current = { mode: 'append' };
+    handlePickNativeDirectory();
+  }, [handlePickNativeDirectory]);
+
+  const handleAddFilesSource = useCallback(() => {
+    pendingImportIntentRef.current = { mode: 'append' };
+    fileInputRef.current?.click();
+  }, []);
+
+  const handleReplaceWithFolderSource = useCallback(() => {
+    pendingImportIntentRef.current = { mode: 'replace' };
+    handlePickNativeDirectory();
+  }, [handlePickNativeDirectory]);
+
+  const handleToggleProjectSource = useCallback((sourceId: string) => {
+    setProjectSources((prev) => toggleProjectSourceEnabled(prev, sourceId));
+  }, []);
+
+  const handleRenameProjectSource = useCallback((sourceId: string, newName: string) => {
+    setProjectSources((prev) => {
+      const trimmed = newName.trim();
+      if (!trimmed) return prev;
+      return prev.map((s) => (s.id === sourceId ? { ...s, name: trimmed } : s));
+    });
+    setPhotos((prev) =>
+      renameProjectSource(projectSources, prev, sourceId, newName).nextPhotos
+    );
+  }, [projectSources]);
+
+  const handleRemoveProjectSource = useCallback(
+    (sourceId: string) => {
+      const res = removeProjectSource(projectSources, photos, sourceId);
+      setProjectSources(res.nextSources);
+      setPhotos(res.nextPhotos);
+      notifyStatus(`Removed source and ${res.removedCount} photo${res.removedCount === 1 ? '' : 's'}.`);
+    },
+    [projectSources, photos, notifyStatus]
+  );
+
+  const handleResyncProjectSource = useCallback(
+    async (sourceId: string) => {
+      const src = projectSources.find((s) => s.id === sourceId);
+      if (!src) return;
+
+      if (src.dirHandle && typeof src.dirHandle.values === 'function') {
+        try {
+          const perm =
+            typeof src.dirHandle.queryPermission === 'function'
+              ? await src.dirHandle.queryPermission({ mode: 'read' })
+              : 'granted';
+          if (perm !== 'granted' && typeof src.dirHandle.requestPermission === 'function') {
+            const req = await src.dirHandle.requestPermission({ mode: 'read' });
+            if (req !== 'granted') throw new Error('Permission denied');
+          }
+          const entries: RawFileEntry[] = [];
+          for await (const entry of src.dirHandle.values()) {
+            if (entry.kind === 'file') {
+              const ext = entry.name.split('.').pop()?.toUpperCase();
+              if (isSupportedPhotoExtension(ext)) {
+                const file: File = await entry.getFile();
+                entries.push({
+                  name: entry.name,
+                  size: file.size,
+                  lastModified: file.lastModified,
+                  file,
+                  handle: entry,
+                });
+              }
+            }
+          }
+          await ingestRawFileEntries(entries, src.name, src.dirHandle, {
+            mode: 'resync',
+            sourceKind: 'folder',
+            resyncSourceId: sourceId,
+          });
+          return;
+        } catch {
+          // Fall back to re-picking folder for resync
+        }
+      }
+
+      pendingImportIntentRef.current = { mode: 'resync', resyncSourceId: sourceId };
+      handlePickNativeDirectory();
+    },
+    [projectSources, ingestRawFileEntries, handlePickNativeDirectory]
+  );
+
+  // Reset workspace (clears IndexedDB auto-save and returns to a clean empty catalog)
+  const handleResetDemoCatalog = useCallback(async () => {
+    await clearSavedStudioSessionFromIndexedDB();
+    setFolderName('Catalog_1');
+    setDirHandle(null);
+    setProjectSources([]);
+    setPhotos([]);
+    setContactSheetCrops({});
+    setFocusedPhotoId(null);
+    setSelectedPhotoIds(new Set());
+    notifyStatus('Cleared saved session and reset to an empty workspace.');
+  }, [notifyStatus]);
+
+  // Track user view/visit count on a category for Quick Views smart ranking
+  const trackCategoryView = useCallback((catId: string) => {
+    const now = Date.now();
+    setCategories((prev) =>
+      prev.map((c) =>
+        c.id === catId
+          ? { ...c, viewCount: (c.viewCount || 0) + 1, lastViewedAt: now }
+          : c
+      )
+    );
+  }, []);
+
+  const handleSelectQuickViewTag = useCallback(
+    (catId: string) => {
+      const sel = selectedCategoryIdsRef.current;
+      const isAlreadySole = sel.length === 1 && sel[0] === catId;
+      if (isAlreadySole) {
+        setSelectedCategoryIds([]);
+      } else {
+        setFilterMode((fm) => (fm === 'untagged' || fm === 'rejected' ? 'all' : fm));
+        setSelectedCategoryIds([catId]);
+        setExcludedCategoryIds((prev) => prev.filter((id) => id !== catId));
+        trackCategoryView(catId);
+      }
+    },
+    [trackCategoryView]
+  );
+
+  // Stable Sidebar, Resize, Modal & Loupe Callbacks (so React.memo bails out cleanly!)
+  const handleToggleSidebarCollapse = useCallback(() => setSidebarCollapsed((c) => !c), []);
+  const handleResizeQuickViews = useCallback(
+    (dy: number) =>
+      setPanelSizes((s) => ({
+        ...s,
+        quickViewsHeight: Math.max(110, Math.min(460, s.quickViewsHeight + dy)),
+      })),
+    []
+  );
+  const handleResetQuickViewsHeight = useCallback(
+    () =>
+      setPanelSizes((s) => ({
+        ...s,
+        quickViewsHeight: DEFAULT_PANEL_LAYOUT_SIZES.quickViewsHeight,
+      })),
+    []
+  );
+  const handleResizeSidebar = useCallback(
+    (dx: number, clientX?: number) => {
+      if (typeof clientX === 'number' && clientX < 120) {
+        setSidebarCollapsed(true);
+        setPanelSizes((s) => ({
+          ...s,
+          sidebarWidth: Math.max(210, DEFAULT_PANEL_LAYOUT_SIZES.sidebarWidth),
+        }));
+        notifyStatus('Sidebar collapsed — press [ or Ctrl+B to reopen.');
+        return;
+      }
+      setPanelSizes((s) => ({
+        ...s,
+        sidebarWidth: Math.max(160, Math.min(520, s.sidebarWidth + dx)),
+      }));
+    },
+    [notifyStatus]
+  );
+  const handleResetSidebar = useCallback(
+    () =>
+      setPanelSizes((s) => ({
+        ...s,
+        sidebarWidth: DEFAULT_PANEL_LAYOUT_SIZES.sidebarWidth,
+      })),
+    []
+  );
+  const handleResizeSplit = useCallback(
+    (dx: number, clientX?: number) => {
+      const rect = splitContainerRef.current?.getBoundingClientRect();
+      const totalW = rect?.width || 1000;
+      if (rect && typeof clientX === 'number') {
+        const pointerPct = ((clientX - rect.left) / Math.max(300, totalW)) * 100;
+        if (pointerPct < 13) {
+          setViewMode('loupe');
+          setPanelSizes((s) => ({
+            ...s,
+            splitLeftPercent: DEFAULT_PANEL_LAYOUT_SIZES.splitLeftPercent,
+          }));
+          notifyStatus('Photo grid collapsed — press ] or Ctrl+\\ to reopen Split View.');
+          return;
+        }
+        if (pointerPct > 88) {
+          setViewMode('grid');
+          setPanelSizes((s) => ({
+            ...s,
+            splitLeftPercent: DEFAULT_PANEL_LAYOUT_SIZES.splitLeftPercent,
+          }));
+          notifyStatus('Loupe collapsed — press S or ] to reopen Split View.');
+          return;
+        }
+      }
+      const deltaPct = (dx / Math.max(300, totalW)) * 100;
+      setPanelSizes((s) => ({
+        ...s,
+        splitLeftPercent: Math.max(18, Math.min(82, s.splitLeftPercent + deltaPct)),
+      }));
+    },
+    [notifyStatus]
+  );
+  const handleResetSplit = useCallback(
+    () =>
+      setPanelSizes((s) => ({
+        ...s,
+        splitLeftPercent: DEFAULT_PANEL_LAYOUT_SIZES.splitLeftPercent,
+      })),
+    []
+  );
+  const handleResizeFilmstrip = useCallback(
+    (delta: number) =>
+      setPanelSizes((s) => ({
+        ...s,
+        filmstripHeight: Math.max(52, Math.min(200, s.filmstripHeight + delta)),
+      })),
+    []
+  );
+  const handleResetFilmstripHeight = useCallback(
+    () =>
+      setPanelSizes((s) => ({
+        ...s,
+        filmstripHeight: DEFAULT_PANEL_LAYOUT_SIZES.filmstripHeight,
+      })),
+    []
+  );
+  const handleToggleSelectCategoryFilter = useCallback(
+    (catId: string) => {
+      const turningOn = !selectedCategoryIdsRef.current.includes(catId);
+      setSelectedCategoryIds((prev) =>
+        prev.includes(catId) ? prev.filter((id) => id !== catId) : [...prev, catId]
+      );
+      setExcludedCategoryIds((prev) => prev.filter((id) => id !== catId));
+      if (turningOn) {
+        trackCategoryView(catId);
+      }
+    },
+    [trackCategoryView]
+  );
+  const handleToggleExcludeCategoryFilter = useCallback((catId: string) => {
+    setExcludedCategoryIds((prev) =>
+      prev.includes(catId) ? prev.filter((id) => id !== catId) : [...prev, catId]
+    );
+    setSelectedCategoryIds((prev) => prev.filter((id) => id !== catId));
+  }, []);
+  const handleClearCategoryFilter = useCallback(() => {
+    setSelectedCategoryIds([]);
+    setExcludedCategoryIds([]);
+  }, []);
+  const handleClearAllFilters = useCallback(() => {
+    setFilterMode('all');
+    setSelectedCategoryIds([]);
+    setExcludedCategoryIds([]);
+    setRatingFilter(null);
+    setExifFacetFilter(null);
+    setFormatFilter('ALL');
+    setSearchQuery('');
+  }, []);
+  const handleCycleBank = useCallback(() => {
+    const totalBanks = Math.max(1, Math.ceil(categoriesRef.current.length / 10));
+    setActiveBank((b) => (b + 1) % totalBanks);
+  }, []);
+  const handleOpenContactSheet = useCallback(() => {
+    setContactSheetScopedPhotoIds(null);
+    setActiveWorkspace('contact-sheet');
+  }, []);
+  const handleCloseContactSheet = useCallback(() => {
+    setActiveWorkspace('catalog');
+    setContactSheetScopedPhotoIds(null);
+  }, []);
+  const handleOpenSelectionInContactSheet = useCallback(
+    (explicitIds?: string[]) => {
+      const ids =
+        explicitIds && explicitIds.length > 0
+          ? explicitIds
+          : targetPhotosForTaggingRef.current.map((p) => p.id);
+      if (ids.length === 0) {
+        setContactSheetScopedPhotoIds(null);
+        setActiveWorkspace('contact-sheet');
+        return;
+      }
+      setContactSheetScopedPhotoIds(Array.from(new Set(ids)));
+      setActiveWorkspace('contact-sheet');
+    },
+    []
+  );
+  const handleOpenOrganizer = useCallback(() => {
+    setOrganizerScopedPhotoIds(null);
+    setActiveWorkspace('file-organizer');
+  }, []);
+  const handleCloseOrganizer = useCallback(() => {
+    setActiveWorkspace('catalog');
+    setOrganizerScopedPhotoIds(null);
+  }, []);
+  const handleOpenSelectionInOrganizer = useCallback((explicitIds?: string[]) => {
+    const ids =
+      explicitIds && explicitIds.length > 0
+        ? explicitIds
+        : targetPhotosForTaggingRef.current.map((p) => p.id);
+    if (ids.length === 0) {
+      setOrganizerScopedPhotoIds(null);
+      setActiveWorkspace('file-organizer');
+      return;
+    }
+    setOrganizerScopedPhotoIds(Array.from(new Set(ids)));
+    setActiveWorkspace('file-organizer');
+  }, []);
+  const handleOpenRawConverter = useCallback(() => setActiveWorkspace('raw-converter'), []);
+  const handleCloseRawConverter = useCallback(() => setActiveWorkspace('catalog'), []);
+  const handleOpenExeBuilder = useCallback(() => {
+    if (!isDesktopApp) setExeBuilderOpen(true);
+  }, [isDesktopApp]);
+  const handleCloseExeBuilder = useCallback(() => setExeBuilderOpen(false), []);
+  const handleCloseShortcuts = useCallback(() => setShortcutsOpen(false), []);
+  const handleCloseContextMenu = useCallback(() => setContextMenu(null), []);
+  const handleRememberExportDirHandle = useCallback((handle: any) => {
+    if (handle) {
+      setLastExportDirHandle(handle);
+    }
+  }, []);
+
+  const handleOpenContextMenuAt = useCallback(
+    (e: React.MouseEvent, items: ContextMenuItem[]) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setContextMenu({ x: e.clientX, y: e.clientY, items });
+    },
+    []
+  );
+
+  const activeProjectName = useMemo(
+    () => syncedProjects.find((p) => p.id === activeProjectId)?.name || folderName || 'Current Project',
+    [syncedProjects, activeProjectId, folderName]
+  );
+
+  const otherProjectsForRawConverter = useMemo(
+    () =>
+      syncedProjects
+        .filter((p) => p.id !== activeProjectId)
+        .map((p) => ({ id: p.id, name: p.name, photos: p.photos })),
+    [syncedProjects, activeProjectId]
+  );
+
+  const handleAddPhotosToRawQueue = useCallback(
+    (targetList: PhotoAsset[]) => {
+      if (targetList.length === 0) return;
+      const incoming = targetList.map((p) =>
+        photoAssetToRawQueueItem(p, activeProjectId, activeProjectName, 'catalog')
+      );
+      setRawQueue((prev) => {
+        const { nextQueue, addedCount, skippedDuplicates } = addItemsToRawQueue(prev, incoming);
+        if (addedCount > 0) {
+          notifyStatus(
+            `Added ${addedCount} photo${addedCount === 1 ? '' : 's'} to RAW Queue${
+              skippedDuplicates > 0 ? ` (${skippedDuplicates} already queued)` : ''
+            }`
+          );
+        } else {
+          notifyStatus('Selected photo(s) are already in the RAW Queue.');
+        }
+        return nextQueue;
+      });
+    },
+    [activeProjectId, activeProjectName, notifyStatus]
+  );
+
+  const handleAssignPhotosToCategory = useCallback(
+    (photoIds: string[], categoryId: string) => {
+      if (photoIds.length === 0) return;
+      const cat = categoriesRef.current.find((c) => c.id === categoryId);
+      if (!cat) return;
+
+      const { updatedPhotos, addedCount } = addCategoryToPhotos(
+        photosRef.current,
+        photoIds,
+        categoryId
+      );
+      if (addedCount > 0) {
+        setPhotos(updatedPhotos);
+        recordCategoryUsage([categoryId]);
+        notifyStatus(
+          `Tagged ${addedCount} photo${addedCount === 1 ? '' : 's'} as "${cat.name}".`
+        );
+      } else {
+        notifyStatus(
+          `Selected photo${photoIds.length === 1 ? ' already has' : 's already have'} "${cat.name}".`
+        );
+      }
+    },
+    [recordCategoryUsage, notifyStatus]
+  );
+
+  const handleDropPhotosToProject = useCallback(
+    (photoIds: string[], targetProjectId: string) => {
+      if (photoIds.length === 0 || targetProjectId === activeProjectId) return;
+      const idSet = new Set(photoIds);
+      const incomingPhotos = photosRef.current.filter((p) => idSet.has(p.id));
+      if (incomingPhotos.length === 0) return;
+
+      const targetProj = projectsRef.current.find((p) => p.id === targetProjectId);
+      if (!targetProj) return;
+
+      const result = copyPhotosIntoTargetProject(
+        targetProj,
+        incomingPhotos,
+        activeProjectId,
+        activeProjectName
+      );
+
+      if (result.addedCount > 0) {
+        setProjects((prev) =>
+          prev.map((proj) => (proj.id === targetProjectId ? result.nextProject : proj))
+        );
+        notifyStatus(
+          `Copied ${result.addedCount} photo${result.addedCount === 1 ? '' : 's'} to "${targetProj.name}"${
+            result.skippedDuplicates > 0 ? ` (${result.skippedDuplicates} already in project)` : ''
+          }.`
+        );
+      } else {
+        notifyStatus(`Selected photo(s) are already in "${targetProj.name}".`);
+      }
+    },
+    [activeProjectId, activeProjectName, notifyStatus]
+  );
+
+  const handleDropPhotosToRawQueue = useCallback(
+    (photoIds: string[]) => {
+      if (photoIds.length === 0) return;
+      const idSet = new Set(photoIds);
+      const targetList = photosRef.current.filter((p) => idSet.has(p.id));
+      handleAddPhotosToRawQueue(targetList);
+    },
+    [handleAddPhotosToRawQueue]
+  );
+
+  const handleSendSelectionToRaw = useCallback(() => {
+    handleAddPhotosToRawQueue(targetPhotosForTaggingRef.current);
+  }, [handleAddPhotosToRawQueue]);
+
+  const handleOpenGridSelectionInContactSheet = useCallback(() => {
+    handleOpenSelectionInContactSheet();
+  }, [handleOpenSelectionInContactSheet]);
+
+  const handleOpenGridSelectionInOrganizer = useCallback(() => {
+    handleOpenSelectionInOrganizer();
+  }, [handleOpenSelectionInOrganizer]);
+
+  const handleChangeGridSort = useCallback((nextBy: GridSortBy, nextDir: GridSortDir) => {
+    setGridSortBy(nextBy);
+    setGridSortDir(nextDir);
+  }, []);
+
+  const handleGlobalSearchSelectProject = useCallback(
+    (projectId: string) => {
+      if (projectId !== activeProjectId) {
+        handleSwitchProject(projectId);
+      }
+    },
+    [activeProjectId, handleSwitchProject]
+  );
+
+  const handleGlobalSearchSelectPhoto = useCallback(
+    (projectId: string, photoId: string) => {
+      if (projectId !== activeProjectId) {
+        handleSwitchProject(projectId);
+      }
+      window.setTimeout(() => {
+        setFilterMode('all');
+        setSelectedCategoryIds([]);
+        setExcludedCategoryIds([]);
+        setRatingFilter(null);
+        setExifFacetFilter(null);
+        setSearchQuery('');
+        setFocusedPhotoId(photoId);
+        setSelectedPhotoIds(new Set([photoId]));
+        setLastAnchorId(photoId);
+      }, projectId !== activeProjectId ? 80 : 0);
+    },
+    [activeProjectId, handleSwitchProject]
+  );
+
+  const handleGlobalSearchSelectTag = useCallback(
+    (projectId: string, categoryId: string) => {
+      if (projectId !== activeProjectId) {
+        handleSwitchProject(projectId);
+      }
+      window.setTimeout(() => {
+        setFilterMode('all');
+        setSelectedCategoryIds([categoryId]);
+        setExcludedCategoryIds([]);
+        setRatingFilter(null);
+        setExifFacetFilter(null);
+      }, projectId !== activeProjectId ? 80 : 0);
+    },
+    [activeProjectId, handleSwitchProject]
+  );
+
+  const handleRejectSelection = useCallback(() => {
+    handleToggleReject();
+  }, [handleToggleReject]);
+
+  const handleRotateSelection = useCallback(() => {
+    handleRotatePhotos(90);
+  }, [handleRotatePhotos]);
+
+  const handleDeleteSelection = useCallback(() => {
+    handleDeletePhotosFromCatalog();
+  }, [handleDeletePhotosFromCatalog]);
+
+  const handleToggleLoupeFullscreen = useCallback(() => {
+    setLoupeFullscreen((prev) => {
+      const next = !prev;
+      if (next && viewMode === 'grid') {
+        setViewMode('loupe');
+      }
+      return next;
+    });
+  }, [viewMode]);
+
+  const handleToggleLoupeShowEdited = useCallback(() => {
+    setLoupeShowEdited((v) => !v);
+    setLoupeCompareMode(false);
+  }, []);
+
+  const handleToggleLoupeCompare = useCallback(() => {
+    setLoupeCompareMode((v) => !v);
+  }, []);
+
+  const handleLaunchInExternalEditor = useCallback(
+    async (
+      editorId: ExternalEditorId,
+      targetPhotos: PhotoAsset[],
+      options?: { cameraRawFilter?: boolean }
+    ) => {
+      const editors = normalizeExternalEditors(studioSettings.externalEditors);
+      const config = editors[editorId];
+      const result = await launchExternalEditor(editorId, config, targetPhotos, options);
+      notifyStatus(result.message);
+    },
+    [studioSettings.externalEditors, notifyStatus]
+  );
+
+  const openPhotoContextMenu = useCallback(
+    (e: React.MouseEvent, clickedPhoto: PhotoAsset, loupeActions?: LoupeContextMenuActions) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const isAlreadySelected = selectedPhotoIdsRef.current.has(clickedPhoto.id);
+      const effectiveIds = isAlreadySelected
+        ? Array.from(selectedPhotoIdsRef.current)
+        : [clickedPhoto.id];
+      if (!isAlreadySelected) {
+        setSelectedPhotoIds(new Set([clickedPhoto.id]));
+        setFocusedPhotoId(clickedPhoto.id);
+        setLastAnchorId(clickedPhoto.id);
+      }
+      const effectivePhotos = photos.filter((p) => effectiveIds.includes(p.id));
+      const count = effectivePhotos.length || 1;
+      const idSet = new Set(effectiveIds);
+
+      const allTagItems: ContextMenuItem[] = rankedRapidHoldCategories.map((cat) => {
+        const allHave = effectivePhotos.every((p) => p.categoryIds.includes(cat.id));
+        return {
+          id: `tag-${cat.id}`,
+          label: cat.name,
+          swatchColor: cat.color,
+          checked: allHave,
+          keepOpen: true,
+          onSelect: () => {
+            setPhotos((prev) => toggleCategoryOnPhotos(prev, idSet, cat.id).updatedPhotos);
+            recordCategoryUsage([cat.id]);
+          },
+        };
+      });
+
+      const editInSubmenu: ContextMenuItem[] = [
+        {
+          id: 'open-lightroom',
+          label: 'Adobe Lightroom',
+          icon: <ExternalLink className="w-3.5 h-3.5 text-neutral-300" />,
+          onSelect: () => {
+            void handleLaunchInExternalEditor('lightroom', effectivePhotos);
+          },
+        },
+        {
+          id: 'open-photoshop',
+          label: 'Adobe Photoshop',
+          icon: <ExternalLink className="w-3.5 h-3.5 text-neutral-300" />,
+          onSelect: () => {
+            void handleLaunchInExternalEditor('photoshop', effectivePhotos);
+          },
+        },
+        {
+          id: 'open-camera-raw',
+          label: 'Camera Raw Filter',
+          icon: <Sliders className="w-3.5 h-3.5 text-neutral-300" />,
+          onSelect: () => {
+            void handleLaunchInExternalEditor('photoshop', effectivePhotos, {
+              cameraRawFilter: true,
+            });
+          },
+        },
+      ];
+
+      const zoomFitSubmenu: ContextMenuItem[] = loupeActions
+        ? [
+            {
+              id: 'fit-mode-fit',
+              label: 'Fit (Entire Image)',
+              checked: loupeActions.fitMode === 'fit' && loupeActions.zoom <= 1.01,
+              onSelect: () => loupeActions.onSetFitMode('fit'),
+            },
+            {
+              id: 'fit-mode-fill',
+              label: 'Fill (Edge-to-Edge)',
+              checked: loupeActions.fitMode === 'fill',
+              onSelect: () => loupeActions.onSetFitMode('fill'),
+            },
+            {
+              id: 'fit-mode-actual',
+              label: 'Actual Size (100% / 1:1)',
+              checked: loupeActions.fitMode === 'actual',
+              onSelect: () => loupeActions.onSetFitMode('actual'),
+            },
+            { id: 'sep-zoom-presets', type: 'separator' },
+            {
+              id: 'zoom-in',
+              label: 'Zoom In (+50%)',
+              icon: <ZoomIn className="w-3.5 h-3.5" />,
+              onSelect: () => loupeActions.onZoomIn(),
+            },
+            {
+              id: 'zoom-out',
+              label: 'Zoom Out (-50%)',
+              disabled: loupeActions.zoom <= 1,
+              icon: <ZoomOut className="w-3.5 h-3.5" />,
+              onSelect: () => loupeActions.onZoomOut(),
+            },
+            ...[
+              { id: 'zoom-200', label: 'Zoom 200%', value: 2 },
+              { id: 'zoom-400', label: 'Zoom 400%', value: 4 },
+              { id: 'zoom-800', label: 'Zoom 800%', value: 8 },
+            ].map((preset) => ({
+              id: preset.id,
+              label: preset.label,
+              checked:
+                loupeActions.fitMode === 'fit' &&
+                Math.abs(loupeActions.zoom - preset.value) < 0.05,
+              onSelect: () => loupeActions.onSetZoom(preset.value),
+            })),
+            ...(loupeActions.canToggleFilmstrip && !loupeActions.isFullscreen
+              ? [
+                  { id: 'sep-zoom-fs', type: 'separator' as const },
+                  {
+                    id: 'toggle-filmstrip',
+                    label: 'Show Bottom Filmstrip',
+                    checked: loupeActions.showFilmstrip,
+                    icon: <Film className="w-3.5 h-3.5" />,
+                    onSelect: () => loupeActions.onToggleFilmstrip(),
+                  },
+                ]
+              : []),
+            {
+              id: 'toggle-fullscreen',
+              label: loupeActions.isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen',
+              shortcut: 'Shift+F',
+              icon: loupeActions.isFullscreen ? (
+                <Minimize2 className="w-3.5 h-3.5 text-neutral-300" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5 text-neutral-300" />
+              ),
+              onSelect: () => loupeActions.onToggleFullscreen(),
+            },
+          ]
+        : [];
+
+      const commonRating =
+        effectivePhotos.length > 0 &&
+        effectivePhotos.every((p) => (p.rating || 0) === (effectivePhotos[0].rating || 0))
+          ? effectivePhotos[0].rating || 0
+          : 0;
+
+      const items: ContextMenuItem[] = [
+        {
+          id: 'hdr-photo',
+          type: 'header',
+          label: count > 1 ? `${count} Selected Photos` : clickedPhoto.displayFilename,
+        },
+        {
+          id: 'rating-bar',
+          customRender: () => (
+            <div className="flex items-center justify-between gap-1 px-1 py-0.5 rounded bg-neutral-900/90 border border-neutral-800">
+              <span className="text-[10px] font-medium text-neutral-400 pl-0.5">Rate</span>
+              <div className="flex items-center gap-0.5">
+                {[1, 2, 3, 4, 5].map((star) => (
+                  <button
+                    key={star}
+                    type="button"
+                    data-testid={`ctx-rate-${star}`}
+                    onClick={() => {
+                      setContextMenu(null);
+                      handleSetRating(star, effectiveIds);
+                    }}
+                    title={`Rate ${star} star${star > 1 ? 's' : ''} (Shift+${star})`}
+                    className="p-0.5 rounded hover:bg-neutral-800 transition-colors cursor-pointer"
+                  >
+                    <Star
+                      className={`w-3.5 h-3.5 ${
+                        star <= commonRating
+                          ? 'text-amber-400 fill-amber-400'
+                          : 'text-neutral-500 hover:text-amber-300'
+                      }`}
+                    />
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  data-testid="ctx-rate-0"
+                  onClick={() => {
+                    setContextMenu(null);
+                    handleSetRating(0, effectiveIds);
+                  }}
+                  title="Clear rating (Shift+0)"
+                  className="ml-0.5 px-1 py-0.5 text-[10px] font-mono text-neutral-400 hover:text-rose-300 hover:bg-neutral-800 rounded cursor-pointer"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+          ),
+        },
+        {
+          id: 'copy-photos',
+          label: count > 1 ? `Copy ${count} Photos` : 'Copy',
+          shortcut: 'Ctrl+C',
+          icon: <Copy className="w-3.5 h-3.5 text-neutral-300" />,
+          onSelect: () => handleCopySelectedPhotos(effectiveIds),
+        },
+        {
+          id: 'quick-export-photos',
+          label: count > 1 ? `Export ${count} Photos...` : 'Export...',
+          shortcut: 'Ctrl+E',
+          icon: <Download className="w-3.5 h-3.5 text-neutral-300" />,
+          onSelect: () => handleQuickExportSelected(effectiveIds),
+        },
+        { id: 'sep-primary-exp', type: 'separator' },
+        {
+          id: 'add-raw-queue',
+          label: count > 1 ? `Add ${count} to RAW Queue` : 'Add to RAW Queue',
+          icon: <Cpu className="w-3.5 h-3.5 text-neutral-300" />,
+          onSelect: () => handleAddPhotosToRawQueue(effectivePhotos),
+        },
+        {
+          id: 'open-in-contact-sheet',
+          label: count > 1 ? `Open ${count} in Contact Sheet` : 'Open in Contact Sheet',
+          icon: <Grid className="w-3.5 h-3.5 text-neutral-300" />,
+          onSelect: () => handleOpenSelectionInContactSheet(effectiveIds),
+        },
+        {
+          id: 'open-in-organizer',
+          label: count > 1 ? `Organize ${count} Files` : 'Organize',
+          icon: <FolderCog className="w-3.5 h-3.5 text-neutral-300" />,
+          onSelect: () => handleOpenSelectionInOrganizer(effectiveIds),
+        },
+        ...syncedProjects
+          .filter((p) => p.id !== activeProjectId)
+          .slice(0, 5)
+          .map((proj) => ({
+            id: `copy-to-proj-${proj.id}`,
+            label: `Copy to "${proj.name}"`,
+            icon: <FolderPlus className="w-3.5 h-3.5 text-neutral-300" />,
+            onSelect: () => handleDropPhotosToProject(effectiveIds, proj.id),
+          })),
+        { id: 'sep-submenus', type: 'separator' },
+        ...(allTagItems.length > 0
+          ? [
+              {
+                id: 'tags-submenu',
+                label: 'Tags',
+                icon: <Tag className="w-3.5 h-3.5 text-neutral-300" />,
+                submenu: allTagItems,
+              },
+            ]
+          : []),
+        {
+          id: 'edit-in-submenu',
+          label: 'Edit In',
+          icon: <ExternalLink className="w-3.5 h-3.5 text-neutral-300" />,
+          submenu: editInSubmenu,
+        },
+        ...(loupeActions && loupeActions.canToggleEdited
+          ? [
+              {
+                id: 'toggle-edited',
+                label: 'Toggle Edited',
+                shortcut: '\\',
+                checked: loupeActions.showEdited,
+                icon: <Sliders className="w-3.5 h-3.5 text-neutral-300" />,
+                onSelect: () => loupeActions.onToggleEdited(),
+              },
+              {
+                id: 'compare-edited',
+                label: 'Compare Edited',
+                shortcut: 'Y',
+                checked: loupeActions.compareMode,
+                icon: <Columns2 className="w-3.5 h-3.5 text-neutral-300" />,
+                onSelect: () => loupeActions.onToggleCompare(),
+              },
+            ]
+          : []),
+        ...(zoomFitSubmenu.length > 0
+          ? [
+              {
+                id: 'zoom-fit-submenu',
+                label: 'Zoom & Fit',
+                icon: <ZoomIn className="w-3.5 h-3.5 text-neutral-300" />,
+                submenu: zoomFitSubmenu,
+              },
+            ]
+          : []),
+        { id: 'sep-ops', type: 'separator' },
+        {
+          id: 'rotate-ccw',
+          label: 'Rotate Left 90°',
+          shortcut: 'Q',
+          icon: <RotateCcw className="w-3.5 h-3.5" />,
+          onSelect: () => setPhotos((prev) => rotatePhotos(prev, idSet, -90)),
+        },
+        {
+          id: 'rotate-cw',
+          label: 'Rotate Right 90°',
+          shortcut: 'E',
+          icon: <RotateCw className="w-3.5 h-3.5" />,
+          onSelect: () => setPhotos((prev) => rotatePhotos(prev, idSet, 90)),
+        },
+        {
+          id: 'toggle-reject',
+          label: clickedPhoto.rejected ? 'Unreject' : 'Reject',
+          shortcut: 'X',
+          icon: <X className="w-3.5 h-3.5" />,
+          onSelect: () => handleToggleReject(clickedPhoto.id),
+        },
+        { id: 'sep-del', type: 'separator' },
+        {
+          id: 'delete-photo',
+          label: count > 1 ? `Delete ${count} from Catalog` : 'Delete',
+          shortcut: 'Del',
+          danger: true,
+          icon: <Trash2 className="w-3.5 h-3.5" />,
+          onSelect: () => handleDeletePhotosFromCatalog(clickedPhoto.id),
+        },
+      ];
+      setContextMenu({ x: e.clientX, y: e.clientY, items });
+    },
+    [
+      photos,
+      rankedRapidHoldCategories,
+      handleAddPhotosToRawQueue,
+      handleOpenSelectionInContactSheet,
+      handleOpenSelectionInOrganizer,
+      handleDropPhotosToProject,
+      syncedProjects,
+      activeProjectId,
+      handleToggleReject,
+      handleSetRating,
+      handleDeletePhotosFromCatalog,
+      handleLaunchInExternalEditor,
+      recordCategoryUsage,
+    ]
+  );
+
+  const openGridEmptyContextMenu = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        items: [
+          { id: 'hdr-grid', type: 'header', label: 'Catalog Workspace' },
+          {
+            id: 'grid-select-all',
+            label: `Select All Visible (${filteredPhotos.length})`,
+            disabled: filteredPhotos.length === 0,
+            onSelect: () => setSelectedPhotoIds(new Set(filteredPhotos.map((p) => p.id))),
+          },
+          {
+            id: 'grid-clear-sel',
+            label: 'Clear Selection',
+            disabled: selectedPhotoIds.size === 0,
+            onSelect: () => {
+              userClearedSelectionRef.current = true;
+              setSelectedPhotoIds(new Set());
+              setFocusedPhotoId(null);
+            },
+          },
+          { id: 'sep-g1', type: 'separator' },
+          {
+            id: 'grid-open-raw',
+            label: `Open RAW Converter (${rawQueue.length})`,
+            icon: <Cpu className="w-3.5 h-3.5 text-sky-400" />,
+            onSelect: handleOpenRawConverter,
+          },
+          {
+            id: 'grid-open-cs',
+            label: 'Open Contact Sheets',
+            shortcut: 'Ctrl+Shift+E',
+            icon: <Grid className="w-3.5 h-3.5 text-amber-400" />,
+            onSelect: handleOpenContactSheet,
+          },
+          {
+            id: 'grid-open-org',
+            label: 'Open File Organizer',
+            shortcut: 'Ctrl+Shift+M',
+            icon: <FolderOpen className="w-3.5 h-3.5 text-sky-400" />,
+            onSelect: handleOpenOrganizer,
+          },
+          {
+            id: 'grid-import-folder',
+            label: 'Open Shoot Folder...',
+            icon: <FolderPlus className="w-3.5 h-3.5" />,
+            onSelect: handlePickNativeDirectory,
+          },
+        ],
+      });
+    },
+    [
+      filteredPhotos,
+      selectedPhotoIds.size,
+      rawQueue.length,
+      handleOpenRawConverter,
+      handleOpenContactSheet,
+      handleOpenOrganizer,
+      handlePickNativeDirectory,
+    ]
+  );
+
+  const openCategoryContextMenu = useCallback(
+    (e: React.MouseEvent, cat: Category) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const matching = photos.filter((p) => !p.rejected && p.categoryIds.includes(cat.id));
+      const isFiltered = selectedCategoryIds.includes(cat.id);
+      const isExcluded = excludedCategoryIds.includes(cat.id);
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        items: [
+          { id: 'hdr-cat', type: 'header', label: `${cat.name} (${matching.length})` },
+          {
+            id: 'cat-assign-sel',
+            label: 'Toggle on Selected Photo(s)',
+            onSelect: () => handleAssignCategoryFromSidebar(cat.id),
+          },
+          {
+            id: 'cat-filter',
+            label: isFiltered ? 'Remove from Filter' : 'Filter by This Tag',
+            checked: isFiltered,
+            onSelect: () => handleToggleSelectCategoryFilter(cat.id),
+          },
+          {
+            id: 'cat-exclude',
+            label: isExcluded ? 'Stop Excluding Tag' : 'Exclude This Tag',
+            checked: isExcluded,
+            onSelect: () => handleToggleExcludeCategoryFilter(cat.id),
+          },
+          {
+            id: 'cat-crop-avatar',
+            label: 'Set / Crop Face Thumbnail...',
+            icon: <ScanFace className="w-3.5 h-3.5 text-amber-400" />,
+            onSelect: () => setAvatarCropCategoryId(cat.id),
+          },
+          { id: 'sep-cat', type: 'separator' },
+          {
+            id: 'cat-add-raw',
+            label: `Add ${matching.length} Tagged to RAW Queue`,
+            disabled: matching.length === 0,
+            icon: <Cpu className="w-3.5 h-3.5 text-sky-400" />,
+            onSelect: () => handleAddPhotosToRawQueue(matching),
+          },
+          { id: 'sep-cat2', type: 'separator' },
+          {
+            id: 'cat-delete',
+            label: `Delete Tag "${cat.name}"`,
+            danger: true,
+            icon: <Trash2 className="w-3.5 h-3.5" />,
+            onSelect: () => handleDeleteCategory(cat.id),
+          },
+        ],
+      });
+    },
+    [
+      photos,
+      selectedCategoryIds,
+      excludedCategoryIds,
+      handleAssignCategoryFromSidebar,
+      handleToggleSelectCategoryFilter,
+      handleToggleExcludeCategoryFilter,
+      handleAddPhotosToRawQueue,
+    ]
+  );
+
+  const openSidebarEmptyContextMenu = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        items: [
+          { id: 'hdr-sb', type: 'header', label: 'Tags & Filters' },
+          {
+            id: 'sb-new-tag',
+            label: 'Create New Tag & Assign',
+            shortcut: 'Alt+Ctrl',
+            icon: <Plus className="w-3.5 h-3.5 text-amber-400" />,
+            onSelect: handleOpenQuickCreateTag,
+          },
+          {
+            id: 'sb-clear-filters',
+            label: 'Clear Active Filters',
+            disabled: selectedCategoryIds.length === 0 && excludedCategoryIds.length === 0,
+            onSelect: handleClearCategoryFilter,
+          },
+        ],
+      });
+    },
+    [
+      handleOpenQuickCreateTag,
+      selectedCategoryIds.length,
+      excludedCategoryIds.length,
+      handleClearCategoryFilter,
+    ]
+  );
+
+  const openProjectTabContextMenu = useCallback(
+    (e: React.MouseEvent, proj: StudioProject) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        items: [
+          { id: 'hdr-proj', type: 'header', label: proj.name },
+          {
+            id: 'proj-rename',
+            label: 'Rename Project',
+            icon: <Edit3 className="w-3.5 h-3.5" />,
+            onSelect: () => {
+              setEditingProjectId(proj.id);
+              setEditingProjectName(proj.name);
+            },
+          },
+          {
+            id: 'proj-manage-sources',
+            label: `Manage Input Sources (${(proj.id === activeProjectId ? liveProjectSources : proj.sources || []).length})...`,
+            icon: <Layers className="w-3.5 h-3.5 text-amber-400" />,
+            onSelect: () => {
+              if (proj.id !== activeProjectId) {
+                handleSwitchProject(proj.id);
+              }
+              setProjectSourcesOpen(true);
+            },
+          },
+          {
+            id: 'proj-add-raw',
+            label: `Add All ${proj.photos.length} Photos to RAW Queue`,
+            disabled: proj.photos.length === 0,
+            icon: <Cpu className="w-3.5 h-3.5 text-sky-400" />,
+            onSelect: () => {
+              const incoming = proj.photos.map((p) =>
+                photoAssetToRawQueueItem(
+                  p,
+                  proj.id,
+                  proj.name,
+                  proj.id === activeProjectId ? 'catalog' : 'other_project'
+                )
+              );
+              setRawQueue((prev) => addItemsToRawQueue(prev, incoming).nextQueue);
+              notifyStatus(`Queued ${proj.photos.length} photos from "${proj.name}"`);
+            },
+          },
+          ...(syncedProjects.length > 1
+            ? [
+                { id: 'sep-proj', type: 'separator' as const },
+                {
+                  id: 'proj-close',
+                  label: 'Close Project Tab',
+                  danger: true,
+                  icon: <X className="w-3.5 h-3.5" />,
+                  onSelect: () => handleDeleteProject(proj.id),
+                },
+              ]
+            : []),
+        ],
+      });
+    },
+    [
+      activeProjectId,
+      liveProjectSources,
+      syncedProjects.length,
+      notifyStatus,
+      handleDeleteProject,
+      handleSwitchProject,
+    ]
+  );
+
+  const handleTriggerQuickTagHud = useCallback(() => {
+    const snap: Record<string, string[]> = {};
+    for (const p of targetPhotosForTaggingRef.current) {
+      snap[p.id] = [...p.categoryIds];
+    }
+    preHoldPhotoCategoriesRef.current = snap;
+    setStagedPhotoCategories((prev) => prev || snap);
+    setIsHudFrozen(true);
+    setIsHoldingAlt(false);
+    freezeArmedRef.current = false;
+  }, []);
+
+  // Category CRUD Handlers (memoized so CategorySidebar never re-renders unnecessarily)
+  const handleAddCategory = useCallback((name: string, color: string) => {
+    const newCat: Category = {
+      id: `cat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      color,
+      createdAt: Date.now(),
+      viewCount: 0,
+    };
+    setCategories((prev) => [...prev, newCat]);
+  }, []);
+
+  const handleRenameCategory = useCallback((id: string, newName: string, newColor: string) => {
+    setCategories((prev) =>
+      prev.map((c) => (c.id === id ? { ...c, name: newName, color: newColor } : c))
+    );
+  }, []);
+
+  const handleDeleteCategory = useCallback((id: string) => {
+    setCategories((prev) => prev.filter((c) => c.id !== id));
+    setSelectedCategoryIds((prev) => prev.filter((cid) => cid !== id));
+    setExcludedCategoryIds((prev) => prev.filter((cid) => cid !== id));
+    setPhotos((prev) =>
+      prev.map((p) => ({
+        ...p,
+        categoryIds: p.categoryIds.filter((cid) => cid !== id),
+      }))
+    );
+  }, []);
+
+  const handleReorderCategories = useCallback((fromIndex: number, toIndex: number) => {
+    setCategories((prev) => reorderCategories(prev, fromIndex, toIndex));
+  }, []);
+
+  const handleSaveCategoryAvatar = useCallback(
+    (
+      categoryId: string,
+      payload: { avatarUrl?: string; avatarCrop?: CategoryAvatarCrop; avatarManual?: boolean }
+    ) => {
+      setCategories((prev) =>
+        prev.map((c) => {
+          if (c.id !== categoryId) return c;
+          return {
+            ...c,
+            avatarUrl: payload.avatarUrl,
+            avatarCrop: payload.avatarCrop,
+            avatarManual: payload.avatarManual,
+          };
+        })
+      );
+      if (!payload.avatarUrl) {
+        // User cleared to color badge — prevent immediate auto-regeneration
+        for (const k of Array.from(avatarAttemptedRef.current)) {
+          if (k.startsWith(`${categoryId}:`)) avatarAttemptedRef.current.delete(k);
+        }
+      }
+      setAvatarCropCategoryId(null);
+    },
+    []
+  );
+
+  // Lightweight background auto face thumbnail generator for tags without a manual or cached avatar
+  useEffect(() => {
+    if (categories.length === 0 || photos.length === 0) return;
+    let cancelled = false;
+
+    const timer = window.setTimeout(() => {
+      const pending = categories
+        .filter((cat) => !cat.avatarUrl && !cat.avatarManual)
+        .map((cat) => {
+          const candidate = pickDefaultTagAvatarPhoto(cat.id, photos);
+          if (!candidate) return null;
+          const attemptKey = `${cat.id}:${candidate.id}`;
+          if (
+            avatarAttemptedRef.current.has(attemptKey) ||
+            avatarInFlightRef.current.has(attemptKey)
+          ) {
+            return null;
+          }
+          return { catId: cat.id, photo: candidate, attemptKey };
+        })
+        .filter((item): item is { catId: string; photo: PhotoAsset; attemptKey: string } =>
+          Boolean(item)
+        )
+        .slice(0, 6);
+
+      if (pending.length === 0) return;
+
+      for (const task of pending) {
+        avatarInFlightRef.current.add(task.attemptKey);
+        avatarAttemptedRef.current.add(task.attemptKey);
+        void generateAutoTagAvatarFromPhoto(task.photo)
+          .then((result) => {
+            if (cancelled || !result) return;
+            setCategories((prev) =>
+              prev.map((c) => {
+                if (c.id !== task.catId || c.avatarManual || c.avatarUrl) return c;
+                return {
+                  ...c,
+                  avatarUrl: result.avatarUrl,
+                  avatarCrop: result.avatarCrop,
+                };
+              })
+            );
+          })
+          .finally(() => {
+            avatarInFlightRef.current.delete(task.attemptKey);
+          });
+      }
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [categories, photos]);
+
+  const handleExportSessionJson = useCallback(async () => {
+    const snap = latestSavePayloadRef.current;
+    const res = await exportSessionJsonFile(
+      snap.folderName,
+      snap.categories,
+      snap.photos,
+      snap.dirHandle,
+      snap.contactSheetCrops,
+      true
+    );
+    if (res.cancelled) return;
+    notifyStatus(
+      res.savedToDisk
+        ? `Saved session tags to: ${res.filename}`
+        : `Downloaded ${res.filename}`
+    );
+  }, [notifyStatus]);
+
+  const handleImportSessionJson = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const parsed = JSON.parse(text) as SessionPersistenceData;
+        if (parsed && Array.isArray(parsed.categories) && parsed.assignments) {
+          setCategories(parsed.categories);
+          if (parsed.contactSheetCrops) {
+            setContactSheetCrops(parsed.contactSheetCrops);
+          }
+          setPhotos((prev) => applySessionToAssets(prev, parsed));
+          notifyStatus(`Restored session tags from ${file.name}.`);
+        }
+      } catch {
+        notifyStatus('Invalid session_tags.json file.');
+      }
+    },
+    [notifyStatus]
+  );
+
+  // Ensure file-drop overlay never stays stuck after any drag ends, drops, blurs, or clicks
+  useEffect(() => {
+    const clearDragOverlay = () => {
+      setIsDraggingOver(false);
+      setNavDropTarget(null);
+      clearActiveDraggedPhotoIds();
+    };
+    window.addEventListener('dragend', clearDragOverlay, true);
+    window.addEventListener('drop', clearDragOverlay, true);
+    window.addEventListener('blur', clearDragOverlay);
+    window.addEventListener('mousedown', clearDragOverlay, true);
+    return () => {
+      window.removeEventListener('dragend', clearDragOverlay, true);
+      window.removeEventListener('drop', clearDragOverlay, true);
+      window.removeEventListener('blur', clearDragOverlay);
+      window.removeEventListener('mousedown', clearDragOverlay, true);
+    };
+  }, []);
+
+  const isExternalFileDragEvent = (e: React.DragEvent): boolean => {
+    const types = Array.from(e.dataTransfer?.types || []);
+    if (
+      types.includes('application/x-luminance-category') ||
+      types.includes(PHOTO_DRAG_MIME) ||
+      hasPhotoDragPayload(e.dataTransfer)
+    ) {
+      return false;
+    }
+    return types.includes('Files');
+  };
+
+  const viewModeSwitcher = (
+    <div
+      role="group"
+      aria-label="Workspace View Mode Switcher"
+      className="flex items-center bg-[#0F1012] p-0.5 rounded-lg border border-neutral-800/80 shrink-0"
+    >
+      <button
+        type="button"
+        onClick={() => setViewMode('grid')}
+        className={`px-1.5 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
+          viewMode === 'grid'
+            ? 'bg-[#1B1D21] text-white border border-neutral-700/70'
+            : 'text-neutral-400 hover:text-neutral-100 border border-transparent'
+        }`}
+      >
+        <Grid className="w-3 h-3" />
+        <span>Grid</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => setViewMode('loupe')}
+        className={`px-1.5 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
+          viewMode === 'loupe'
+            ? 'bg-[#1B1D21] text-white border border-neutral-700/70'
+            : 'text-neutral-400 hover:text-neutral-100 border border-transparent'
+        }`}
+      >
+        <Maximize2 className="w-3 h-3" />
+        <span>Loupe</span>
+      </button>
+      <button
+        type="button"
+        onClick={() => setViewMode('split')}
+        className={`px-1.5 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
+          viewMode === 'split'
+            ? 'bg-[#1B1D21] text-white border border-neutral-700/70'
+            : 'text-neutral-400 hover:text-neutral-100 border border-transparent'
+        }`}
+      >
+        <Columns className="w-3 h-3" />
+        <span>Split</span>
+      </button>
+    </div>
+  );
+
+  const undoDeleteButton = deletedBatches.length > 0 ? (
+    <button
+      type="button"
+      onClick={handleUndoLastDelete}
+      aria-label="Undo last catalog delete"
+      title="Restore last deleted photo(s)"
+      className="px-2 py-1 rounded-md bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700 text-neutral-200 text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+    >
+      <RotateCcw className="w-3 h-3" />
+      <span>Undo</span>
+    </button>
+  ) : null;
+
+  const gridTopToolbar = (
+    <div
+      ref={secondaryToolbarWheelRef}
+      data-testid="grid-top-toolbar"
+      className="@container h-10 px-2.5 bg-[#141518] border-b border-neutral-800/80 flex items-center justify-between gap-2 overflow-hidden shrink-0 select-none"
+    >
+      {/* Left: View Mode Switcher (G, L, S) + Rotation Controls (Q / E) */}
+      <div className="flex items-center gap-1.5 shrink-0">
+        {viewModeSwitcher}
+
+        <div
+          role="group"
+          aria-label="Photo Orientation Controls"
+          className="flex items-center bg-[#0F1012] p-0.5 rounded-lg border border-neutral-800/80 shrink-0"
+        >
+          <button
+            type="button"
+            data-testid="toolbar-rotate-ccw"
+            onClick={() => handleRotatePhotos(-90)}
+            title="Rotate 90° Counter-Clockwise (Shortcut: Q)"
+            className="px-1.5 py-0.5 rounded-md text-[11px] font-mono text-neutral-400 hover:text-white hover:bg-[#1B1D21] flex items-center gap-0.5 transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <RotateCcw className="w-3 h-3" />
+            <span>Q</span>
+          </button>
+          <button
+            type="button"
+            data-testid="toolbar-rotate-cw"
+            onClick={() => handleRotatePhotos(90)}
+            title="Rotate 90° Clockwise (Shortcut: E)"
+            className="px-1.5 py-0.5 rounded-md text-[11px] font-mono text-neutral-400 hover:text-white hover:bg-[#1B1D21] flex items-center gap-0.5 transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <RotateCw className="w-3 h-3" />
+            <span>E</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Right: Format Pairing Filter (responsive pills / compact select) + Filename Search + conditional Undo */}
+      <div className="flex items-center gap-1.5 min-w-0">
+        {/* Full segmented pills when pane is wide enough */}
+        <div className="hidden @[560px]:flex items-center bg-[#0F1012] p-0.5 rounded-lg border border-neutral-800/80 shrink-0">
+          {(['ALL', 'RAW+JPG', 'RAW', 'JPG'] as FormatFilter[]).map((fmt) => (
+            <button
+              key={fmt}
+              type="button"
+              onClick={() => setFormatFilter(fmt)}
+              className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono transition-colors whitespace-nowrap cursor-pointer ${
+                formatFilter === fmt || (fmt === 'RAW' && formatFilter === 'NEF')
+                  ? 'bg-[#1B1D21] text-white font-semibold'
+                  : 'text-neutral-500 hover:text-neutral-200'
+              }`}
+            >
+              {fmt}
+            </button>
+          ))}
+        </div>
+
+        {/* Compact dropdown when Split pane is narrow (< 560px) */}
+        <select
+          aria-label="Filter by photo format"
+          value={formatFilter === 'NEF' ? 'RAW' : formatFilter}
+          onChange={(e) => setFormatFilter(e.target.value as FormatFilter)}
+          className="flex @[560px]:hidden h-6.5 px-1.5 rounded-md bg-[#0F1012] border border-neutral-800/80 text-[10px] font-mono text-neutral-200 focus:outline-none focus:border-amber-500 cursor-pointer shrink-0"
+        >
+          <option value="ALL">ALL</option>
+          <option value="RAW+JPG">RAW+JPG</option>
+          <option value="RAW">RAW</option>
+          <option value="JPG">JPG</option>
+        </select>
+
+        <div className="relative flex-1 min-w-[84px] max-w-[140px]">
+          <Search className="w-3 h-3 text-neutral-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="IMG / DSC..."
+            aria-label="Search photos by filename"
+            className={`w-full h-6.5 pl-6.5 ${
+              searchQuery ? 'pr-5.5' : 'pr-2'
+            } text-[11px] bg-[#0F1012] border border-neutral-800/80 rounded-md text-neutral-200 placeholder-neutral-500 focus:outline-none focus:border-amber-500 font-mono`}
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              aria-label="Clear search"
+              title="Clear search"
+              onClick={() => setSearchQuery('')}
+              className="absolute right-1 top-1/2 -translate-y-1/2 p-0.5 rounded text-neutral-400 hover:text-white hover:bg-neutral-800 cursor-pointer"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
+
+        {undoDeleteButton}
+      </div>
+    </div>
+  );
+
+  const loupeTopLeftSlot = (
+    <>
+      {viewModeSwitcher}
+      {undoDeleteButton}
+    </>
+  );
+
+  return (
+    <div
+      onDragOver={(e) => {
+        if (!isExternalFileDragEvent(e)) {
+          if (isDraggingOver) setIsDraggingOver(false);
+          return;
+        }
+        e.preventDefault();
+        if (!isDraggingOver) {
+          setIsDraggingOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        const nextTarget = e.relatedTarget as Node | null;
+        if (!nextTarget || !e.currentTarget.contains(nextTarget)) {
+          setIsDraggingOver(false);
+        }
+      }}
+      onDrop={(e) => {
+        setIsDraggingOver(false);
+        if (!isExternalFileDragEvent(e)) {
+          return;
+        }
+        e.preventDefault();
+        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          handleFileListSelected(e.dataTransfer.files);
+        }
+      }}
+      className="h-screen w-screen overflow-hidden flex flex-col bg-[#0F1012] text-[#F1F5F9]"
+    >
+      {/* Hidden File Inputs for Fallback Folder & Multi-File Loading */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept={FILE_INPUT_ACCEPT_STRING}
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files) {
+            handleFileListSelected(e.target.files);
+            e.target.value = '';
+          }
+        }}
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        {...({ webkitdirectory: '', directory: '' } as any)}
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files) {
+            handleFileListSelected(e.target.files);
+            e.target.value = '';
+          }
+        }}
+      />
+
+      <input
+        ref={projectFileInputRef}
+        type="file"
+        accept=".json,.lraw.json"
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          if (f) {
+            handleImportSessionJson(f);
+            e.target.value = '';
+          }
+        }}
+      />
+
+      {/* Integrated Single-Row Frameless Titlebar & Segmented Workspace Switcher */}
+      <header
+        data-testid="studio-titlebar"
+        onDoubleClick={(e) => {
+          const target = e.target as HTMLElement | null;
+          if (target?.closest('button, a, input, select, textarea, [role="button"]')) return;
+          setIsWindowMaximized((m) => !m);
+          void tryWindowControl('maximize');
+        }}
+        className="h-12 flex md:grid md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center justify-between gap-3 px-4 bg-[#141518] border-b border-neutral-800 shrink-0 select-none app-drag-region"
+      >
+        {/* Left: Brand Mark + Exclusive Brand Wordmark (Playfair Display, italic, 600) */}
+        <a
+          href="#studio"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveWorkspace('catalog');
+          }}
+          className="md:justify-self-start flex items-center gap-2 text-white whitespace-nowrap shrink-0 min-w-0 app-no-drag"
+        >
+          <LumiLogo className="w-4.5 h-5.5 text-amber-400 shrink-0" />
+          <span
+            data-testid="brand-wordmark"
+            className="font-brand italic font-semibold text-[18px] leading-none tracking-normal"
+          >
+            LumiRaw
+          </span>
+        </a>
+
+        {/* Center: Segmented Workspace Switcher (Mathematically centered to full top bar) */}
+        <nav
+          aria-label="Workspace Switcher"
+          data-testid="workspace-switcher"
+          className="hidden md:flex md:justify-self-center items-center gap-0.5 p-0.5 rounded-lg bg-[#0F1012] border border-neutral-800 shrink-0 app-no-drag"
+        >
+          <button
+            type="button"
+            data-testid="workspace-tab-catalog"
+            aria-pressed={activeWorkspace === 'catalog'}
+            onClick={() => setActiveWorkspace('catalog')}
+            className={`h-7 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              activeWorkspace === 'catalog'
+                ? 'bg-[#1B1D21] text-white border border-neutral-700/80'
+                : 'text-neutral-400 hover:text-neutral-200 border border-transparent'
+            }`}
+          >
+            Catalog
+          </button>
+
+          <button
+            type="button"
+            data-testid="open-contact-sheets-btn"
+            data-drop-active={navDropTarget === 'sheet' ? 'true' : undefined}
+            aria-pressed={activeWorkspace === 'contact-sheet'}
+            onClick={handleOpenContactSheet}
+            onDragOver={(e) => {
+              if (!hasPhotoDragPayload(e.dataTransfer)) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              if (navDropTarget !== 'sheet') setNavDropTarget('sheet');
+            }}
+            onDragLeave={(e) => {
+              const next = e.relatedTarget as Node | null;
+              if (!next || !e.currentTarget.contains(next)) {
+                setNavDropTarget((prev) => (prev === 'sheet' ? null : prev));
+              }
+            }}
+            onDrop={(e) => {
+              if (!hasPhotoDragPayload(e.dataTransfer)) return;
+              e.preventDefault();
+              e.stopPropagation();
+              const ids = decodeDraggedPhotoIds(e.dataTransfer);
+              setNavDropTarget(null);
+              clearActiveDraggedPhotoIds();
+              if (ids.length > 0) handleOpenSelectionInContactSheet(ids);
+            }}
+            className={`h-7 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
+              navDropTarget === 'sheet'
+                ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400 border border-transparent'
+                : activeWorkspace === 'contact-sheet'
+                ? 'bg-[#1B1D21] text-white border border-neutral-700/80'
+                : 'text-neutral-400 hover:text-neutral-200 border border-transparent'
+            }`}
+          >
+            <span>Contact Sheets</span>
+            {navDropTarget === 'sheet' && getActiveDraggedPhotoIds().length > 0 && (
+              <span className="font-mono text-[10px] px-1 py-0.5 rounded bg-amber-500 text-neutral-950 font-bold leading-none">
+                +{getActiveDraggedPhotoIds().length}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="open-raw-converter-btn"
+            data-drop-active={navDropTarget === 'raw' ? 'true' : undefined}
+            aria-pressed={activeWorkspace === 'raw-converter'}
+            onClick={handleOpenRawConverter}
+            onDragOver={(e) => {
+              if (!hasPhotoDragPayload(e.dataTransfer)) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              if (navDropTarget !== 'raw') setNavDropTarget('raw');
+            }}
+            onDragLeave={(e) => {
+              const next = e.relatedTarget as Node | null;
+              if (!next || !e.currentTarget.contains(next)) {
+                setNavDropTarget((prev) => (prev === 'raw' ? null : prev));
+              }
+            }}
+            onDrop={(e) => {
+              if (!hasPhotoDragPayload(e.dataTransfer)) return;
+              e.preventDefault();
+              e.stopPropagation();
+              const ids = decodeDraggedPhotoIds(e.dataTransfer);
+              setNavDropTarget(null);
+              clearActiveDraggedPhotoIds();
+              if (ids.length > 0) handleDropPhotosToRawQueue(ids);
+            }}
+            className={`h-7 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
+              navDropTarget === 'raw'
+                ? 'bg-sky-500/20 text-sky-100 ring-1 ring-sky-400 border border-transparent'
+                : activeWorkspace === 'raw-converter'
+                ? 'bg-[#1B1D21] text-white border border-neutral-700/80'
+                : 'text-neutral-400 hover:text-neutral-200 border border-transparent'
+            }`}
+          >
+            <span>RAW Converter</span>
+            {navDropTarget === 'raw' && getActiveDraggedPhotoIds().length > 0 ? (
+              <span className="font-mono text-[10px] px-1 py-0.5 rounded bg-sky-400 text-neutral-950 font-bold leading-none">
+                +{getActiveDraggedPhotoIds().length}
+              </span>
+            ) : (
+              rawQueue.length > 0 && (
+                <span
+                  data-testid="header-raw-queue-badge"
+                  className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 border border-amber-500/35 text-amber-300 tabular-nums leading-none"
+                >
+                  {rawQueue.length}
+                </span>
+              )
+            )}
+          </button>
+
+          <button
+            type="button"
+            data-testid="open-organizer-btn"
+            data-drop-active={navDropTarget === 'org' ? 'true' : undefined}
+            aria-pressed={activeWorkspace === 'file-organizer'}
+            onClick={handleOpenOrganizer}
+            onDragOver={(e) => {
+              if (!hasPhotoDragPayload(e.dataTransfer)) return;
+              e.preventDefault();
+              e.dataTransfer.dropEffect = 'copy';
+              if (navDropTarget !== 'org') setNavDropTarget('org');
+            }}
+            onDragLeave={(e) => {
+              const next = e.relatedTarget as Node | null;
+              if (!next || !e.currentTarget.contains(next)) {
+                setNavDropTarget((prev) => (prev === 'org' ? null : prev));
+              }
+            }}
+            onDrop={(e) => {
+              if (!hasPhotoDragPayload(e.dataTransfer)) return;
+              e.preventDefault();
+              e.stopPropagation();
+              const ids = decodeDraggedPhotoIds(e.dataTransfer);
+              setNavDropTarget(null);
+              clearActiveDraggedPhotoIds();
+              if (ids.length > 0) handleOpenSelectionInOrganizer(ids);
+            }}
+            className={`h-7 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
+              navDropTarget === 'org'
+                ? 'bg-emerald-500/20 text-emerald-100 ring-1 ring-emerald-400 border border-transparent'
+                : activeWorkspace === 'file-organizer'
+                ? 'bg-[#1B1D21] text-white border border-neutral-700/80'
+                : 'text-neutral-400 hover:text-neutral-200 border border-transparent'
+            }`}
+          >
+            <span>File Organizer</span>
+            {navDropTarget === 'org' && getActiveDraggedPhotoIds().length > 0 && (
+              <span className="font-mono text-[10px] px-1 py-0.5 rounded bg-emerald-400 text-neutral-950 font-bold leading-none">
+                +{getActiveDraggedPhotoIds().length}
+              </span>
+            )}
+          </button>
+        </nav>
+
+        {/* Right: Flexible Search + Utility Icons + Native Window Controls */}
+        <div className="md:justify-self-end flex items-center justify-end gap-2 min-w-0 md:w-full app-no-drag">
+          <div className="hidden lg:block min-w-0 flex-1 max-w-[208px]">
+            <GlobalSearchBar
+              projects={syncedProjects}
+              activeProjectId={activeProjectId}
+              inputRef={globalSearchInputRef}
+              onSelectProject={(pid) => {
+                setActiveWorkspace('catalog');
+                handleGlobalSearchSelectProject(pid);
+              }}
+              onSelectPhoto={(pid, phId) => {
+                setActiveWorkspace('catalog');
+                handleGlobalSearchSelectPhoto(pid, phId);
+              }}
+              onSelectTag={(pid, catId) => {
+                setActiveWorkspace('catalog');
+                handleGlobalSearchSelectTag(pid, catId);
+              }}
+            />
+          </div>
+
+          {!isDesktopApp && (
+            <button
+              type="button"
+              data-testid="open-exe-builder-btn"
+              onClick={handleOpenExeBuilder}
+              title="Download Windows .EXE Compiler Package (web preview only)"
+              className="hidden xl:inline-flex h-7 px-2.5 rounded-md bg-neutral-900 hover:bg-neutral-800 border border-neutral-800 text-[11px] font-medium text-neutral-300 hover:text-amber-300 items-center transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              Build .EXE
+            </button>
+          )}
+
+          <button
+            type="button"
+            data-testid="open-settings-btn"
+            aria-label="Open Studio Settings"
+            title="Studio Settings & Themes"
+            onClick={() => setSettingsOpen(true)}
+            className="h-7 w-7 rounded-md bg-neutral-900/70 hover:bg-neutral-800 border border-neutral-800 text-neutral-400 hover:text-white inline-flex items-center justify-center transition-colors shrink-0 cursor-pointer"
+          >
+            <Settings className="w-3.5 h-3.5" />
+          </button>
+
+          <button
+            type="button"
+            data-testid="open-shortcuts-btn"
+            aria-label="Keyboard Shortcuts"
+            title="Keyboard Shortcuts (?)"
+            onClick={() => setShortcutsOpen(true)}
+            className="h-7 w-7 rounded-md bg-neutral-900/70 hover:bg-neutral-800 border border-neutral-800 text-neutral-400 hover:text-white inline-flex items-center justify-center transition-colors shrink-0 cursor-pointer"
+          >
+            <HelpCircle className="w-3.5 h-3.5" />
+          </button>
+
+          {/* Native-style Desktop Window Controls */}
+          <div
+            role="group"
+            aria-label="Window controls"
+            data-testid="window-controls"
+            className="hidden sm:flex items-center pl-1.5 ml-0.5 border-l border-neutral-800 gap-0.5 shrink-0"
+          >
+            <button
+              type="button"
+              aria-label="Minimize window"
+              title="Minimize"
+              onClick={() => {
+                void tryWindowControl('minimize');
+              }}
+              className="h-7 w-7 rounded-md text-neutral-400 hover:text-white hover:bg-neutral-800 inline-flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Minus className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              aria-label={isWindowMaximized ? 'Restore window' : 'Maximize window'}
+              title={isWindowMaximized ? 'Restore' : 'Maximize'}
+              onClick={() => {
+                setIsWindowMaximized((m) => !m);
+                void tryWindowControl('maximize');
+              }}
+              className="h-7 w-7 rounded-md text-neutral-400 hover:text-white hover:bg-neutral-800 inline-flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <Square className="w-3 h-3" />
+            </button>
+            <button
+              type="button"
+              aria-label="Close window"
+              title="Close"
+              onClick={() => {
+                void tryWindowControl('close').then((handled) => {
+                  if (!handled) {
+                    notifyStatus('Close window is handled by the browser tab (or rebuild LumiRaw.exe).');
+                  }
+                });
+              }}
+              className="h-7 w-7 rounded-md text-neutral-400 hover:text-white hover:bg-rose-600/85 inline-flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Multi-Project Workspace Tabs Bar (Catalog workspace only) */}
+      {activeWorkspace === 'catalog' && (
+      <div
+        data-testid="project-tabs-bar"
+        className="h-9 px-2.5 bg-[#0F1012] flex items-end justify-between gap-2 shrink-0 select-none relative z-30"
+      >
+        {/* Continuous bottom hairline border sitting behind the active merged tab */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-px border-b border-neutral-800/80 z-0"
+        />
+
+        <div
+          ref={projectTabsWheelRef}
+          className="relative z-10 flex items-end gap-1 h-full overflow-x-auto min-w-0 flex-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        >
+          <span className="text-[10px] font-mono uppercase tracking-wider text-neutral-500 mr-1.5 mb-2 flex items-center gap-1 shrink-0">
+            <FolderPlus className="w-3 h-3 text-amber-400" />
+            Projects
+          </span>
+
+          {syncedProjects.map((proj, idx) => {
+            const isActive = proj.id === activeProjectId;
+            const isEditing = editingProjectId === proj.id;
+            const dropKey = `proj:${proj.id}`;
+            const isDropActive = !isActive && navDropTarget === dropKey;
+            const draggedCount = isDropActive ? getActiveDraggedPhotoIds().length : 0;
+
+            return (
+              <div
+                key={proj.id}
+                data-testid={`project-tab-${idx}`}
+                data-active={isActive ? 'true' : 'false'}
+                data-drop-active={isDropActive ? 'true' : undefined}
+                onClick={() => handleSwitchProject(proj.id)}
+                onContextMenu={(e) => openProjectTabContextMenu(e, proj)}
+                onDoubleClick={() => {
+                  setEditingProjectId(proj.id);
+                  setEditingProjectName(proj.name);
+                }}
+                onDragOver={(e) => {
+                  if (isActive || !hasPhotoDragPayload(e.dataTransfer)) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'copy';
+                  if (navDropTarget !== dropKey) setNavDropTarget(dropKey);
+                }}
+                onDragLeave={(e) => {
+                  const next = e.relatedTarget as Node | null;
+                  if (!next || !e.currentTarget.contains(next)) {
+                    setNavDropTarget((prev) => (prev === dropKey ? null : prev));
+                  }
+                }}
+                onDrop={(e) => {
+                  if (isActive || !hasPhotoDragPayload(e.dataTransfer)) return;
+                  e.preventDefault();
+                  e.stopPropagation();
+                  const ids = decodeDraggedPhotoIds(e.dataTransfer);
+                  setNavDropTarget(null);
+                  clearActiveDraggedPhotoIds();
+                  if (ids.length > 0) handleDropPhotosToProject(ids, proj.id);
+                }}
+                className={`group px-2.5 rounded-t-md text-[11px] flex items-center gap-1.5 cursor-pointer transition-colors shrink-0 ${
+                  isDropActive
+                    ? 'h-[30px] bg-emerald-500/20 border-t border-l border-r border-emerald-400 text-emerald-100 font-semibold'
+                    : isActive
+                    ? 'h-[30px] bg-[#141518] border-t border-l border-r border-neutral-800/80 border-b-0 text-white font-semibold'
+                    : 'h-[28px] mb-px bg-transparent border-t border-l border-r border-transparent text-neutral-400 hover:text-neutral-200 hover:bg-[#141518]/60'
+                }`}
+              >
+                {isEditing ? (
+                  <input
+                    type="text"
+                    value={editingProjectName}
+                    autoFocus
+                    aria-label="Rename project"
+                    onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => setEditingProjectName(e.target.value)}
+                    onBlur={() => handleCommitRenameProject(proj.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') handleCommitRenameProject(proj.id);
+                      if (e.key === 'Escape') setEditingProjectId(null);
+                    }}
+                    className="w-28 h-5 px-1 text-xs bg-neutral-950 border border-amber-500 rounded text-white focus:outline-none"
+                  />
+                ) : (
+                  <>
+                    <span className="truncate max-w-[160px]">{proj.name}</span>
+                    {isDropActive && draggedCount > 0 ? (
+                      <span className="font-mono text-[10px] px-1 py-0.5 rounded bg-emerald-400 text-neutral-950 font-bold leading-none">
+                        +{draggedCount}
+                      </span>
+                    ) : (
+                      <span className="font-mono text-[10px] text-neutral-500 tabular-nums">
+                        ({proj.photos.length})
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      aria-label={`Rename project ${proj.name}`}
+                      title="Rename project"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingProjectId(proj.id);
+                        setEditingProjectName(proj.name);
+                      }}
+                      className="opacity-50 group-hover:opacity-100 hover:text-white text-neutral-400 p-0.5 cursor-pointer"
+                    >
+                      <Edit3 className="w-2.5 h-2.5" />
+                    </button>
+                  </>
+                )}
+
+                {syncedProjects.length > 1 && (
+                  <button
+                    type="button"
+                    aria-label={`Close project ${proj.name}`}
+                    title="Close project tab"
+                    onClick={(e) => handleDeleteProject(proj.id, e)}
+                    className="opacity-50 group-hover:opacity-100 text-neutral-400 hover:text-rose-400 p-0.5 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+
+          <button
+            type="button"
+            data-testid="new-project-btn"
+            onClick={handleCreateNewProject}
+            title="Create a new project with its own independent photo catalog"
+            className="h-6 mb-1.5 ml-0.5 px-2 rounded-md bg-transparent hover:bg-[#1B1D21] border border-dashed border-neutral-800 hover:border-neutral-600 text-[11px] font-medium text-neutral-400 hover:text-amber-300 flex items-center gap-1 transition-colors shrink-0 cursor-pointer"
+          >
+            <Plus className="w-3 h-3" />
+            <span>New</span>
+          </button>
+        </div>
+
+        {/* Right: Grouped Open Folder (single restrained primary accent) + calm Sources control */}
+        <div className="relative z-10 flex items-center gap-1.5 h-full pb-px shrink-0">
+          <div className="lg:hidden w-32 sm:w-40 min-w-0">
+            <GlobalSearchBar
+              projects={syncedProjects}
+              activeProjectId={activeProjectId}
+              onSelectProject={handleGlobalSearchSelectProject}
+              onSelectPhoto={handleGlobalSearchSelectPhoto}
+              onSelectTag={handleGlobalSearchSelectTag}
+            />
+          </div>
+          <button
+            type="button"
+            data-testid="open-folder-btn"
+            onClick={handlePickNativeDirectory}
+            className="h-6 px-2.5 text-[11px] font-semibold text-neutral-950 bg-amber-500 hover:bg-amber-400 rounded-md transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer"
+          >
+            <FolderOpen className="w-3 h-3 shrink-0" />
+            <span>Open Folder</span>
+          </button>
+          <button
+            type="button"
+            data-testid="open-project-sources-btn"
+            onClick={handleOpenProjectSources}
+            title="Manage multiple input folders and file batches for this project"
+            className="h-6 px-2.5 rounded-md bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-800/80 text-[11px] font-medium text-neutral-200 flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+          >
+            <Layers className="w-3 h-3 text-neutral-400 shrink-0" />
+            <span>Sources</span>
+            <span className="font-mono text-[10px] px-1 rounded bg-[#0F1012] border border-neutral-800/80 text-neutral-300 tabular-nums leading-tight">
+              {liveProjectSources.length}
+            </span>
+          </button>
+        </div>
+      </div>
+      )}
+
+      {/* Real-time Non-Blocking Web Worker Import & Universal RAW Thumbnail Progress Bar */}
+      {importProgress && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="h-8 px-5 bg-amber-500/10 border-b border-amber-500/30 flex items-center justify-between gap-4 text-xs shrink-0"
+        >
+          <div className="flex items-center gap-2 text-amber-300 font-medium truncate">
+            <Cpu className="w-3.5 h-3.5 animate-pulse shrink-0" />
+            <span>
+              Web Worker RAW &amp; JPEG Preview Extractor: {importProgress.activeFilename}
+            </span>
+          </div>
+          <div className="flex items-center gap-3 shrink-0">
+            <div className="w-44 h-1.5 rounded-full bg-neutral-800 overflow-hidden">
+              <div
+                style={{
+                  width: `${Math.round(
+                    (importProgress.processed / Math.max(1, importProgress.total)) * 100
+                  )}%`,
+                }}
+                className="h-full bg-amber-400 transition-all duration-100"
+              />
+            </div>
+            <span className="font-mono text-amber-300 tabular-nums">
+              {importProgress.processed} / {importProgress.total}
+            </span>
+          </div>
+        </div>
+      )}
+
+      {/* Main Full-Window Workspace Area */}
+      <main className="flex-1 min-h-0 flex overflow-hidden relative">
+        {activeWorkspace === 'catalog' && (
+        <>
+        {/* Zone 1: Left Resizable & Collapsible Column (Row 1: Import RAW / .JPG | Row 2+: Sidebar) */}
+        <div
+          data-testid="left-sidebar-column"
+          style={sidebarCollapsed ? undefined : { width: `${panelSizes.sidebarWidth}px` }}
+          className={`flex flex-col min-h-0 h-full shrink-0 bg-[#0F1012] ${
+            sidebarCollapsed ? 'w-12 border-r border-neutral-800/80' : ''
+          }`}
+        >
+          {/* Row 1 Left Slot: Height locked to h-10 flush with Grid toolbar & Loupe Row 1 */}
+          <div
+            data-testid="sidebar-import-bar"
+            className={`h-10 bg-[#141518] border-b border-neutral-800/80 flex items-center shrink-0 ${
+              sidebarCollapsed ? 'justify-center px-1.5' : 'px-2.5'
+            }`}
+          >
+            <button
+              type="button"
+              data-testid="import-raw-jpg-btn"
+              onClick={() => {
+                pendingImportIntentRef.current = { mode: 'auto' };
+                fileInputRef.current?.click();
+              }}
+              aria-label="Import RAW and JPG files"
+              title="Import Camera RAW (.CR3, .CR2, .ARW, .NEF, .RAF, .DNG, .ORF, .RW2, .PEF) & .JPG files"
+              className={`rounded-md bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-xs font-medium text-neutral-200 flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+                sidebarCollapsed ? 'h-7 w-7 p-0' : 'h-7 w-full px-2.5'
+              }`}
+            >
+              <UploadCloud className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              {!sidebarCollapsed && <span className="truncate">Import RAW / .JPG</span>}
+            </button>
+          </div>
+
+          <CategorySidebar
+            collapsed={sidebarCollapsed}
+            width={panelSizes.sidebarWidth}
+            quickViewsHeight={panelSizes.quickViewsHeight}
+            onResizeQuickViews={handleResizeQuickViews}
+            onResetQuickViewsHeight={handleResetQuickViewsHeight}
+            onToggleCollapse={handleToggleSidebarCollapse}
+            categories={categories}
+            photos={visibleSourcePhotos}
+            otherProjectsWithTags={otherProjectsWithTags}
+            onCopyTagsFromProject={handleCopyTagsFromProject}
+            filterMode={filterMode}
+            onSelectFilterMode={setFilterMode}
+            selectedCategoryIds={selectedCategoryIds}
+            excludedCategoryIds={excludedCategoryIds}
+            onToggleSelectCategoryFilter={handleToggleSelectCategoryFilter}
+            onSelectQuickViewTag={handleSelectQuickViewTag}
+            onToggleExcludeCategoryFilter={handleToggleExcludeCategoryFilter}
+            onClearCategoryFilter={handleClearCategoryFilter}
+            ratingFilter={ratingFilter}
+            onChangeRatingFilter={setRatingFilter}
+            exifFacetFilter={exifFacetFilter}
+            onChangeExifFacetFilter={setExifFacetFilter}
+            onClearAllFilters={handleClearAllFilters}
+            activeBank={activeBank}
+            onCycleBank={handleCycleBank}
+            onAddCategory={handleAddCategory}
+            onRenameCategory={handleRenameCategory}
+            onDeleteCategory={handleDeleteCategory}
+            onReorderCategories={handleReorderCategories}
+            onAssignCategoryToCurrentSelection={handleAssignCategoryFromSidebar}
+            onAssignPhotosToCategory={handleAssignPhotosToCategory}
+            onDropPhotosToContactSheet={handleOpenSelectionInContactSheet}
+            onDropPhotosToOrganizer={handleOpenSelectionInOrganizer}
+            onOpenContactSheetModal={handleOpenContactSheet}
+            onOpenOrganizerModal={handleOpenOrganizer}
+            onOpenExeBuilderModal={handleOpenExeBuilder}
+            showExeBuilder={!isDesktopApp}
+            onPurgeRejectedPhotos={handlePurgeRejectedPhotos}
+            onExportSessionJson={handleExportSessionJson}
+            onImportSessionJson={handleImportSessionJson}
+            onCategoryContextMenu={openCategoryContextMenu}
+            onQuickViewTagContextMenu={openCategoryContextMenu}
+            onSidebarEmptyContextMenu={openSidebarEmptyContextMenu}
+          />
+        </div>
+
+        {/* Horizontal Resizable Border for Sidebar Width (Drag far left to auto-collapse) */}
+        {!sidebarCollapsed && (
+          <ResizeHandle
+            direction="horizontal"
+            testId="resize-sidebar-divider"
+            ariaLabel="Resize left sidebar width (drag far left to collapse)"
+            onDragDelta={handleResizeSidebar}
+            onReset={handleResetSidebar}
+          />
+        )}
+
+        {/* Zone 2: Center Main Viewport (Grid View 'G', Single Loupe View 'L', or Resizable Split View 'S') */}
+        <div className="flex-1 min-h-0 min-w-0 flex overflow-hidden relative">
+          {viewMode === 'grid' && (
+            <div className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden">
+              {gridTopToolbar}
+              <VirtualPhotoGrid
+                photos={filteredPhotos}
+                categories={categories}
+                selectedIds={selectedPhotoIds}
+                focusedId={focusedPhotoId}
+                gridCols={gridCols}
+                displayMode={gridDisplayMode}
+                sortBy={gridSortBy}
+                sortDir={gridSortDir}
+                onColumnsChange={setGridColumns}
+                onChangeGridCols={setGridCols}
+                onChangeDisplayMode={setGridDisplayMode}
+                onChangeSort={handleChangeGridSort}
+                onSelectPhoto={handleSelectPhotoInGrid}
+                onSetSelection={handleSetGridSelection}
+                onDoubleClickPhoto={handleDoubleClickPhoto}
+                onToggleReject={handleToggleReject}
+                onDeletePhoto={handleDeletePhotosFromCatalog}
+                onRotatePhoto={handleRotatePhotoById}
+                onSetRating={handleSetRatingOnPhoto}
+                activeFilterChips={activeFilterChips}
+                onClearAllFilters={handleClearAllFilters}
+                onPhotoContextMenu={openPhotoContextMenu}
+                onGridEmptyContextMenu={openGridEmptyContextMenu}
+                onSendSelectionToRaw={handleSendSelectionToRaw}
+                onOpenSelectionInContactSheet={handleOpenGridSelectionInContactSheet}
+                onOpenSelectionInOrganizer={handleOpenGridSelectionInOrganizer}
+                onRejectSelection={handleRejectSelection}
+                onRotateSelection={handleRotateSelection}
+                onDeleteSelection={handleDeleteSelection}
+                showHoverMetadataInJustified={studioSettings.showHoverMetadataInJustified}
+              />
+            </div>
+          )}
+
+          {viewMode === 'loupe' && (
+            <LoupeViewer
+              photo={focusedPhoto}
+              allVisiblePhotos={filteredPhotos}
+              photoIndex={focusedPhotoIndex}
+              totalPhotos={filteredPhotos.length}
+              categories={categories}
+              activeBank={activeBank}
+              filmstripHeight={panelSizes.filmstripHeight}
+              isFullscreen={loupeFullscreen}
+              showEdited={loupeShowEdited}
+              compareMode={loupeCompareMode}
+              onToggleFullscreen={handleToggleLoupeFullscreen}
+              onToggleShowEdited={handleToggleLoupeShowEdited}
+              onToggleCompareMode={handleToggleLoupeCompare}
+              onResizeFilmstrip={handleResizeFilmstrip}
+              onResetFilmstripHeight={handleResetFilmstripHeight}
+              onPrevPhoto={handleNavigatePrev}
+              onNextPhoto={handleNavigateNext}
+              onSelectPhotoById={handleSelectPhotoById}
+              onToggleCategoryOnPhoto={handleToggleCategoryOnPhotoId}
+              onToggleReject={handleToggleReject}
+              onDeletePhoto={handleDeletePhotosFromCatalog}
+              onRotatePhoto={handleRotatePhotoById}
+              onSetRating={handleSetRatingOnPhoto}
+              onTriggerQuickTagHud={handleTriggerQuickTagHud}
+              onPhotoContextMenu={openPhotoContextMenu}
+              topBarLeftSlot={loupeTopLeftSlot}
+            />
+          )}
+
+          {viewMode === 'split' && (
+            <div
+              ref={splitContainerRef}
+              data-testid="split-dual-panel"
+              className="flex-1 min-h-0 min-w-0 flex flex-col lg:flex-row h-full overflow-hidden"
+            >
+              {/* Left Panel: Row 1 Grid Toolbar + Virtualized Multi-Photo Grid */}
+              <div
+                style={{ flexBasis: `${panelSizes.splitLeftPercent}%` }}
+                className="min-h-0 min-w-0 lg:shrink-0 h-1/2 lg:h-full flex flex-col overflow-hidden bg-[#0A0C10]"
+              >
+                {gridTopToolbar}
+                <VirtualPhotoGrid
+                  photos={filteredPhotos}
+                  categories={categories}
+                  selectedIds={selectedPhotoIds}
+                  focusedId={focusedPhotoId}
+                  gridCols={gridCols}
+                  displayMode={gridDisplayMode}
+                  sortBy={gridSortBy}
+                  sortDir={gridSortDir}
+                  compactMode
+                  onColumnsChange={setGridColumns}
+                  onChangeGridCols={setGridCols}
+                  onChangeDisplayMode={setGridDisplayMode}
+                  onChangeSort={handleChangeGridSort}
+                  onSelectPhoto={handleSelectPhotoInGrid}
+                  onSetSelection={handleSetGridSelection}
+                  onDoubleClickPhoto={handleDoubleClickPhoto}
+                  onToggleReject={handleToggleReject}
+                  onDeletePhoto={handleDeletePhotosFromCatalog}
+                  onRotatePhoto={handleRotatePhotoById}
+                  onSetRating={handleSetRatingOnPhoto}
+                  activeFilterChips={activeFilterChips}
+                  onClearAllFilters={handleClearAllFilters}
+                  onPhotoContextMenu={openPhotoContextMenu}
+                  onGridEmptyContextMenu={openGridEmptyContextMenu}
+                  onSendSelectionToRaw={handleSendSelectionToRaw}
+                  onOpenSelectionInContactSheet={handleOpenGridSelectionInContactSheet}
+                  onOpenSelectionInOrganizer={handleOpenGridSelectionInOrganizer}
+                  onRejectSelection={handleRejectSelection}
+                  onRotateSelection={handleRotateSelection}
+                  onDeleteSelection={handleDeleteSelection}
+                  showHoverMetadataInJustified={studioSettings.showHoverMetadataInJustified}
+                />
+              </div>
+
+              {/* Horizontal Draggable Border between Split Grid & Loupe */}
+              <ResizeHandle
+                direction="horizontal"
+                testId="resize-split-divider"
+                ariaLabel="Resize Split View grid and loupe panels"
+                className="hidden lg:flex"
+                onDragDelta={handleResizeSplit}
+                onReset={handleResetSplit}
+              />
+
+              {/* Right Panel: Interactive High-Res Zoom/Pan Loupe View */}
+              <div className="flex-1 min-h-0 min-w-0 h-1/2 lg:h-full flex flex-col overflow-hidden">
+                <LoupeViewer
+                  photo={focusedPhoto}
+                  allVisiblePhotos={filteredPhotos}
+                  photoIndex={focusedPhotoIndex}
+                  totalPhotos={filteredPhotos.length}
+                  categories={categories}
+                  activeBank={activeBank}
+                  filmstripHeight={panelSizes.filmstripHeight}
+                  isFullscreen={loupeFullscreen}
+                  showEdited={loupeShowEdited}
+                  compareMode={loupeCompareMode}
+                  onToggleFullscreen={handleToggleLoupeFullscreen}
+                  onToggleShowEdited={handleToggleLoupeShowEdited}
+                  onToggleCompareMode={handleToggleLoupeCompare}
+                  onResizeFilmstrip={handleResizeFilmstrip}
+                  onResetFilmstripHeight={handleResetFilmstripHeight}
+                  onPrevPhoto={handleNavigatePrev}
+                  onNextPhoto={handleNavigateNext}
+                  onSelectPhotoById={handleSelectPhotoById}
+                  onToggleCategoryOnPhoto={handleToggleCategoryOnPhotoId}
+                  onToggleReject={handleToggleReject}
+                  onDeletePhoto={handleDeletePhotosFromCatalog}
+                  onRotatePhoto={handleRotatePhotoById}
+                  onSetRating={handleSetRatingOnPhoto}
+                  onTriggerQuickTagHud={handleTriggerQuickTagHud}
+                  onPhotoContextMenu={openPhotoContextMenu}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Floating Status Notification */}
+          {statusMessage && (
+            <div
+              role="status"
+              className="absolute bottom-4 right-4 z-30 px-3.5 py-2 rounded-lg bg-neutral-900/95 border border-amber-500/40 text-xs font-medium text-amber-200 shadow-xl"
+            >
+              {statusMessage}
+            </div>
+          )}
+        </div>
+
+        {/* Drag & Drop Full-Screen Overlay (external OS files only) */}
+        {isDraggingOver && (
+          <div
+            data-testid="external-file-drop-overlay"
+            onClick={() => setIsDraggingOver(false)}
+            className="absolute inset-0 z-50 bg-amber-500/15 border-2 border-dashed border-amber-400 flex flex-col items-center justify-center pointer-events-none"
+          >
+            <FolderOpen className="w-12 h-12 text-amber-400 mb-2" />
+            <p className="text-base font-bold text-white">
+              Drop Camera RAW (.CR3, .CR2, .ARW, .NEF, .RAF, .DNG) &amp; .JPG Files Here
+            </p>
+            <p className="text-xs text-neutral-300 mt-1">
+              Matching basenames (e.g., IMG_4821.CR3 + IMG_4821.JPG or DSC_4821.ARW + DSC_4821.JPG) are automatically paired
+            </p>
+          </div>
+        )}
+        </>
+        )}
+
+        {/* Full-Window Workspace 2: Contact Sheet Studio (Ctrl+Shift+E) */}
+        {activeWorkspace === 'contact-sheet' && (
+          <ContactSheetModal
+            open
+            embedded
+            onClose={handleCloseContactSheet}
+            photos={photos}
+            categories={categories}
+            selectedCategoryIds={selectedCategoryIds}
+            dirHandle={dirHandle}
+            lastExportDirHandle={lastExportDirHandle}
+            onRememberExportDirHandle={handleRememberExportDirHandle}
+            onOpenContextMenu={handleOpenContextMenuAt}
+            scopedPhotoIds={contactSheetScopedPhotoIds}
+            onClearScopedPhotoIds={() => setContactSheetScopedPhotoIds(null)}
+            cellCrops={contactSheetCrops}
+            slideOverrides={slideOverrides}
+            onUpdateSlideOverrides={setSlideOverrides}
+            onUpdateCellCrop={handleUpdateContactSheetCrop}
+            onResetCellCrops={handleResetContactSheetCrops}
+            onReplaceAllCellCrops={setContactSheetCrops}
+            onRotatePhoto={handleRotatePhotoById}
+            leftPanelPercent={panelSizes.contactSheetLeftPercent}
+            onResizeLeftPanel={(dx, containerW) => {
+              const deltaPct = (dx / Math.max(400, containerW)) * 100;
+              setPanelSizes((s) => ({
+                ...s,
+                contactSheetLeftPercent: Math.max(
+                  26,
+                  Math.min(62, s.contactSheetLeftPercent + deltaPct)
+                ),
+              }));
+            }}
+            onResetLeftPanel={() =>
+              setPanelSizes((s) => ({
+                ...s,
+                contactSheetLeftPercent: DEFAULT_PANEL_LAYOUT_SIZES.contactSheetLeftPercent,
+              }))
+            }
+          />
+        )}
+
+        {/* Full-Window Workspace 3: Automated RAW/File Organizer (Ctrl+Shift+M) */}
+        {activeWorkspace === 'file-organizer' && (
+          <FileOrganizerModal
+            open
+            embedded
+            onClose={handleCloseOrganizer}
+            photos={photos}
+            categories={categories}
+            selectedCategoryIds={selectedCategoryIds}
+            dirHandle={dirHandle}
+            lastExportDirHandle={lastExportDirHandle}
+            onRememberExportDirHandle={handleRememberExportDirHandle}
+            onSetDirHandle={setDirHandle}
+            onPickDirectoryHandle={handlePickNativeDirectory}
+            scopedPhotoIds={organizerScopedPhotoIds}
+            onClearScopedPhotoIds={() => setOrganizerScopedPhotoIds(null)}
+          />
+        )}
+
+        {/* Full-Window Workspace 4: Batch RAW → JPEG Converter (Ctrl+Shift+R) */}
+        {activeWorkspace === 'raw-converter' && (
+          <RawConverterModal
+            open
+            embedded
+            onClose={handleCloseRawConverter}
+            queue={rawQueue}
+            onUpdateQueue={setRawQueue}
+            currentProjectId={activeProjectId}
+            currentProjectName={activeProjectName}
+            currentProjectPhotos={photos}
+            otherProjects={otherProjectsForRawConverter}
+            lastExportDirHandle={lastExportDirHandle}
+            onRememberExportDirHandle={handleRememberExportDirHandle}
+            onOpenContextMenu={handleOpenContextMenuAt}
+          />
+        )}
+      </main>
+
+      {/* Floating Rapid Hold-to-Tag HUD Overlay (Alt hold, Usage/Recency Ranked, Live Prefix Search, Alt+Shift Freeze) */}
+      <HoldToTagHud
+        visible={isHoldingAlt || isHudFrozen}
+        frozen={isHudFrozen}
+        targetPhotos={targetPhotosForTagging}
+        categories={activeRapidHoldCategories}
+        activeBank={activeBank}
+        searchQuery={hudSearchQuery}
+        onSearchQueryChange={setHudSearchQuery}
+        stagedPhotoCategories={stagedPhotoCategories}
+        modifiedDuringHold={modifiedDuringHold}
+        autoAdvance={autoAdvance}
+        onToggleCategory={(catId) => {
+          if (isHudFrozen) {
+            handleToggleStagedCategory(catId);
+          } else {
+            handleToggleCategoryOnSelection(catId, true);
+          }
+        }}
+        onCommitFrozenStay={() => commitFrozenTags(false)}
+        onCommitFrozenAdvance={() => commitFrozenTags(true)}
+        onApplyAndNext={() => commitFrozenTags(true)}
+        onCancelFrozen={cancelFrozenHud}
+        onToggleFreeze={handleToggleHudFreeze}
+        onOpenQuickCreateTag={handleOpenQuickCreateTag}
+        onAddToRawQueue={() => handleAddPhotosToRawQueue(targetPhotosForTagging)}
+      />
+
+      {/* Quick Create Tag & Auto-Assign Popup (Alt+Ctrl or "+ New Tag" in HUD) */}
+      <QuickCreateTagModal
+        open={quickCreateTagOpen}
+        initialName={quickCreateInitialName}
+        selectedCount={targetPhotosForTagging.length}
+        existingCategoryCount={categories.length}
+        onCreateAndAssign={handleQuickCreateAndAssignTag}
+        onClose={() => setQuickCreateTagOpen(false)}
+      />
+
+      {/* Manual Face Thumbnail Crop Modal */}
+      <TagAvatarCropModal
+        open={Boolean(avatarCropCategoryId)}
+        category={
+          avatarCropCategoryId
+            ? categories.find((c) => c.id === avatarCropCategoryId) || null
+            : null
+        }
+        photos={photos}
+        onSave={handleSaveCategoryAvatar}
+        onClose={() => setAvatarCropCategoryId(null)}
+      />
+
+
+
+      {/* Multi-Source Project Input Manager */}
+      <ProjectSourcesModal
+        open={projectSourcesOpen}
+        onClose={handleCloseProjectSources}
+        projectName={activeProjectName}
+        sources={liveProjectSources}
+        totalPhotoCount={photos.length}
+        visiblePhotoCount={visibleSourcePhotos.length}
+        onAddFolderSource={handleAddFolderSource}
+        onAddFilesSource={handleAddFilesSource}
+        onReplaceWithFolder={handleReplaceWithFolderSource}
+        onToggleSourceEnabled={handleToggleProjectSource}
+        onRenameSource={handleRenameProjectSource}
+        onResyncSource={handleResyncProjectSource}
+        onRemoveSource={handleRemoveProjectSource}
+      />
+
+      {/* Keyboard Shortcuts Cheat-Sheet Modal (?) */}
+      <ShortcutsModal
+        open={shortcutsOpen}
+        onClose={handleCloseShortcuts}
+      />
+
+      {/* Standalone Windows .EXE Compiler Package (.ZIP) Modal — Web Preview Only */}
+      {!isDesktopApp && (
+        <StandaloneExeModal
+          open={exeBuilderOpen}
+          onClose={handleCloseExeBuilder}
+          categories={categories}
+        />
+      )}
+
+      {/* Studio Settings & Theme Builder Modal */}
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        settings={studioSettings}
+        customThemes={customThemes}
+        onUpdateSettings={handleUpdateSettings}
+        onResetSettings={handleResetSettings}
+        onSaveCustomTheme={handleSaveCustomTheme}
+        onDeleteCustomTheme={handleDeleteCustomTheme}
+        onExportSessionJson={handleExportSessionJson}
+        onImportSessionJson={handleImportSessionJson}
+      />
+
+      {/* Subfolder Discovery Modal */}
+      <SubfolderPickerModal
+        open={Boolean(subfolderPrompt)}
+        rootFolderName={subfolderPrompt?.rootFolderName || ''}
+        rootPhotoCount={subfolderPrompt?.rootEntries.length || 0}
+        subfolders={subfolderPrompt?.subfolders || []}
+        onConfirm={handleConfirmSubfolderImport}
+        onCancel={() => setSubfolderPrompt(null)}
+      />
+
+      {/* Global Right-Click Context Menu Portal */}
+      <ContextMenu menu={contextMenu} onClose={handleCloseContextMenu} />
+    </div>
+  );
+}

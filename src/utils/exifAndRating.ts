@@ -1,0 +1,282 @@
+import {
+  ExifFacetFilter,
+  ExifFacetKey,
+  GridSortBy,
+  PhotoAsset,
+  RatingFilter,
+} from '../types/studio';
+
+const EMPTY_VALUE_SET = new Set(['', '—', '-', 'unknown', 'n/a', 'none']);
+
+function cleanText(raw?: string): string {
+  const s = (raw || '').trim();
+  if (!s || EMPTY_VALUE_SET.has(s.toLowerCase())) return '';
+  return s;
+}
+
+/**
+ * Parses focal length text (e.g. "85mm", "50 mm", "24-70mm") to a numeric mm value.
+ */
+export function parseFocalLengthMm(raw?: string): number | null {
+  const s = cleanText(raw);
+  if (!s) return null;
+  const m = s.match(/(\d+(?:\.\d+)?)/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Parses aperture text (e.g. "f/1.4", "F2.8", "1.8") to a numeric f-stop value.
+ */
+export function parseApertureFStop(raw?: string): number | null {
+  const s = cleanText(raw);
+  if (!s) return null;
+  const m = s.match(/(\d+(?:\.\d+)?)/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+/**
+ * Parses shutter speed text (e.g. "1/1000s", "1/60", "0.5s", "2\"", "30") into seconds.
+ * Faster shutter speeds yield smaller numbers (e.g. 1/4000s = 0.00025 < 1/60s = 0.01667 < 2s = 2).
+ */
+export function parseShutterSeconds(raw?: string): number | null {
+  const s = cleanText(raw).toLowerCase().replace(/sec(onds?)?|s|″|"/g, '').trim();
+  if (!s) return null;
+  const frac = s.match(/^(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)$/);
+  if (frac) {
+    const num = Number(frac[1]);
+    const den = Number(frac[2]);
+    if (Number.isFinite(num) && Number.isFinite(den) && den > 0) {
+      return num / den;
+    }
+    return null;
+  }
+  const num = Number(s);
+  return Number.isFinite(num) && num > 0 ? num : null;
+}
+
+/**
+ * Parses ISO value (e.g. 160, "ISO 800") into a positive integer.
+ */
+export function parseIsoValue(raw?: number | string): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? Math.round(raw) : null;
+  }
+  const s = cleanText(raw);
+  if (!s) return null;
+  const m = s.match(/(\d+)/);
+  if (!m) return null;
+  const n = Number(m[1]);
+  return Number.isFinite(n) && n > 0 ? Math.round(n) : null;
+}
+
+/**
+ * Normalizes a camera model string for grouping and sorting.
+ */
+export function normalizeCameraModel(raw?: string): string {
+  const s = cleanText(raw);
+  if (!s) return '';
+  return s.replace(/\s+/g, ' ');
+}
+
+/**
+ * Extracts a canonical display label for a given EXIF facet on a photo, or null if absent.
+ */
+export function getExifFacetValue(key: ExifFacetKey, photo: PhotoAsset): string | null {
+  const exif = photo.exif;
+  if (!exif) return null;
+  switch (key) {
+    case 'camera': {
+      const cam = normalizeCameraModel(exif.camera);
+      return cam || null;
+    }
+    case 'focalLength': {
+      const mm = parseFocalLengthMm(exif.focalLength);
+      if (mm === null) return null;
+      return Number.isInteger(mm) ? `${mm}mm` : `${mm}mm`;
+    }
+    case 'iso': {
+      const iso = parseIsoValue(exif.iso);
+      if (iso === null) return null;
+      return `ISO ${iso}`;
+    }
+    case 'shutterSpeed': {
+      const raw = cleanText(exif.shutterSpeed);
+      if (!raw || parseShutterSeconds(raw) === null) return null;
+      return raw.endsWith('s') || raw.includes('"') ? raw : `${raw}s`;
+    }
+    case 'aperture': {
+      const f = parseApertureFStop(exif.aperture);
+      if (f === null) return null;
+      return `f/${Number.isInteger(f) ? f.toFixed(1) : f}`;
+    }
+    default:
+      return null;
+  }
+}
+
+export interface ExifFacetBucket {
+  value: string;
+  count: number;
+  numericKey: number;
+}
+
+/**
+ * Builds grouped counts for a single EXIF facet in one O(N) pass over non-rejected photos.
+ * Camera models are sorted by descending photo count (then name).
+ * Exposure/lens facets (focal length, ISO, shutter, aperture) are sorted numerically ascending.
+ */
+export function buildExifFacetBuckets(
+  photos: PhotoAsset[],
+  key: ExifFacetKey
+): ExifFacetBucket[] {
+  const map = new Map<string, ExifFacetBucket>();
+  for (let i = 0; i < photos.length; i++) {
+    const p = photos[i];
+    if (p.rejected) continue;
+    const val = getExifFacetValue(key, p);
+    if (!val) continue;
+    const existing = map.get(val);
+    if (existing) {
+      existing.count++;
+    } else {
+      let numKey = 0;
+      if (key === 'focalLength') numKey = parseFocalLengthMm(val) ?? Number.MAX_SAFE_INTEGER;
+      else if (key === 'iso') numKey = parseIsoValue(val) ?? Number.MAX_SAFE_INTEGER;
+      else if (key === 'shutterSpeed') numKey = parseShutterSeconds(val) ?? Number.MAX_SAFE_INTEGER;
+      else if (key === 'aperture') numKey = parseApertureFStop(val) ?? Number.MAX_SAFE_INTEGER;
+      map.set(val, { value: val, count: 1, numericKey: numKey });
+    }
+  }
+  const list = Array.from(map.values());
+  if (key === 'camera') {
+    list.sort((a, b) => {
+      if (b.count !== a.count) return b.count - a.count;
+      return a.value.localeCompare(b.value, undefined, { numeric: true, sensitivity: 'base' });
+    });
+  } else {
+    list.sort((a, b) => {
+      if (a.numericKey !== b.numericKey) return a.numericKey - b.numericKey;
+      return a.value.localeCompare(b.value, undefined, { numeric: true, sensitivity: 'base' });
+    });
+  }
+  return list;
+}
+
+/**
+ * Counts star ratings (1..5) and unrated (0) across non-rejected photos in a single O(N) pass.
+ */
+export function buildRatingCounts(photos: PhotoAsset[]): {
+  unrated: number;
+  exact: Record<number, number>;
+  atLeast: Record<number, number>;
+} {
+  let unrated = 0;
+  const exact: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+  const atLeast: Record<number, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0 };
+  for (let i = 0; i < photos.length; i++) {
+    const p = photos[i];
+    if (p.rejected) continue;
+    const r = Math.max(0, Math.min(5, Math.round(p.rating || 0)));
+    if (r === 0) {
+      unrated++;
+    } else {
+      exact[r]++;
+      for (let s = 1; s <= r; s++) atLeast[s]++;
+    }
+  }
+  return { unrated, exact, atLeast };
+}
+
+export function matchesRatingFilter(photo: PhotoAsset, filter: RatingFilter): boolean {
+  if (!filter) return true;
+  const r = Math.max(0, Math.min(5, Math.round(photo.rating || 0)));
+  if (filter === 'unrated') return r === 0;
+  if (filter.mode === 'gte') return r >= filter.stars;
+  return r === filter.stars;
+}
+
+export function matchesExifFacetFilter(photo: PhotoAsset, filter: ExifFacetFilter): boolean {
+  if (!filter) return true;
+  return getExifFacetValue(filter.key, photo) === filter.value;
+}
+
+/**
+ * Sets a star rating (0..5) on one or more target photos.
+ * If `toggleOffIfAllMatch` is true and every target photo already has `rating > 0`, clears them to 0.
+ */
+export function setRatingOnPhotos(
+  photos: PhotoAsset[],
+  targetPhotoIds: Set<string> | string[],
+  desiredRating: number,
+  toggleOffIfAllMatch = true
+): { updatedPhotos: PhotoAsset[]; appliedRating: number } {
+  const idSet = targetPhotoIds instanceof Set ? targetPhotoIds : new Set(targetPhotoIds);
+  if (idSet.size === 0) return { updatedPhotos: photos, appliedRating: 0 };
+  const clamped = Math.max(0, Math.min(5, Math.round(desiredRating)));
+
+  let allMatch = clamped > 0;
+  let matchedCount = 0;
+  for (let i = 0; i < photos.length; i++) {
+    const p = photos[i];
+    if (!idSet.has(p.id)) continue;
+    matchedCount++;
+    if (Math.max(0, Math.min(5, Math.round(p.rating || 0))) !== clamped) {
+      allMatch = false;
+    }
+  }
+  if (matchedCount === 0) return { updatedPhotos: photos, appliedRating: 0 };
+
+  const appliedRating = toggleOffIfAllMatch && allMatch ? 0 : clamped;
+  let changed = false;
+  const updatedPhotos = photos.map((p) => {
+    if (!idSet.has(p.id)) return p;
+    if ((p.rating || 0) === appliedRating) return p;
+    changed = true;
+    return { ...p, rating: appliedRating };
+  });
+
+  return { updatedPhotos: changed ? updatedPhotos : photos, appliedRating };
+}
+
+export function getGridSortLabel(sortBy: GridSortBy): string {
+  switch (sortBy) {
+    case 'filename':
+      return 'Filename';
+    case 'date':
+      return 'Date';
+    case 'tag':
+      return 'Tag';
+    case 'rating':
+      return 'Rating';
+    case 'camera':
+      return 'Camera';
+    case 'focalLength':
+      return 'Focal Length';
+    case 'iso':
+      return 'ISO';
+    case 'shutterSpeed':
+      return 'Shutter Speed';
+    case 'aperture':
+      return 'Aperture';
+    default:
+      return 'Filename';
+  }
+}
+
+export const EXIF_SUB_SORT_KEYS: Array<{
+  key: ExifFacetKey;
+  label: string;
+  shortLabel: string;
+  ascHint: string;
+  descHint: string;
+}> = [
+  { key: 'camera', label: 'Camera Model', shortLabel: 'Cam', ascHint: 'A → Z', descHint: 'Z → A' },
+  { key: 'focalLength', label: 'Focal Length', shortLabel: 'mm', ascHint: 'Wide → Tele', descHint: 'Tele → Wide' },
+  { key: 'iso', label: 'ISO Sensitivity', shortLabel: 'ISO', ascHint: 'Low → High', descHint: 'High → Low' },
+  { key: 'shutterSpeed', label: 'Shutter Speed', shortLabel: '1/s', ascHint: 'Fast → Slow', descHint: 'Slow → Fast' },
+  { key: 'aperture', label: 'Aperture (f/)', shortLabel: 'f/', ascHint: 'Wide → Narrow', descHint: 'Narrow → Wide' },
+];

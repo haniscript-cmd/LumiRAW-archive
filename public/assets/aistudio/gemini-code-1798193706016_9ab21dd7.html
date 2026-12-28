@@ -1,0 +1,955 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>مبدل فوق‌سریع دسته‌ای RAW به JPEG</title>
+    <style>
+        :root {
+            --bg: #121214;
+            --surface: #1e1e24;
+            --border: #2e2e38;
+            --primary: #3b82f6;
+            --primary-hover: #2563eb;
+            --text: #f4f4f5;
+            --text-muted: #a1a1aa;
+            --success: #10b981;
+            --warning: #f59e0b;
+            --danger: #ef4444;
+        }
+
+        * {
+            box-sizing: border-box;
+            font-family: system-ui, -apple-system, 'Segoe UI', Tahoma, sans-serif;
+        }
+
+        body {
+            background-color: var(--bg);
+            color: var(--text);
+            margin: 0;
+            padding: 24px;
+            display: flex;
+            justify-content: center;
+            min-height: 100vh;
+        }
+
+        .container {
+            width: 100%;
+            max-width: 880px;
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 24px;
+            display: flex;
+            flex-direction: column;
+            gap: 20px;
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+        }
+
+        header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 16px;
+            flex-wrap: wrap;
+            gap: 10px;
+        }
+
+        header h1 {
+            margin: 0;
+            font-size: 1.25rem;
+            font-weight: 600;
+        }
+
+        .badge {
+            background: rgba(16, 185, 129, 0.15);
+            color: var(--success);
+            padding: 4px 10px;
+            border-radius: 6px;
+            font-size: 0.8rem;
+            font-weight: 600;
+        }
+
+        .source-box {
+            border: 2px dashed var(--border);
+            border-radius: 10px;
+            padding: 24px 20px;
+            text-align: center;
+            transition: all 0.2s ease;
+            background: rgba(255, 255, 255, 0.01);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 12px;
+        }
+
+        .source-box.dragover {
+            border-color: var(--primary);
+            background: rgba(59, 130, 246, 0.06);
+        }
+
+        .source-actions {
+            display: flex;
+            gap: 12px;
+            flex-wrap: wrap;
+            justify-content: center;
+        }
+
+        .source-box p {
+            margin: 0;
+            color: var(--text-muted);
+            font-size: 0.88rem;
+        }
+
+        .checkbox-row {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 0.85rem;
+            color: var(--text-muted);
+            cursor: pointer;
+            user-select: none;
+        }
+
+        .controls-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 16px;
+            background: var(--bg);
+            padding: 16px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+        }
+
+        @media (max-width: 680px) {
+            .controls-grid { grid-template-columns: 1fr; }
+        }
+
+        .control-group {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .control-group label {
+            font-size: 0.88rem;
+            color: var(--text-muted);
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        .val-highlight {
+            color: var(--primary);
+            font-weight: bold;
+            font-size: 0.92rem;
+        }
+
+        input[type="range"] {
+            width: 100%;
+            accent-color: var(--primary);
+            cursor: pointer;
+        }
+
+        select {
+            background: #27272a;
+            color: var(--text);
+            border: 1px solid var(--border);
+            padding: 9px 10px;
+            border-radius: 7px;
+            font-size: 0.85rem;
+            outline: none;
+        }
+
+        .btn {
+            background: var(--primary);
+            color: white;
+            border: none;
+            padding: 10px 18px;
+            border-radius: 8px;
+            font-size: 0.92rem;
+            font-weight: 500;
+            cursor: pointer;
+            transition: background 0.2s;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+        }
+
+        .btn:hover:not(:disabled) {
+            background: var(--primary-hover);
+        }
+
+        .btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+
+        .btn-secondary {
+            background: #27272a;
+            border: 1px solid var(--border);
+        }
+
+        .btn-secondary:hover:not(:disabled) {
+            background: #3f3f46;
+        }
+
+        .btn-danger {
+            background: var(--danger);
+        }
+
+        .btn-danger:hover:not(:disabled) {
+            background: #dc2626;
+        }
+
+        .action-bar {
+            display: flex;
+            gap: 10px;
+        }
+
+        .action-bar .btn-main {
+            flex: 1;
+        }
+
+        .status-text {
+            font-size: 0.84rem;
+            color: var(--text-muted);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+
+        .status-ok { color: var(--success); }
+
+        .progress-section {
+            display: none;
+            flex-direction: column;
+            gap: 10px;
+            background: var(--bg);
+            padding: 14px;
+            border-radius: 10px;
+            border: 1px solid var(--border);
+        }
+
+        .time-cards {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 10px;
+            text-align: center;
+        }
+
+        .time-card {
+            background: var(--surface);
+            padding: 8px;
+            border-radius: 7px;
+            border: 1px solid var(--border);
+        }
+
+        .time-card span {
+            display: block;
+            font-size: 0.75rem;
+            color: var(--text-muted);
+            margin-bottom: 3px;
+        }
+
+        .time-card strong {
+            font-size: 0.95rem;
+            color: var(--text);
+            font-family: monospace;
+        }
+
+        .progress-bar-bg {
+            width: 100%;
+            height: 10px;
+            background: var(--surface);
+            border-radius: 99px;
+            overflow: hidden;
+            border: 1px solid var(--border);
+        }
+
+        .progress-bar-fill {
+            height: 100%;
+            width: 0%;
+            background: var(--success);
+            transition: width 0.2s ease;
+        }
+
+        .stats-row {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.84rem;
+            color: var(--text-muted);
+        }
+
+        .log-box {
+            background: var(--bg);
+            border: 1px solid var(--border);
+            border-radius: 8px;
+            padding: 12px;
+            height: 200px;
+            overflow-y: auto;
+            font-family: monospace;
+            font-size: 0.81rem;
+            direction: ltr;
+            text-align: left;
+            color: #d4d4d8;
+        }
+
+        .log-item { margin-bottom: 4px; }
+        .log-ok { color: var(--success); }
+        .log-err { color: var(--danger); }
+        .log-info { color: var(--primary); }
+        .log-warn { color: var(--warning); }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <header>
+        <h1>مبدل فوق‌سریع و دسته‌ای RAW به JPEG</h1>
+        <span class="badge">CR2/TIFF IFD0 + Thread-Safe RAW</span>
+    </header>
+
+    <!-- انتخاب پوشه یا فایل‌های مبدأ -->
+    <div class="source-box" id="dropZone">
+        <div class="source-actions">
+            <button type="button" class="btn" id="selectSourceDirBtn">📂 انتخاب پوشه مبدأ (Source Folder)</button>
+            <button type="button" class="btn btn-secondary" id="selectFilesBtn">📄 انتخاب فایل‌های تکی</button>
+        </div>
+        <label class="checkbox-row">
+            <input type="checkbox" id="includeSubfolders">
+            <span>اسکن زیرپوشه‌ها (Subfolders) هنگام انتخاب پوشه مبدأ</span>
+        </label>
+        <p id="sourceStatus">کل پوشه عکس‌ها را انتخاب کنید یا فایل‌ها را اینجا بکشید و رها کنید</p>
+        <input type="file" id="fileInput" multiple accept=".nef,.cr2,.cr3,.arw,.dng,.raf,.orf,.rw2,.pef,.srw,.raw" style="display: none;">
+    </div>
+
+    <!-- تنظیمات خروجی و موتور پردازش -->
+    <div class="controls-grid">
+        <!-- انتخاب مسیر ذخیره -->
+        <div class="control-group">
+            <label>۱. مسیر ذخیره خروجی (پوشه مقصد):</label>
+            <button type="button" class="btn btn-secondary" id="selectDestDirBtn">📁 انتخاب پوشه مقصد...</button>
+            <span class="status-text" id="destFolderName">مسیر انتخاب نشده (الزامی برای خروجی مستقیم)</span>
+        </div>
+
+        <!-- تنظیم کیفیت ۱ تا ۱۲ -->
+        <div class="control-group">
+            <label>
+                <span>۲. کیفیت خروجی JPEG (۱ تا ۱۲):</span>
+                <span class="val-highlight" id="qualityDisplay">12 (حداکثر / بدون افت)</span>
+            </label>
+            <input type="range" id="qualitySlider" min="1" max="12" value="12" step="1">
+            <span style="font-size: 0.76rem; color: var(--text-muted);">روی ۱۲، تصویر اصلی دوربین بدون فشرده‌سازی مجدد و با حجم واقعی (۳-۶ مگابایت) ذخیره می‌شود</span>
+        </div>
+
+        <!-- انتخاب موتور تبدیل -->
+        <div class="control-group">
+            <label>۳. روش تبدیل فایل RAW:</label>
+            <select id="conversionMode">
+                <option value="embedded_auto">⚡ استخراج مستقیم JPEG تمام‌صفحه تعبیه‌شده (فوق‌سریع + بازگشت خودکار به RAW)</option>
+                <option value="raw_linear">🎛 پردازش کامل سنسور RAW - سریع (Linear Demosaic)</option>
+                <option value="raw_ahd">🎨 پردازش کامل سنسور RAW - حداکثر دقت (AHD Demosaic)</option>
+            </select>
+        </div>
+
+        <!-- تعداد صف‌های همزمان خواندن و نوشتن -->
+        <div class="control-group">
+            <label>
+                <span>۴. تعداد صف‌های همزمان دیسک (I/O Concurrency):</span>
+                <span class="val-highlight" id="threadsDisplay">4 صف همزمان</span>
+            </label>
+            <input type="range" id="threadsSlider" min="1" max="8" value="4" step="1">
+            <span style="font-size: 0.76rem; color: var(--text-muted);">خواندن و نوشتن همزمان روی هارد بدون تداخل حافظه</span>
+        </div>
+    </div>
+
+    <!-- دکمه‌های شروع و توقف -->
+    <div class="action-bar">
+        <button type="button" class="btn btn-main" id="startBtn" disabled>🚀 شروع تبدیل دسته‌ای (۰ فایل در صف)</button>
+        <button type="button" class="btn btn-danger" id="stopBtn" style="display: none;">⏹ توقف عملیات</button>
+    </div>
+
+    <!-- پنل پیشرفت و زمان‌سنج -->
+    <div class="progress-section" id="progressSection">
+        <div class="time-cards">
+            <div class="time-card">
+                <span>⏱ زمان طی‌شده</span>
+                <strong id="elapsedTime">00:00:00</strong>
+            </div>
+            <div class="time-card">
+                <span>⏳ زمان باقیمانده (تخمینی)</span>
+                <strong id="remainingTime">در حال محاسبه...</strong>
+            </div>
+            <div class="time-card">
+                <span>⚡ سرعت پردازش</span>
+                <strong id="speedRate">0.0 فایل/دقیقه</strong>
+            </div>
+        </div>
+
+        <div class="stats-row">
+            <span id="progressText">در حال آماده‌سازی...</span>
+            <span id="progressPercent">0%</span>
+        </div>
+        <div class="progress-bar-bg">
+            <div class="progress-bar-fill" id="progressFill"></div>
+        </div>
+    </div>
+
+    <!-- گزارش لحظه‌ای -->
+    <div class="log-box" id="logBox">
+        <div class="log-item log-info">[System] آماده دریافت فایل‌های خام دوربین...</div>
+    </div>
+</div>
+
+<script type="module">
+    const dropZone = document.getElementById('dropZone');
+    const selectSourceDirBtn = document.getElementById('selectSourceDirBtn');
+    const selectFilesBtn = document.getElementById('selectFilesBtn');
+    const includeSubfolders = document.getElementById('includeSubfolders');
+    const sourceStatus = document.getElementById('sourceStatus');
+    const fileInput = document.getElementById('fileInput');
+    const selectDestDirBtn = document.getElementById('selectDestDirBtn');
+    const destFolderNameEl = document.getElementById('destFolderName');
+    const qualitySlider = document.getElementById('qualitySlider');
+    const qualityDisplay = document.getElementById('qualityDisplay');
+    const conversionMode = document.getElementById('conversionMode');
+    const threadsSlider = document.getElementById('threadsSlider');
+    const threadsDisplay = document.getElementById('threadsDisplay');
+    const startBtn = document.getElementById('startBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const progressSection = document.getElementById('progressSection');
+    const elapsedTimeEl = document.getElementById('elapsedTime');
+    const remainingTimeEl = document.getElementById('remainingTime');
+    const speedRateEl = document.getElementById('speedRate');
+    const progressText = document.getElementById('progressText');
+    const progressPercent = document.getElementById('progressPercent');
+    const progressFill = document.getElementById('progressFill');
+    const logBox = document.getElementById('logBox');
+
+    const RAW_EXTENSIONS = new Set(['nef', 'cr2', 'cr3', 'arw', 'dng', 'raf', 'orf', 'rw2', 'pef', 'srw', 'raw']);
+    const supportsFileSystemAPI = 'showDirectoryPicker' in window;
+
+    let fileQueue = [];
+    let outputDirHandle = null;
+    let abortRequested = false;
+    let timerInterval = null;
+    let LibRawClass = null;
+    let libRawLoadPromise = null;
+
+    // قفل صف انحصاری برای جلوگیری از تداخل حافظه Wasm در صورت فراخوانی همزمان دیکدر سنسور
+    let wasmMutex = Promise.resolve();
+    function runInWasmMutex(task) {
+        const next = wasmMutex.then(() => task());
+        wasmMutex = next.catch(() => {});
+        return next;
+    }
+
+    const qualityMap = {
+        1:  { q: 0.10, label: '1 (حداقل حجم)' },
+        2:  { q: 0.20, label: '2 (بسیار پایین)' },
+        3:  { q: 0.30, label: '3 (پایین)' },
+        4:  { q: 0.40, label: '4 (پایین)' },
+        5:  { q: 0.50, label: '5 (متوسط)' },
+        6:  { q: 0.60, label: '6 (متوسط)' },
+        7:  { q: 0.70, label: '7 (خوب)' },
+        8:  { q: 0.78, label: '8 (بالا)' },
+        9:  { q: 0.85, label: '9 (بسیار بالا)' },
+        10: { q: 0.92, label: '10 (عالی)' },
+        11: { q: 0.96, label: '11 (حداکثر جزئیات)' },
+        12: { q: 1.00, label: '12 (حداکثر / بدون افت)' }
+    };
+
+    function log(msg, type = '') {
+        const div = document.createElement('div');
+        div.className = `log-item ${type}`;
+        div.textContent = `[${new Date().toLocaleTimeString('en-GB')}] ${msg}`;
+        logBox.appendChild(div);
+        if (logBox.children.length > 500) {
+            logBox.removeChild(logBox.firstChild);
+        }
+        logBox.scrollTop = logBox.scrollHeight;
+    }
+
+    async function getLibRaw() {
+        if (LibRawClass) return LibRawClass;
+        if (libRawLoadPromise) return libRawLoadPromise;
+
+        libRawLoadPromise = (async () => {
+            log('Loading RAW sensor decoder engine...', 'log-info');
+            const urls = [
+                'https://esm.sh/libraw-wasm@1.0.2',
+                'https://cdn.jsdelivr.net/npm/libraw-wasm@1.0.2/+esm'
+            ];
+            for (const url of urls) {
+                try {
+                    const mod = await import(url);
+                    LibRawClass = mod.default || mod.LibRaw || mod;
+                    log('RAW sensor decoder loaded.', 'log-ok');
+                    return LibRawClass;
+                } catch (_) {}
+            }
+            libRawLoadPromise = null;
+            throw new Error('Could not load LibRaw WASM library');
+        })();
+
+        return libRawLoadPromise;
+    }
+
+    function formatDuration(ms) {
+        if (!Number.isFinite(ms) || ms < 0) return '00:00:00';
+        const totalSec = Math.floor(ms / 1000);
+        const h = Math.floor(totalSec / 3600);
+        const m = Math.floor((totalSec % 3600) / 60);
+        const s = totalSec % 60;
+        return [h, m, s].map(v => String(v).padStart(2, '0')).join(':');
+    }
+
+    function isRawFile(filename) {
+        const ext = filename.split('.').pop().toLowerCase();
+        return RAW_EXTENSIONS.has(ext);
+    }
+
+    function updateStartButton() {
+        const count = fileQueue.length;
+        startBtn.textContent = `🚀 شروع تبدیل دسته‌ای (${count} فایل در صف)`;
+        if (supportsFileSystemAPI) {
+            startBtn.disabled = !(count > 0 && outputDirHandle !== null);
+        } else {
+            startBtn.disabled = count === 0;
+        }
+    }
+
+    async function scanDirectory(dirHandle, recursive) {
+        const found = [];
+        for await (const entry of dirHandle.values()) {
+            if (entry.kind === 'file' && isRawFile(entry.name)) {
+                found.push(entry);
+            } else if (entry.kind === 'directory' && recursive) {
+                const subFiles = await scanDirectory(entry, true);
+                found.push(...subFiles);
+            }
+        }
+        return found;
+    }
+
+    selectSourceDirBtn.addEventListener('click', async () => {
+        if (!supportsFileSystemAPI) {
+            alert('مرورگر شما از انتخاب مستقیم پوشه پشتیبانی نمی‌کند. از Chrome یا Edge استفاده کنید.');
+            return;
+        }
+        try {
+            const srcDirHandle = await window.showDirectoryPicker({ mode: 'read' });
+            sourceStatus.textContent = `در حال اسکن پوشه "${srcDirHandle.name}"...`;
+            log(`Scanning source folder: "${srcDirHandle.name}"...`, 'log-info');
+
+            const entries = await scanDirectory(srcDirHandle, includeSubfolders.checked);
+            fileQueue = entries;
+
+            if (entries.length > 0) {
+                sourceStatus.textContent = `✅ ${entries.length} فایل RAW از پوشه "${srcDirHandle.name}" آماده تبدیل است`;
+                sourceStatus.className = 'status-ok';
+                log(`Found ${entries.length} RAW file(s) in "${srcDirHandle.name}".`, 'log-ok');
+            } else {
+                sourceStatus.textContent = `⚠️ هیچ فایل RAW معتبری در پوشه "${srcDirHandle.name}" پیدا نشد`;
+                sourceStatus.className = '';
+                log(`No RAW files found in "${srcDirHandle.name}".`, 'log-err');
+            }
+            updateStartButton();
+        } catch (err) {
+            if (err.name !== 'AbortError') log(`Source folder error: ${err.message}`, 'log-err');
+        }
+    });
+
+    selectFilesBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', (e) => {
+        const files = Array.from(e.target.files).filter(f => isRawFile(f.name));
+        fileQueue = files;
+        sourceStatus.textContent = `✅ ${files.length} فایل RAW انتخاب شد`;
+        sourceStatus.className = 'status-ok';
+        log(`Loaded ${files.length} file(s) manually.`, 'log-info');
+        updateStartButton();
+    });
+
+    dropZone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        dropZone.classList.add('dragover');
+    });
+    dropZone.addEventListener('dragleave', () => dropZone.classList.remove('dragover'));
+    dropZone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dropZone.classList.remove('dragover');
+        const files = Array.from(e.dataTransfer.files).filter(f => isRawFile(f.name));
+        fileQueue = files;
+        sourceStatus.textContent = `✅ ${files.length} فایل RAW اضافه شد`;
+        sourceStatus.className = 'status-ok';
+        log(`Dropped ${files.length} RAW file(s).`, 'log-info');
+        updateStartButton();
+    });
+
+    qualitySlider.addEventListener('input', (e) => {
+        const val = parseInt(e.target.value, 10);
+        qualityDisplay.textContent = qualityMap[val].label;
+    });
+
+    threadsSlider.addEventListener('input', (e) => {
+        threadsDisplay.textContent = `${e.target.value} صف همزمان`;
+    });
+
+    if (!supportsFileSystemAPI) {
+        selectDestDirBtn.disabled = true;
+        destFolderNameEl.textContent = 'مرورگر از انتخاب مستقیم پوشه پشتیبانی نمی‌کند (دانلود خودکار انجام می‌شود)';
+    }
+
+    selectDestDirBtn.addEventListener('click', async () => {
+        try {
+            outputDirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+            destFolderNameEl.textContent = `پوشه مقصد: ${outputDirHandle.name}`;
+            destFolderNameEl.className = 'status-text status-ok';
+            log(`Destination folder set to: "${outputDirHandle.name}"`, 'log-info');
+            updateStartButton();
+        } catch (err) {
+            if (err.name !== 'AbortError') log(`Destination folder error: ${err.message}`, 'log-err');
+        }
+    });
+
+    stopBtn.addEventListener('click', () => {
+        abortRequested = true;
+        stopBtn.disabled = true;
+        log('Stop requested... Finishing active queue items.', 'log-warn');
+    });
+
+    // پارسر جامع TIFF / Canon CR2 / Nikon NEF / Sony ARW برای یافتن تمام قطعات JPEG داخل فایل RAW
+    function extractAllEmbeddedJpegs(arrayBuffer) {
+        const view = new DataView(arrayBuffer);
+        const uint8 = new Uint8Array(arrayBuffer);
+        const len = arrayBuffer.byteLength;
+
+        if (len < 16) return [];
+
+        const endianMark = view.getUint16(0, false);
+        let littleEndian;
+        if (endianMark === 0x4949) littleEndian = true;
+        else if (endianMark === 0x4D4D) littleEndian = false;
+        else return [];
+
+        if (view.getUint16(2, littleEndian) !== 42) return [];
+
+        const candidates = [];
+        const visitedIfds = new Set();
+
+        function readTagValues(entryPos, type, count) {
+            const typeSizes = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8 };
+            const unitSize = typeSizes[type] || 1;
+            const totalBytes = count * unitSize;
+            const dataOffset = totalBytes <= 4 ? entryPos + 8 : view.getUint32(entryPos + 8, littleEndian);
+            if (dataOffset + totalBytes > len) return [];
+
+            const vals = [];
+            for (let k = 0; k < count; k++) {
+                const pos = dataOffset + k * unitSize;
+                if (type === 3) vals.push(view.getUint16(pos, littleEndian));
+                else if (type === 4) vals.push(view.getUint32(pos, littleEndian));
+                else if (type === 1 || type === 7) vals.push(view.getUint8(pos));
+            }
+            return vals;
+        }
+
+        function parseIfd(ifdOffset) {
+            if (!ifdOffset || ifdOffset <= 0 || ifdOffset + 2 > len || visitedIfds.has(ifdOffset)) return;
+            visitedIfds.add(ifdOffset);
+
+            const entryCount = view.getUint16(ifdOffset, littleEndian);
+            if (entryCount > 500 || ifdOffset + 2 + entryCount * 12 > len) return;
+
+            let jpegOffset = 0;
+            let jpegLength = 0;
+            let stripOffsets = [];
+            let stripByteCounts = [];
+
+            for (let i = 0; i < entryCount; i++) {
+                const entryPos = ifdOffset + 2 + i * 12;
+                const tag = view.getUint16(entryPos, littleEndian);
+                const type = view.getUint16(entryPos + 2, littleEndian);
+                const count = view.getUint32(entryPos + 4, littleEndian);
+
+                if (tag === 0x0111) {
+                    stripOffsets = readTagValues(entryPos, type, count);
+                } else if (tag === 0x0117) {
+                    stripByteCounts = readTagValues(entryPos, type, count);
+                } else if (tag === 0x0201) {
+                    const v = readTagValues(entryPos, type, count);
+                    if (v.length) jpegOffset = v[0];
+                } else if (tag === 0x0202) {
+                    const v = readTagValues(entryPos, type, count);
+                    if (v.length) jpegLength = v[0];
+                } else if (tag === 0x014A || tag === 0x8769) {
+                    const subOffsets = readTagValues(entryPos, type, count);
+                    for (const subOff of subOffsets) parseIfd(subOff);
+                }
+            }
+
+            // بررسی تگ استاندارد پیش‌نمایش JPEG (0x0201 / 0x0202)
+            if (jpegOffset > 0 && jpegLength > 10000 && jpegOffset + jpegLength <= len) {
+                if (uint8[jpegOffset] === 0xFF && uint8[jpegOffset + 1] === 0xD8 && uint8[jpegOffset + 2] === 0xFF) {
+                    candidates.push({ offset: jpegOffset, length: jpegLength });
+                }
+            }
+
+            // بررسی StripOffsets (در Canon CR2 پیش‌نمایش تمام‌صفحه 6000x4000 در IFD0 با StripOffsets ذخیره می‌شود!)
+            if (stripOffsets.length === 1 && stripByteCounts.length === 1) {
+                const sOff = stripOffsets[0];
+                const sLen = stripByteCounts[0];
+                if (sOff > 0 && sLen > 50000 && sOff + sLen <= len) {
+                    // بررسی مستقیم هدر واقعی JPEG در بایت شروع (بدون وابستگی به مقدار تگ Compression)
+                    if (uint8[sOff] === 0xFF && uint8[sOff + 1] === 0xD8 && uint8[sOff + 2] === 0xFF) {
+                        candidates.push({ offset: sOff, length: sLen });
+                    }
+                }
+            }
+
+            const nextIfdPos = ifdOffset + 2 + entryCount * 12;
+            if (nextIfdPos + 4 <= len) {
+                const nextIfdOffset = view.getUint32(nextIfdPos, littleEndian);
+                if (nextIfdOffset > 0) parseIfd(nextIfdOffset);
+            }
+        }
+
+        const firstIfdOffset = view.getUint32(4, littleEndian);
+        parseIfd(firstIfdOffset);
+
+        // مرتب‌سازی از بزرگ‌ترین حجم بایت به کوچک‌ترین (پیش‌نمایش 6000x4000 همیشه بزرگ‌ترین JPEG است)
+        candidates.sort((a, b) => b.length - a.length);
+        return candidates.map(c => uint8.subarray(c.offset, c.offset + c.length));
+    }
+
+    async function encodeRgbToJpeg(width, height, rgbData, jpegQuality) {
+        const canvas = new OffscreenCanvas(width, height);
+        const ctx = canvas.getContext('2d', { colorSpace: 'srgb' });
+        const imgData = ctx.createImageData(width, height);
+        const totalPixels = width * height;
+
+        if (rgbData.length >= totalPixels * 4) {
+            imgData.data.set(rgbData.subarray(0, totalPixels * 4));
+        } else {
+            const buf32 = new Uint32Array(imgData.data.buffer);
+            let s = 0;
+            for (let p = 0; p < totalPixels; p++) {
+                const r = rgbData[s++];
+                const g = rgbData[s++];
+                const b = rgbData[s++];
+                buf32[p] = (255 << 24) | (b << 16) | (g << 8) | r;
+            }
+        }
+
+        ctx.putImageData(imgData, 0, 0);
+        return await canvas.convertToBlob({ type: 'image/jpeg', quality: jpegQuality });
+    }
+
+    // دیکد ایمن سنسور RAW با محافظت Mutex
+    async function decodeFullRawSensor(uint8Data, userQual, jpegQuality) {
+        return runInWasmMutex(async () => {
+            const LibRaw = await getLibRaw();
+            const rawProcessor = new LibRaw();
+
+            await rawProcessor.open(uint8Data, {
+                useCameraWb: true,
+                outputColor: 1,
+                outputBps: 8,
+                noAutoBright: true,
+                userQual: userQual
+            });
+
+            let meta = {};
+            if (typeof rawProcessor.metadata === 'function') {
+                try { meta = await rawProcessor.metadata(); } catch (_) {}
+            }
+
+            const imgResult = await rawProcessor.imageData();
+            const rgbData = imgResult instanceof Uint8Array ? imgResult : (imgResult?.data || new Uint8Array(imgResult?.buffer || 0));
+
+            let width = Math.floor(Number(imgResult?.width || imgResult?.sizes?.width || meta?.width || meta?.sizes?.width || 0));
+            let height = Math.floor(Number(imgResult?.height || imgResult?.sizes?.height || meta?.height || meta?.sizes?.height || 0));
+
+            const totalPixels = Math.floor(rgbData.length / 3);
+            if (width > 0 && !height) height = Math.floor(totalPixels / width);
+            if (height > 0 && !width) width = Math.floor(totalPixels / height);
+
+            if (!width || !height) {
+                throw new Error('Invalid decoded dimensions');
+            }
+
+            const blob = await encodeRgbToJpeg(width, height, rgbData, jpegQuality);
+            return { blob, dims: `${width}x${height}`, method: 'RAW-Sensor' };
+        });
+    }
+
+    async function processSingleFile(fileObj, mode, jpegQuality, qLevel) {
+        const arrayBuffer = await fileObj.arrayBuffer();
+        const uint8Data = new Uint8Array(arrayBuffer);
+
+        if (mode === 'embedded_auto') {
+            const embeddedList = extractAllEmbeddedJpegs(arrayBuffer);
+            for (const jpegBytes of embeddedList) {
+                try {
+                    const originalBlob = new Blob([jpegBytes], { type: 'image/jpeg' });
+                    const bitmap = await createImageBitmap(originalBlob);
+                    const w = bitmap.width;
+                    const h = bitmap.height;
+
+                    // بررسی رزولوشن تمام‌صفحه (مثلاً 6000x4000 در EOS M3)
+                    if (w >= 1600 && h >= 1000) {
+                        if (qLevel === 12) {
+                            bitmap.close();
+                            return { blob: originalBlob, dims: `${w}x${h}`, method: 'Embedded-FullRes' };
+                        }
+                        const canvas = new OffscreenCanvas(w, h);
+                        const ctx = canvas.getContext('2d');
+                        ctx.drawImage(bitmap, 0, 0);
+                        bitmap.close();
+
+                        const reencodedBlob = await canvas.convertToBlob({ type: 'image/jpeg', quality: jpegQuality });
+                        return { blob: reencodedBlob, dims: `${w}x${h}`, method: `Embedded-Q${qLevel}` };
+                    }
+                    bitmap.close();
+                } catch (_) {}
+            }
+
+            // اگر فایل فاقد JPEG تمام‌صفحه بود (مثل برخی فرمت‌های غیر TIFF)، از دیکدر سنسور استفاده می‌شود
+            return await decodeFullRawSensor(uint8Data, 0, jpegQuality);
+        }
+
+        const userQual = mode === 'raw_linear' ? 0 : 3;
+        return await decodeFullRawSensor(uint8Data, userQual, jpegQuality);
+    }
+
+    async function saveOutputFile(filename, blob) {
+        if (supportsFileSystemAPI && outputDirHandle) {
+            const fileHandle = await outputDirHandle.getFileHandle(filename, { create: true });
+            const writable = await fileHandle.createWritable();
+            await writable.write(blob);
+            await writable.close();
+        } else {
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = filename;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+    }
+
+    startBtn.addEventListener('click', async () => {
+        if (fileQueue.length === 0) return;
+
+        abortRequested = false;
+        startBtn.disabled = true;
+        selectSourceDirBtn.disabled = true;
+        selectFilesBtn.disabled = true;
+        selectDestDirBtn.disabled = true;
+        qualitySlider.disabled = true;
+        conversionMode.disabled = true;
+        threadsSlider.disabled = true;
+        stopBtn.style.display = 'inline-flex';
+        stopBtn.disabled = false;
+        progressSection.style.display = 'flex';
+
+        const qLevel = parseInt(qualitySlider.value, 10);
+        const jpegQuality = qualityMap[qLevel].q;
+        const mode = conversionMode.value;
+        const concurrency = parseInt(threadsSlider.value, 10);
+        const total = fileQueue.length;
+
+        if (mode !== 'embedded_auto') {
+            try {
+                await getLibRaw();
+            } catch (e) {
+                log(e.message, 'log-err');
+                startBtn.disabled = false;
+                stopBtn.style.display = 'none';
+                return;
+            }
+        }
+
+        let nextIndex = 0;
+        let finishedCount = 0;
+        let successCount = 0;
+        let errorCount = 0;
+
+        const startTime = performance.now();
+
+        timerInterval = setInterval(() => {
+            const elapsedMs = performance.now() - startTime;
+            elapsedTimeEl.textContent = formatDuration(elapsedMs);
+        }, 500);
+
+        log(`Starting batch (${total} files) | Mode: ${mode} | Quality: ${qLevel}/12 | Concurrency: ${concurrency}`, 'log-info');
+
+        function updateStats(currentFileName) {
+            const elapsedMs = performance.now() - startTime;
+            const pct = Math.round((finishedCount / total) * 100);
+            progressFill.style.width = `${pct}%`;
+            progressPercent.textContent = `${pct}%`;
+            progressText.textContent = `پردازش شده: ${finishedCount} از ${total} | آخرین فایل: ${currentFileName}`;
+
+            if (finishedCount > 0) {
+                const avgMsPerFile = elapsedMs / finishedCount;
+                const remainingFiles = total - finishedCount;
+                const etaMs = remainingFiles * avgMsPerFile;
+                const filesPerMin = (finishedCount / (elapsedMs / 60000)).toFixed(1);
+
+                remainingTimeEl.textContent = remainingFiles === 0 ? '00:00:00' : formatDuration(etaMs);
+                speedRateEl.textContent = `${filesPerMin} فایل/دقیقه`;
+            }
+        }
+
+        const runners = Array.from({ length: concurrency }, async () => {
+            while (!abortRequested) {
+                const currentIndex = nextIndex++;
+                if (currentIndex >= total) break;
+
+                const item = fileQueue[currentIndex];
+                const fileObj = typeof item.getFile === 'function' ? await item.getFile() : item;
+                const outName = fileObj.name.replace(/\.[^/.]+$/, '') + '.jpg';
+
+                try {
+                    const { blob, dims, method } = await processSingleFile(fileObj, mode, jpegQuality, qLevel);
+                    await saveOutputFile(outName, blob);
+                    successCount++;
+                    log(`OK [${method}]: ${fileObj.name} (${dims}) -> ${(blob.size / 1024 / 1024).toFixed(2)} MB`, 'log-ok');
+                } catch (err) {
+                    errorCount++;
+                    log(`FAILED: ${fileObj.name} (${err.message || 'Error'})`, 'log-err');
+                }
+
+                finishedCount++;
+                updateStats(fileObj.name);
+                await new Promise(r => setTimeout(r, 0));
+            }
+        });
+
+        await Promise.all(runners);
+
+        clearInterval(timerInterval);
+
+        const totalElapsed = formatDuration(performance.now() - startTime);
+        elapsedTimeEl.textContent = totalElapsed;
+        remainingTimeEl.textContent = '00:00:00';
+        progressText.textContent = `پایان عملیات در ${totalElapsed} | موفق: ${successCount} | خطا: ${errorCount}`;
+        log(`Batch finished in ${totalElapsed}. Success: ${successCount}, Errors: ${errorCount}`, 'log-info');
+
+        startBtn.disabled = false;
+        selectSourceDirBtn.disabled = false;
+        selectFilesBtn.disabled = false;
+        if (supportsFileSystemAPI) selectDestDirBtn.disabled = false;
+        qualitySlider.disabled = false;
+        conversionMode.disabled = false;
+        threadsSlider.disabled = false;
+        stopBtn.style.display = 'none';
+    });
+</script>
+
+</body>
+</html>

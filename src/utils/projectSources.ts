@@ -1,0 +1,554 @@
+import { DiscoveredSubfolder, PhotoAsset, ProjectSource } from '../types/studio';
+
+export function createProjectSource(params: {
+  id?: string;
+  name: string;
+  kind: ProjectSource['kind'];
+  dirHandle?: any | null;
+  photoCount?: number;
+  addedAt?: number;
+  parentSourceId?: string;
+  relativePath?: string;
+}): ProjectSource {
+  const now = params.addedAt ?? Date.now();
+  return {
+    id:
+      params.id ||
+      `src_${now}_${Math.random().toString(36).slice(2, 7)}`,
+    name: params.name.trim() || 'Untitled Source',
+    kind: params.kind,
+    dirHandle: params.dirHandle ?? null,
+    enabled: true,
+    photoCount: params.photoCount ?? 0,
+    addedAt: now,
+    lastSyncedAt: now,
+    ...(params.parentSourceId ? { parentSourceId: params.parentSourceId } : {}),
+    ...(params.relativePath ? { relativePath: params.relativePath } : {}),
+  };
+}
+
+/**
+ * Returns all descendant source IDs under a given parent source ID (recursive, cycle-safe).
+ */
+export function getDescendantSourceIds(
+  sources: ProjectSource[],
+  parentId: string
+): Set<string> {
+  const result = new Set<string>();
+  const queue = [parentId];
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    for (const s of sources) {
+      if (s.parentSourceId === current && !result.has(s.id)) {
+        result.add(s.id);
+        queue.push(s.id);
+      }
+    }
+  }
+  return result;
+}
+
+/**
+ * Orders sources so every child subfolder sits right beneath its parent with its indentation depth.
+ */
+export function orderSourcesHierarchically(
+  sources: ProjectSource[]
+): Array<{ source: ProjectSource; depth: number; childCount: number }> {
+  const byId = new Set(sources.map((s) => s.id));
+  const childrenMap = new Map<string, ProjectSource[]>();
+  const roots: ProjectSource[] = [];
+
+  for (const s of sources) {
+    if (s.parentSourceId && byId.has(s.parentSourceId)) {
+      const list = childrenMap.get(s.parentSourceId) || [];
+      list.push(s);
+      childrenMap.set(s.parentSourceId, list);
+    } else {
+      roots.push(s);
+    }
+  }
+
+  const ordered: Array<{ source: ProjectSource; depth: number; childCount: number }> = [];
+  const visit = (node: ProjectSource, depth: number) => {
+    const kids = childrenMap.get(node.id) || [];
+    ordered.push({ source: node, depth, childCount: kids.length });
+    for (const kid of kids) {
+      visit(kid, depth + 1);
+    }
+  };
+  for (const root of roots) {
+    visit(root, 0);
+  }
+  return ordered;
+}
+
+/**
+ * Attempts to detect whether a manually added folder belongs beneath an existing parent folder source.
+ * Uses File System Access `dirHandle.resolve()` first when supported, then falls back to relative path matching.
+ */
+export async function findParentSourceForFolder(
+  sources: ProjectSource[],
+  folderName: string,
+  candidateHandle?: any | null,
+  candidateRelativePath?: string
+): Promise<{ parentSourceId: string; relativePath: string } | null> {
+  // 1. Native FileSystemDirectoryHandle.resolve(childHandle) check (exact OS hierarchy)
+  if (candidateHandle) {
+    for (const s of sources) {
+      if (s.kind !== 'folder' || !s.dirHandle || typeof s.dirHandle.resolve !== 'function') {
+        continue;
+      }
+      try {
+        const resolved: string[] | null = await s.dirHandle.resolve(candidateHandle);
+        if (Array.isArray(resolved) && resolved.length > 0) {
+          return {
+            parentSourceId: s.id,
+            relativePath: resolved.join('/'),
+          };
+        }
+      } catch {
+        // Ignore cross-root/permission errors
+      }
+    }
+  }
+
+  // 2. Relative path prefix matching fallback (useful for webkitdirectory or synthetic paths)
+  if (candidateRelativePath && candidateRelativePath.includes('/')) {
+    const cleanRel = candidateRelativePath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const parts = cleanRel.split('/');
+    // Look for deepest existing folder matching an ancestor prefix
+    for (let i = parts.length - 2; i >= 0; i--) {
+      const ancestorName = parts[i].toLowerCase();
+      const match = sources.find(
+        (s) =>
+          s.kind === 'folder' &&
+          (s.name.toLowerCase() === ancestorName ||
+            (s.relativePath && s.relativePath.toLowerCase() === parts.slice(0, i + 1).join('/').toLowerCase()))
+      );
+      if (match) {
+        return {
+          parentSourceId: match.id,
+          relativePath: parts.slice(i + 1).join('/'),
+        };
+      }
+    }
+  }
+
+  // Avoid matching a folder to itself
+  void folderName;
+  return null;
+}
+
+/**
+ * Recursively discovers supported image subfolders under a FileSystemDirectoryHandle.
+ */
+export async function discoverSubfoldersFromDirHandle(
+  rootHandle: any,
+  isSupportedExt: (ext?: string) => boolean,
+  maxDepth = 4
+): Promise<{
+  rootEntries: Array<{ name: string; size: number; lastModified: number; file: File; handle?: any }>;
+  subfolders: DiscoveredSubfolder[];
+}> {
+  const rootEntries: Array<{ name: string; size: number; lastModified: number; file: File; handle?: any }> = [];
+  const subfolders: DiscoveredSubfolder[] = [];
+
+  const scan = async (handle: any, relPath: string, depth: number) => {
+    if (depth > maxDepth || !handle || typeof handle.values !== 'function') return;
+    const directEntries: Array<{ name: string; size: number; lastModified: number; file: File; handle?: any }> = [];
+    const childDirs: Array<{ name: string; handle: any }> = [];
+
+    try {
+      for await (const entry of handle.values()) {
+        if (entry.kind === 'file') {
+          const ext = entry.name.split('.').pop()?.toUpperCase();
+          if (isSupportedExt(ext)) {
+            try {
+              const file: File = await entry.getFile();
+              directEntries.push({
+                name: entry.name,
+                size: file.size,
+                lastModified: file.lastModified,
+                file,
+                handle: entry,
+              });
+            } catch {
+              // Skip unreadable file
+            }
+          }
+        } else if (entry.kind === 'directory' && depth < maxDepth) {
+          childDirs.push({ name: entry.name, handle: entry });
+        }
+      }
+    } catch {
+      return;
+    }
+
+    if (depth === 0) {
+      rootEntries.push(...directEntries);
+    } else if (directEntries.length > 0) {
+      subfolders.push({
+        relativePath: relPath,
+        name: handle.name || relPath.split('/').pop() || relPath,
+        depth,
+        photoCount: directEntries.length,
+        dirHandle: handle,
+        entries: directEntries,
+      });
+    }
+
+    childDirs.sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    for (const dir of childDirs) {
+      const nextRel = relPath ? `${relPath}/${dir.name}` : dir.name;
+      await scan(dir.handle, nextRel, depth + 1);
+    }
+  };
+
+  await scan(rootHandle, '', 0);
+  return { rootEntries, subfolders };
+}
+
+/**
+ * Splits a `webkitRelativePath` FileList into root folder files and discovered subfolders.
+ */
+export function discoverSubfoldersFromFileList(
+  files: File[],
+  isSupportedExt: (ext?: string) => boolean
+): {
+  rootFolderName: string;
+  rootFiles: File[];
+  subfolders: DiscoveredSubfolder[];
+} {
+  const firstRel = ((files[0] as any)?.webkitRelativePath as string) || '';
+  const rootFolderName = firstRel.includes('/') ? firstRel.split('/')[0] : '';
+  const rootFiles: File[] = [];
+  const subMap = new Map<string, File[]>();
+
+  for (const file of files) {
+    const ext = file.name.split('.').pop()?.toUpperCase();
+    if (!isSupportedExt(ext)) continue;
+    const rel = (((file as any).webkitRelativePath as string) || '').replace(/\\/g, '/');
+    const parts = rel.split('/').filter(Boolean);
+    if (parts.length <= 2) {
+      rootFiles.push(file);
+    } else {
+      const subRel = parts.slice(1, -1).join('/');
+      const list = subMap.get(subRel) || [];
+      list.push(file);
+      subMap.set(subRel, list);
+    }
+  }
+
+  const subfolders: DiscoveredSubfolder[] = Array.from(subMap.entries())
+    .sort(([a], [b]) => a.localeCompare(b, undefined, { numeric: true }))
+    .map(([relativePath, subFiles]) => ({
+      relativePath,
+      name: relativePath.split('/').pop() || relativePath,
+      depth: relativePath.split('/').length,
+      photoCount: subFiles.length,
+      files: subFiles,
+    }));
+
+  return { rootFolderName, rootFiles, subfolders };
+}
+
+/**
+ * Recomputes accurate live `photoCount` values on each source based on `photos`.
+ */
+export function syncSourcePhotoCounts(
+  sources: ProjectSource[],
+  photos: PhotoAsset[]
+): ProjectSource[] {
+  const counts = new Map<string, number>();
+  for (const p of photos) {
+    if (p.sourceId) {
+      counts.set(p.sourceId, (counts.get(p.sourceId) || 0) + 1);
+    }
+  }
+  let changed = false;
+  const next = sources.map((s) => {
+    const count = counts.get(s.id) || 0;
+    if (s.photoCount === count) return s;
+    changed = true;
+    return { ...s, photoCount: count };
+  });
+  return changed ? next : sources;
+}
+
+/**
+ * Ensures legacy single-source projects always expose at least one valid `ProjectSource`
+ * and tags photos missing `sourceId` so multi-source management works seamlessly right away.
+ */
+export function ensureProjectSources(
+  folderName: string,
+  dirHandle: any | null | undefined,
+  photos: PhotoAsset[],
+  existingSources?: ProjectSource[]
+): { sources: ProjectSource[]; photos: PhotoAsset[] } {
+  if (Array.isArray(existingSources) && existingSources.length > 0) {
+    const fallbackSource = existingSources[0];
+    let photosChanged = false;
+    const nextPhotos = photos.map((p) => {
+      if (p.sourceId) return p;
+      photosChanged = true;
+      return {
+        ...p,
+        sourceId: fallbackSource.id,
+        sourceLabel: fallbackSource.name,
+      };
+    });
+    const finalPhotos = photosChanged ? nextPhotos : photos;
+    return {
+      sources: syncSourcePhotoCounts(existingSources, finalPhotos),
+      photos: finalPhotos,
+    };
+  }
+
+  if (photos.length === 0) {
+    return { sources: [], photos };
+  }
+
+  const allSample = photos.every((p) => Boolean(p.isSample));
+  const defaultSource = createProjectSource({
+    id: `src_default_${folderName.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 32)}`,
+    name: folderName || (allSample ? 'Sample Catalog' : 'Imported Source'),
+    kind: allSample ? 'sample' : dirHandle ? 'folder' : 'files',
+    dirHandle: dirHandle ?? null,
+    photoCount: photos.length,
+  });
+
+  const nextPhotos = photos.map((p) => ({
+    ...p,
+    sourceId: p.sourceId || defaultSource.id,
+    sourceLabel: p.sourceLabel || defaultSource.name,
+  }));
+
+  return { sources: [defaultSource], photos: nextPhotos };
+}
+
+/**
+ * Appends incoming assets from a new source into an existing catalog without ID collisions
+ * across folders, while skipping exact filename duplicates within the same source.
+ */
+export function mergeIncomingSourcePhotos(
+  existingPhotos: PhotoAsset[],
+  incomingAssets: PhotoAsset[],
+  sourceId: string,
+  sourceLabel: string
+): {
+  nextPhotos: PhotoAsset[];
+  addedAssets: PhotoAsset[];
+  skippedDuplicates: number;
+} {
+  const existingIds = new Set(existingPhotos.map((p) => p.id));
+  const existingKeysInSource = new Set(
+    existingPhotos
+      .filter((p) => p.sourceId === sourceId)
+      .map((p) => `${p.displayFilename.toLowerCase()}::${p.fileSize}`)
+  );
+
+  const addedAssets: PhotoAsset[] = [];
+  let skippedDuplicates = 0;
+
+  for (const raw of incomingAssets) {
+    const dupKey = `${raw.displayFilename.toLowerCase()}::${raw.fileSize}`;
+    if (existingKeysInSource.has(dupKey)) {
+      skippedDuplicates++;
+      continue;
+    }
+    existingKeysInSource.add(dupKey);
+
+    let finalId = raw.id;
+    if (existingIds.has(finalId)) {
+      finalId = `${sourceId}::${raw.id}`;
+    }
+    let attempt = 1;
+    while (existingIds.has(finalId)) {
+      finalId = `${sourceId}::${raw.id}_${attempt++}`;
+    }
+    existingIds.add(finalId);
+
+    addedAssets.push({
+      ...raw,
+      id: finalId,
+      sourceId,
+      sourceLabel,
+    });
+  }
+
+  return {
+    nextPhotos:
+      addedAssets.length > 0 ? [...existingPhotos, ...addedAssets] : existingPhotos,
+    addedAssets,
+    skippedDuplicates,
+  };
+}
+
+/**
+ * Removes a source and all photos belonging to it.
+ * Removing a PARENT source cascades to all its child subfolder sources;
+ * removing a CHILD subfolder removes only that child independently.
+ */
+export function removeProjectSource(
+  sources: ProjectSource[],
+  photos: PhotoAsset[],
+  sourceId: string
+): { nextSources: ProjectSource[]; nextPhotos: PhotoAsset[]; removedCount: number; removedSourceIds: string[] } {
+  const descendants = getDescendantSourceIds(sources, sourceId);
+  descendants.add(sourceId);
+  const nextSources = sources.filter((s) => !descendants.has(s.id));
+  const nextPhotos = photos.filter((p) => !p.sourceId || !descendants.has(p.sourceId));
+  return {
+    nextSources,
+    nextPhotos,
+    removedCount: photos.length - nextPhotos.length,
+    removedSourceIds: Array.from(descendants),
+  };
+}
+
+/**
+ * Renames a source and updates `sourceLabel` on matching photos.
+ */
+export function renameProjectSource(
+  sources: ProjectSource[],
+  photos: PhotoAsset[],
+  sourceId: string,
+  newName: string
+): { nextSources: ProjectSource[]; nextPhotos: PhotoAsset[] } {
+  const trimmed = newName.trim();
+  if (!trimmed) return { nextSources: sources, nextPhotos: photos };
+
+  const nextSources = sources.map((s) =>
+    s.id === sourceId ? { ...s, name: trimmed } : s
+  );
+  const nextPhotos = photos.map((p) =>
+    p.sourceId === sourceId ? { ...p, sourceLabel: trimmed } : p
+  );
+  return { nextSources, nextPhotos };
+}
+
+/**
+ * Toggles visibility (`enabled`) of a source without deleting its photos or tags.
+ * Toggling a PARENT source cascades the new visibility state to all child subfolders;
+ * toggling a CHILD subfolder acts independently without affecting the parent or siblings.
+ */
+export function toggleProjectSourceEnabled(
+  sources: ProjectSource[],
+  sourceId: string
+): ProjectSource[] {
+  const target = sources.find((s) => s.id === sourceId);
+  if (!target) return sources;
+  const nextEnabled = !target.enabled;
+  const descendants = getDescendantSourceIds(sources, sourceId);
+  descendants.add(sourceId);
+  return sources.map((s) =>
+    descendants.has(s.id) ? { ...s, enabled: nextEnabled } : s
+  );
+}
+
+/**
+ * Computes the set of disabled source IDs for fast O(1) filtering before culling views.
+ */
+export function getDisabledSourceIds(sources: ProjectSource[]): Set<string> {
+  const disabled = new Set<string>();
+  for (const s of sources) {
+    if (!s.enabled) disabled.add(s.id);
+  }
+  return disabled;
+}
+
+/**
+ * Filters out photos whose source is currently hidden (`enabled === false`).
+ */
+export function filterPhotosByEnabledSources(
+  photos: PhotoAsset[],
+  sources: ProjectSource[]
+): PhotoAsset[] {
+  const disabled = getDisabledSourceIds(sources);
+  if (disabled.size === 0) return photos;
+  return photos.filter((p) => !p.sourceId || !disabled.has(p.sourceId));
+}
+
+/**
+ * Reconciles a re-scanned folder source by adding newly discovered files while
+ * preserving tags, ratings, rejects, and rotations on existing matching files.
+ */
+export function reconcileResyncedSourcePhotos(
+  existingPhotos: PhotoAsset[],
+  freshAssets: PhotoAsset[],
+  sourceId: string,
+  sourceLabel: string
+): {
+  nextPhotos: PhotoAsset[];
+  newlyAdded: PhotoAsset[];
+  preservedCount: number;
+} {
+  const existingByKey = new Map<string, PhotoAsset>();
+  const existingIds = new Set(existingPhotos.map((p) => p.id));
+  for (const p of existingPhotos) {
+    if (p.sourceId === sourceId) {
+      existingByKey.set(p.displayFilename.toLowerCase(), p);
+    }
+  }
+
+  const newlyAdded: PhotoAsset[] = [];
+  const fileUpdates = new Map<string, Partial<PhotoAsset>>();
+  let preservedCount = 0;
+
+  for (const fresh of freshAssets) {
+    const key = fresh.displayFilename.toLowerCase();
+    const existing = existingByKey.get(key);
+    if (existing) {
+      preservedCount++;
+      fileUpdates.set(existing.id, {
+        nefFile: fresh.nefFile ?? existing.nefFile,
+        jpgFile: fresh.jpgFile ?? existing.jpgFile,
+        nefHandle: fresh.nefHandle ?? existing.nefHandle,
+        jpgHandle: fresh.jpgHandle ?? existing.jpgHandle,
+        hasXmpSidecar: fresh.hasXmpSidecar ?? existing.hasXmpSidecar,
+        xmpModifiedAt: fresh.xmpModifiedAt ?? existing.xmpModifiedAt,
+        xmpFileName: fresh.xmpFileName ?? existing.xmpFileName,
+        xmpCrop: fresh.xmpCrop ?? existing.xmpCrop,
+        xmpAdjustments: fresh.xmpAdjustments ?? existing.xmpAdjustments,
+        xmpCssFilter: fresh.xmpCssFilter ?? existing.xmpCssFilter,
+        editedFileName: fresh.editedFileName ?? existing.editedFileName,
+        editedPreviewUrl: fresh.editedPreviewUrl ?? existing.editedPreviewUrl,
+        editedFile: fresh.editedFile ?? existing.editedFile,
+        hasRenderedEdit: fresh.hasRenderedEdit ?? existing.hasRenderedEdit,
+        isEdited: fresh.isEdited ?? existing.isEdited,
+        sourceLabel,
+      });
+    } else {
+      let finalId = fresh.id;
+      if (existingIds.has(finalId)) {
+        finalId = `${sourceId}::${fresh.id}`;
+      }
+      let attempt = 1;
+      while (existingIds.has(finalId)) {
+        finalId = `${sourceId}::${fresh.id}_${attempt++}`;
+      }
+      existingIds.add(finalId);
+      newlyAdded.push({
+        ...fresh,
+        id: finalId,
+        sourceId,
+        sourceLabel,
+      });
+    }
+  }
+
+  const updatedExisting =
+    fileUpdates.size > 0
+      ? existingPhotos.map((p) => {
+          const upd = fileUpdates.get(p.id);
+          return upd ? { ...p, ...upd } : p;
+        })
+      : existingPhotos;
+
+  return {
+    nextPhotos:
+      newlyAdded.length > 0 ? [...updatedExisting, ...newlyAdded] : updatedExisting,
+    newlyAdded,
+    preservedCount,
+  };
+}

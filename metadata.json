@@ -1,0 +1,6 @@
+{
+  "name": "Luminance RAW — High-Volume .NEF & .JPEG Culling Studio",
+  "description": "High-performance browser-based RAW (.NEF) and .JPEG photo culling, rapid Hold-to-Tag multi-person categorization, batch 9-grid contact sheet generator, and automated local disk file organizer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

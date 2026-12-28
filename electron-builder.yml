@@ -1,0 +1,26 @@
+appId: com.lumiraw.studio
+productName: LumiRaw
+copyright: Copyright © 2026 LumiRaw
+directories:
+  output: release
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+win:
+  icon: public/LumiRaw.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: LumiRaw
+portable:
+  artifactName: LumiRaw-Portable-${version}.exe
