@@ -61,6 +61,7 @@ import {
   resolvePhotoDiskPath,
   tryStartElectronNativeDrag,
 } from '../utils/nativeBridge';
+import { logInfo } from '../utils/debugLogger';
 import { EXIF_SUB_SORT_KEYS, getGridSortLabel } from '../utils/exifAndRating';
 import { TagAvatar } from './TagAvatar';
 
@@ -1228,7 +1229,159 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
       autoScrollRaf: number | null;
     } | null>(null);
 
+    // Pointer-based internal drag state (cleanly separated from external OS drag-out in Electron)
+    const [pointerDragPill, setPointerDragPill] = useState<{
+      x: number;
+      y: number;
+      count: number;
+    } | null>(null);
+    const pointerDragRef = useRef<{
+      startX: number;
+      startY: number;
+      photoId: string;
+      ids: string[];
+      active: boolean;
+      handedOffToOs: boolean;
+    } | null>(null);
+
+    const handleCardPointerDownCapture = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+      if (!isElectronEnvironment() || e.button !== 0) return;
+      const target = e.target as HTMLElement | null;
+      if (!target || target.closest('button, input, select, textarea')) return;
+      const card = target.closest('[data-photo-card="true"]') as HTMLElement | null;
+      if (!card) return;
+      const photoId = card.getAttribute('data-photo-id');
+      if (!photoId) return;
+
+      const currentSelected = selectedIdsRef.current;
+      const ids = currentSelected.has(photoId) ? Array.from(currentSelected) : [photoId];
+      pointerDragRef.current = {
+        startX: e.clientX,
+        startY: e.clientY,
+        photoId,
+        ids,
+        active: false,
+        handedOffToOs: false,
+      };
+    }, []);
+
+    useEffect(() => {
+      const dispatchHover = (detail: { targetType: string; targetId: string; count: number } | null) => {
+        window.dispatchEvent(new CustomEvent('lumiraw:internal-drag-hover', { detail }));
+      };
+
+      const findDropTarget = (x: number, y: number): { targetType: 'tag' | 'project' | 'nav'; targetId: string } | null => {
+        const el = document.elementFromPoint(x, y) as HTMLElement | null;
+        if (!el) return null;
+        const tagEl = el.closest('[data-drop-tag-id]') as HTMLElement | null;
+        if (tagEl) {
+          const id = tagEl.getAttribute('data-drop-tag-id');
+          if (id) return { targetType: 'tag', targetId: id };
+        }
+        const projEl = el.closest('[data-drop-project-id]') as HTMLElement | null;
+        if (projEl) {
+          const id = projEl.getAttribute('data-drop-project-id');
+          if (id) return { targetType: 'project', targetId: id };
+        }
+        const navEl = el.closest('[data-drop-nav-id]') as HTMLElement | null;
+        if (navEl) {
+          const id = navEl.getAttribute('data-drop-nav-id');
+          if (id) return { targetType: 'nav', targetId: id };
+        }
+        return null;
+      };
+
+      const onPointerMove = (e: PointerEvent) => {
+        const drag = pointerDragRef.current;
+        if (!drag || drag.handedOffToOs) return;
+
+        const dist = Math.hypot(e.clientX - drag.startX, e.clientY - drag.startY);
+        if (!drag.active) {
+          if (dist < 6) return;
+          drag.active = true;
+          if (!selectedIdsRef.current.has(drag.photoId)) {
+            onSelectPhotoRef.current(drag.photoId, {});
+          }
+          setActiveDraggedPhotoIds(drag.ids);
+          logInfo('drag', `Started internal pointer drag (${drag.ids.length} photo(s))`);
+        }
+
+        // If pointer crosses outside the Electron window bounds, hand off cleanly to OS native drag
+        const edgeMargin = 2;
+        const outsideWindow =
+          e.clientX <= edgeMargin ||
+          e.clientY <= edgeMargin ||
+          e.clientX >= window.innerWidth - edgeMargin ||
+          e.clientY >= window.innerHeight - edgeMargin;
+
+        if (outsideWindow && isElectronEnvironment()) {
+          drag.handedOffToOs = true;
+          setPointerDragPill(null);
+          dispatchHover(null);
+          const draggedPhotos = photosRef.current.filter((p) => drag.ids.includes(p.id));
+          const diskPaths = draggedPhotos
+            .map((p) => resolvePhotoDiskPath(p, 'jpg') || resolvePhotoDiskPath(p, 'any'))
+            .filter((p): p is string => Boolean(p));
+          clearActiveDraggedPhotoIds();
+          pointerDragRef.current = null;
+          if (diskPaths.length > 0) {
+            logInfo('drag', `Pointer left window — handing off ${diskPaths.length} file(s) to OS native drag`);
+            tryStartElectronNativeDrag(diskPaths);
+          }
+          return;
+        }
+
+        setPointerDragPill({ x: e.clientX, y: e.clientY, count: drag.ids.length });
+        const hit = findDropTarget(e.clientX, e.clientY);
+        dispatchHover(hit ? { ...hit, count: drag.ids.length } : null);
+      };
+
+      const onPointerUp = (e: PointerEvent) => {
+        const drag = pointerDragRef.current;
+        pointerDragRef.current = null;
+        if (!drag || !drag.active || drag.handedOffToOs) return;
+
+        setPointerDragPill(null);
+        dispatchHover(null);
+        const hit = findDropTarget(e.clientX, e.clientY);
+        clearActiveDraggedPhotoIds();
+        if (hit) {
+          logInfo('drag', `Internal drop on ${hit.targetType}:${hit.targetId} (${drag.ids.length} photo(s))`);
+          window.dispatchEvent(
+            new CustomEvent('lumiraw:internal-photo-drop', {
+              detail: { targetType: hit.targetType, targetId: hit.targetId, photoIds: drag.ids },
+            })
+          );
+        }
+      };
+
+      const cancelPointerDrag = () => {
+        if (!pointerDragRef.current) return;
+        pointerDragRef.current = null;
+        setPointerDragPill(null);
+        dispatchHover(null);
+        clearActiveDraggedPhotoIds();
+      };
+
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', cancelPointerDrag);
+      window.addEventListener('blur', cancelPointerDrag);
+      return () => {
+        window.removeEventListener('pointermove', onPointerMove);
+        window.removeEventListener('pointerup', onPointerUp);
+        window.removeEventListener('pointercancel', cancelPointerDrag);
+        window.removeEventListener('blur', cancelPointerDrag);
+      };
+    }, []);
+
     const handlePhotoDragStart = useCallback((e: React.DragEvent, photoId: string) => {
+      // In Electron, pointer-based drag handles both internal drops and OS edge hand-off
+      if (isElectronEnvironment()) {
+        e.preventDefault();
+        return;
+      }
+
       const currentSelected = selectedIdsRef.current;
       let idsToDrag: string[];
       if (currentSelected.has(photoId)) {
@@ -1242,16 +1395,12 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
       e.dataTransfer.effectAllowed = 'copyMove';
       e.dataTransfer.setData(PHOTO_DRAG_MIME, encodeDraggedPhotoIds(idsToDrag));
       const draggedPhotos = photosRef.current.filter((p) => idsToDrag.includes(p.id));
-      if (isElectronEnvironment()) {
-        const diskPaths = draggedPhotos
-          .map((p) => resolvePhotoDiskPath(p, 'jpg') || resolvePhotoDiskPath(p, 'any'))
-          .filter((p): p is string => Boolean(p));
-        if (diskPaths.length > 0 && tryStartElectronNativeDrag(diskPaths)) {
-          e.preventDefault();
-          return;
-        }
-      }
       populateExternalDragData(e.dataTransfer, draggedPhotos);
+
+      const cs = getComputedStyle(document.documentElement);
+      const panelBg = cs.getPropertyValue('--st-bg-panel').trim() || '#141518';
+      const accentColor = cs.getPropertyValue('--st-accent').trim() || '#E5E7EB';
+      const textColor = cs.getPropertyValue('--st-text').trim() || '#F3F4F6';
 
       const ghost = document.createElement('div');
       ghost.style.position = 'fixed';
@@ -1259,10 +1408,10 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
       ghost.style.left = '-9999px';
       ghost.style.padding = '6px 12px';
       ghost.style.borderRadius = '8px';
-      ghost.style.background = '#11151E';
-      ghost.style.border = '1.5px solid #F59E0B';
-      ghost.style.color = '#FEF3C7';
-      ghost.style.fontFamily = 'ui-monospace, SFMono-Regular, monospace';
+      ghost.style.background = panelBg;
+      ghost.style.border = `1.5px solid ${accentColor}`;
+      ghost.style.color = textColor;
+      ghost.style.fontFamily = 'var(--font-mono, ui-monospace, SFMono-Regular, monospace)';
       ghost.style.fontSize = '12px';
       ghost.style.fontWeight = '700';
       ghost.style.pointerEvents = 'none';
@@ -2078,6 +2227,7 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
           ref={setContainerNode}
           onScroll={handleScroll}
           onMouseDown={handleGridMouseDown}
+          onPointerDownCapture={handleCardPointerDownCapture}
           onContextMenu={(e) => {
             if (onGridEmptyContextMenu) {
               e.preventDefault();
@@ -2283,6 +2433,21 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
                   </div>
                 );
               })}
+            </div>,
+            document.body
+          )}
+
+        {pointerDragPill &&
+          createPortal(
+            <div
+              data-testid="internal-drag-pill"
+              className="fixed pointer-events-none z-[99999] px-3 py-1.5 rounded-lg border border-[var(--st-accent)] bg-[var(--st-bg-panel)] text-[var(--st-text)] font-mono text-xs font-semibold shadow-2xl"
+              style={{
+                left: pointerDragPill.x + 14,
+                top: pointerDragPill.y + 14,
+              }}
+            >
+              {pointerDragPill.count === 1 ? '1 photo' : `${pointerDragPill.count} photos`}
             </div>,
             document.body
           )}

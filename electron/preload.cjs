@@ -23,6 +23,7 @@ contextBridge.exposeInMainWorld('lumiNative', Object.freeze({
     isFullscreen: () => ipcRenderer.invoke('window:isFullscreen'),
     close: () => ipcRenderer.invoke('window:close'),
     confirmClose: () => ipcRenderer.invoke('window:confirmClose'),
+    forceClose: () => ipcRenderer.invoke('window:force-close'),
     onMaximizedChanged: (callback) => {
       if (typeof callback !== 'function') return () => {};
       const listener = (_event, isMax) => callback(Boolean(isMax));
@@ -69,5 +70,18 @@ contextBridge.exposeInMainWorld('lumiNative', Object.freeze({
     scan: () => ipcRenderer.invoke('editors:scan'),
     browse: (editorKind) => ipcRenderer.invoke('editors:browse', editorKind),
     launch: (payload) => ipcRenderer.invoke('editors:launch', payload),
+  }),
+  logs: Object.freeze({
+    append: (entry) => ipcRenderer.send('logs:append', entry),
+    getAll: () => ipcRenderer.invoke('logs:getAll'),
+    clear: () => ipcRenderer.invoke('logs:clear'),
+    openFolder: () => ipcRenderer.invoke('logs:openFolder'),
+    exportToFile: (content) => ipcRenderer.invoke('logs:export', content),
+    onEntry: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = (_event, entry) => callback(entry);
+      ipcRenderer.on('logs:entry', listener);
+      return () => ipcRenderer.removeListener('logs:entry', listener);
+    },
   }),
 }));

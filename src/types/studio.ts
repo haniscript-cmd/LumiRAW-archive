@@ -232,7 +232,7 @@ export interface GridPreset {
 
 export type FitMode = 'contain' | 'cover';
 export type FilenameOverlayStyle = 'outline' | 'blur';
-export type WatermarkPosition = 'center' | 'bottom-right' | 'bottom-left' | 'tiled';
+export type WatermarkPosition = 'tiled' | 'per-cell-center' | 'center' | 'bottom-right';
 
 export interface ContactSheetWatermarkConfig {
   enabled: boolean;

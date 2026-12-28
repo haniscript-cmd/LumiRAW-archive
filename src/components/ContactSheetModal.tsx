@@ -81,9 +81,9 @@ const DEFAULT_WATERMARK_CONFIG: ContactSheetWatermarkConfig = {
   enabled: false,
   text: '© LumiRaw Studio',
   outline: true,
-  fontFamily: 'Playfair Display',
+  fontFamily: 'Plus Jakarta Sans',
   opacity: 40,
-  position: 'center',
+  position: 'tiled',
   sizeScale: 1.0,
 };
 
@@ -93,7 +93,13 @@ function loadInitialWatermarkConfig(): ContactSheetWatermarkConfig {
     if (!raw) return DEFAULT_WATERMARK_CONFIG;
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return DEFAULT_WATERMARK_CONFIG;
-    const validPositions: WatermarkPosition[] = ['center', 'bottom-right', 'bottom-left', 'tiled'];
+    const validPositions: WatermarkPosition[] = [
+      'tiled',
+      'per-cell-center',
+      'center',
+      'bottom-right',
+    ];
+    const rawPos = parsed.position === 'bottom-left' ? 'tiled' : parsed.position;
     return {
       enabled: Boolean(parsed.enabled),
       text: typeof parsed.text === 'string' ? parsed.text : DEFAULT_WATERMARK_CONFIG.text,
@@ -103,7 +109,7 @@ function loadInitialWatermarkConfig(): ContactSheetWatermarkConfig {
           ? parsed.fontFamily.trim()
           : DEFAULT_WATERMARK_CONFIG.fontFamily,
       opacity: Math.max(5, Math.min(100, Number(parsed.opacity) || 40)),
-      position: validPositions.includes(parsed.position) ? parsed.position : 'center',
+      position: validPositions.includes(rawPos) ? rawPos : 'tiled',
       sizeScale: Math.max(0.5, Math.min(2.0, Number(parsed.sizeScale) || 1.0)),
     };
   } catch {
@@ -112,10 +118,10 @@ function loadInitialWatermarkConfig(): ContactSheetWatermarkConfig {
 }
 
 const WATERMARK_POSITION_OPTIONS: Array<{ id: WatermarkPosition; label: string }> = [
-  { id: 'center', label: 'Center' },
-  { id: 'bottom-right', label: 'B-Right' },
-  { id: 'bottom-left', label: 'B-Left' },
   { id: 'tiled', label: 'Tiled' },
+  { id: 'per-cell-center', label: 'Per-Cell Center' },
+  { id: 'center', label: 'Center' },
+  { id: 'bottom-right', label: 'Bottom-Right' },
 ];
 
 interface ContactSheetModalProps {

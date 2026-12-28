@@ -16,8 +16,8 @@ import {
   Settings,
   SlidersHorizontal,
   Sun,
+  Terminal,
   Trash2,
-  Type,
   Upload,
   X,
 } from 'lucide-react';
@@ -25,11 +25,9 @@ import {
   CustomThemeDefinition,
   ExternalEditorConfig,
   ExternalEditorId,
-  FontRoleId,
   GridDisplayMode,
   GridSortBy,
   GridSortDir,
-  StudioFontSettings,
   StudioSettings,
 } from '../types/studio';
 import {
@@ -43,21 +41,17 @@ import {
 } from '../utils/themeSystem';
 import { DEFAULT_STUDIO_SETTINGS } from '../utils/settingsStore';
 import {
-  CURATED_FALLBACK_FONTS,
-  DEFAULT_FONT_SETTINGS,
-  FONT_ROLE_METADATA,
-  SystemFontSource,
-  buildApprovedFontSpecJson,
-  buildFontStack,
-  detectSystemFonts,
-  normalizeSystemFontList,
-} from '../utils/fontSystem';
-import {
-  UploadedFontSummary,
-  deleteUploadedFont,
-  listUploadedFonts,
-  saveAndLoadUploadedFontFile,
-} from '../utils/fontStorage';
+  DEBUG_LOG_CATEGORIES,
+  DebugLogCategory,
+  DebugLogEntry,
+  clearLogs,
+  copyAllLogs,
+  exportLogsToTxt,
+  formatLogLine,
+  getLogEntries,
+  openLogsFolder,
+  subscribeLogs,
+} from '../utils/debugLogger';
 
 import {
   browseExternalEditor,
@@ -68,6 +62,7 @@ import {
 interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
+  initialTab?: string;
   settings: StudioSettings;
   customThemes: CustomThemeDefinition[];
   onUpdateSettings: (partial: Partial<StudioSettings>) => void;
@@ -78,7 +73,15 @@ interface SettingsModalProps {
   onImportSessionJson?: (file: File) => void;
 }
 
-type SettingsTabId = 'themes' | 'typography' | 'editors' | 'workflow' | 'grid' | 'export';
+type SettingsTabId = 'themes' | 'editors' | 'workflow' | 'grid' | 'export' | 'diagnostics';
+const VALID_SETTINGS_TABS: readonly SettingsTabId[] = [
+  'themes',
+  'editors',
+  'workflow',
+  'grid',
+  'export',
+  'diagnostics',
+] as const;
 
 interface ColorWheelPickerProps {
   label: string;
@@ -299,6 +302,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onDeleteCustomTheme,
   onExportSessionJson,
   onImportSessionJson,
+  initialTab,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTabId>('themes');
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -309,106 +313,83 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const copyTimerRef = useRef<number | null>(null);
   const builderRef = useRef<HTMLDivElement | null>(null);
 
-  // Typography (Beta) state
-  const [detectedFonts, setDetectedFonts] = useState<string[]>(() =>
-    normalizeSystemFontList(CURATED_FALLBACK_FONTS)
-  );
-  const [fontSource, setFontSource] = useState<SystemFontSource>('curated-fallback');
-  const [fontDetectNote, setFontDetectNote] = useState<string | null>(null);
-  const [detectingFonts, setDetectingFonts] = useState(false);
-  const [fontSearchQuery, setFontSearchQuery] = useState('');
-  const [uploadedFonts, setUploadedFonts] = useState<UploadedFontSummary[]>([]);
-  const [fontUploadError, setFontUploadError] = useState<string | null>(null);
-  const [fontUploadingRole, setFontUploadingRole] = useState<FontRoleId | null>(null);
-  const [copiedFontSpec, setCopiedFontSpec] = useState(false);
-  const fontSpecTimerRef = useRef<number | null>(null);
-  const fontAutoDetectedRef = useRef(false);
+  // Sync active tab when modal opens with an explicit initialTab (e.g. Ctrl+Shift+D)
+  useEffect(() => {
+    if (!open || !initialTab) return;
+    if ((VALID_SETTINGS_TABS as readonly string[]).includes(initialTab)) {
+      setActiveTab(initialTab as SettingsTabId);
+    }
+  }, [open, initialTab]);
 
-  const activeFonts: StudioFontSettings = useMemo(
-    () => ({
-      brand: settings.fonts?.brand || DEFAULT_FONT_SETTINGS.brand,
-      sans: settings.fonts?.sans || DEFAULT_FONT_SETTINGS.sans,
-      mono: settings.fonts?.mono || DEFAULT_FONT_SETTINGS.mono,
-    }),
-    [settings.fonts]
-  );
+  // Beta Diagnostics state
+  const [logEntries, setLogEntries] = useState<DebugLogEntry[]>(() => getLogEntries());
+  const [logCategoryFilter, setLogCategoryFilter] = useState<'all' | DebugLogCategory>('all');
+  const [diagSearchQuery, setDiagSearchQuery] = useState('');
+  const [diagStatusMessage, setDiagStatusMessage] = useState<string | null>(null);
+  const [diagCopied, setDiagCopied] = useState(false);
+  const diagCopyTimerRef = useRef<number | null>(null);
+  const diagListRef = useRef<HTMLDivElement | null>(null);
 
-  const handleDetectSystemFonts = useCallback(async () => {
-    setDetectingFonts(true);
-    setFontUploadError(null);
-    try {
-      const result = await detectSystemFonts();
-      setDetectedFonts(result.fonts);
-      setFontSource(result.source);
-      setFontDetectNote(result.note || null);
-    } finally {
-      setDetectingFonts(false);
+  useEffect(() => {
+    if (!open || activeTab !== 'diagnostics') return;
+    setLogEntries(getLogEntries());
+    return subscribeLogs(() => {
+      setLogEntries(getLogEntries());
+    });
+  }, [open, activeTab]);
+
+  const filteredLogs = useMemo(() => {
+    const q = diagSearchQuery.trim().toLowerCase();
+    return logEntries.filter((entry) => {
+      if (logCategoryFilter !== 'all' && entry.category !== logCategoryFilter) return false;
+      if (!q) return true;
+      return (
+        entry.message.toLowerCase().includes(q) ||
+        entry.category.toLowerCase().includes(q) ||
+        entry.source.toLowerCase().includes(q) ||
+        (entry.detail ? entry.detail.toLowerCase().includes(q) : false)
+      );
+    });
+  }, [logEntries, logCategoryFilter, diagSearchQuery]);
+
+  const handleCopyAllLogs = useCallback(async () => {
+    const ok = await copyAllLogs(filteredLogs);
+    setDiagCopied(ok);
+    setDiagStatusMessage(
+      ok
+        ? `Copied ${filteredLogs.length} log entries to clipboard.`
+        : 'Could not copy logs to clipboard.'
+    );
+    if (diagCopyTimerRef.current !== null) {
+      window.clearTimeout(diagCopyTimerRef.current);
+    }
+    diagCopyTimerRef.current = window.setTimeout(() => {
+      setDiagCopied(false);
+    }, 1800);
+  }, [filteredLogs]);
+
+  const handleExportLogs = useCallback(async () => {
+    const res = await exportLogsToTxt(filteredLogs);
+    if (res.canceled) return;
+    if (res.ok) {
+      setDiagStatusMessage(res.path ? `Exported log to ${res.path}` : 'Exported diagnostics log (.txt).');
+    } else {
+      setDiagStatusMessage('Failed to export diagnostics log.');
+    }
+  }, [filteredLogs]);
+
+  const handleOpenLogsFolder = useCallback(async () => {
+    const ok = await openLogsFolder();
+    if (!ok) {
+      setDiagStatusMessage('Log folder is available in the compiled Windows desktop app.');
     }
   }, []);
 
-  useEffect(() => {
-    if (!open || activeTab !== 'typography') return;
-    void listUploadedFonts().then(setUploadedFonts);
-    if (!fontAutoDetectedRef.current) {
-      fontAutoDetectedRef.current = true;
-      void handleDetectSystemFonts();
-    }
-  }, [open, activeTab, handleDetectSystemFonts]);
-
-  const handleUpdateFontRole = useCallback(
-    (role: FontRoleId, familyName: string) => {
-      onUpdateSettings({
-        fonts: {
-          ...activeFonts,
-          [role]: familyName,
-        },
-      });
-    },
-    [activeFonts, onUpdateSettings]
-  );
-
-  const handleUploadPreviewFont = useCallback(
-    async (role: FontRoleId, file: File) => {
-      setFontUploadError(null);
-      setFontUploadingRole(role);
-      try {
-        const saved = await saveAndLoadUploadedFontFile(file);
-        const refreshed = await listUploadedFonts();
-        setUploadedFonts(refreshed.length > 0 ? refreshed : [saved]);
-        onUpdateSettings({
-          fonts: {
-            ...activeFonts,
-            [role]: saved.familyName,
-          },
-        });
-      } catch (err: any) {
-        setFontUploadError(err?.message || 'Could not load font file.');
-      } finally {
-        setFontUploadingRole(null);
-      }
-    },
-    [activeFonts, onUpdateSettings]
-  );
-
-  const handleDeleteUploadedFont = useCallback(
-    async (font: UploadedFontSummary) => {
-      await deleteUploadedFont(font.id);
-      const refreshed = await listUploadedFonts();
-      setUploadedFonts(refreshed);
-      const nextFonts: StudioFontSettings = { ...activeFonts };
-      let changed = false;
-      for (const role of FONT_ROLE_METADATA) {
-        if (nextFonts[role.id] === font.familyName) {
-          nextFonts[role.id] = role.defaultFamily;
-          changed = true;
-        }
-      }
-      if (changed) {
-        onUpdateSettings({ fonts: nextFonts });
-      }
-    },
-    [activeFonts, onUpdateSettings]
-  );
+  const handleClearLogs = useCallback(async () => {
+    await clearLogs();
+    setLogEntries([]);
+    setDiagStatusMessage('Cleared diagnostics log buffer.');
+  }, []);
 
   const externalEditors = useMemo(
     () => normalizeExternalEditors(settings.externalEditors),
@@ -503,75 +484,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     [externalEditors, onUpdateSettings]
   );
 
-  const handleCopyFontSpec = useCallback(async () => {
-    const json = buildApprovedFontSpecJson(activeFonts, uploadedFonts);
-    let ok = false;
-    try {
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        await navigator.clipboard.writeText(json);
-        ok = true;
-      }
-    } catch {
-      ok = false;
-    }
-    if (!ok) {
-      try {
-        const ta = document.createElement('textarea');
-        ta.value = json;
-        ta.setAttribute('readonly', '');
-        ta.style.position = 'fixed';
-        ta.style.opacity = '0';
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-      } catch {
-        // ignore clipboard errors
-      }
-    }
-    setCopiedFontSpec(true);
-    if (fontSpecTimerRef.current !== null) {
-      window.clearTimeout(fontSpecTimerRef.current);
-    }
-    fontSpecTimerRef.current = window.setTimeout(() => {
-      setCopiedFontSpec(false);
-    }, 1800);
-  }, [activeFonts, uploadedFonts]);
-
-  const handleExportFontSpecJson = useCallback(() => {
-    const json = buildApprovedFontSpecJson(activeFonts, uploadedFonts);
-    const blob = new Blob([json], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'lumiraw-approved-fonts.json';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
-  }, [activeFonts, uploadedFonts]);
-
-  const filteredDetectedFonts = useMemo(() => {
-    const q = fontSearchQuery.trim().toLowerCase();
-    if (!q) return detectedFonts;
-    return detectedFonts.filter((name) => name.toLowerCase().includes(q));
-  }, [detectedFonts, fontSearchQuery]);
-
-  const filteredUploadedFonts = useMemo(() => {
-    const q = fontSearchQuery.trim().toLowerCase();
-    if (!q) return uploadedFonts;
-    return uploadedFonts.filter(
-      (f) => f.familyName.toLowerCase().includes(q) || f.fileName.toLowerCase().includes(q)
-    );
-  }, [uploadedFonts, fontSearchQuery]);
-
   useEffect(() => {
     return () => {
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
       }
-      if (fontSpecTimerRef.current !== null) {
-        window.clearTimeout(fontSpecTimerRef.current);
+      if (diagCopyTimerRef.current !== null) {
+        window.clearTimeout(diagCopyTimerRef.current);
       }
     };
   }, []);
@@ -687,7 +606,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div>
               <h2 className="text-sm font-semibold text-white">Studio Settings</h2>
               <p className="text-[11px] text-neutral-400">
-                Themes, typography, external editors, workflow behavior, grid defaults, and export rules
+                Themes, external editors, workflow behavior, grid defaults, export rules, and diagnostics
               </p>
             </div>
           </div>
@@ -709,11 +628,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {(
               [
                 { id: 'themes', label: 'Themes & Colors', icon: Palette },
-                { id: 'typography', label: 'Typography', icon: Type, badge: 'Beta' },
                 { id: 'editors', label: 'External Editors', icon: ExternalLink },
                 { id: 'workflow', label: 'Workflow & Tags', icon: SlidersHorizontal },
                 { id: 'grid', label: 'Grid & Viewer', icon: Grid },
                 { id: 'export', label: 'Export & Clipboard', icon: Download },
+                { id: 'diagnostics', label: 'Diagnostics', icon: Terminal, badge: 'Beta' },
               ] as Array<{ id: SettingsTabId; label: string; icon: React.FC<{ className?: string }>; badge?: string }>
             ).map(({ id, label, icon: Icon, badge }) => {
               const active = activeTab === id;
@@ -1195,284 +1114,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            {activeTab === 'typography' && (
-              <div data-testid="settings-panel-typography" className="space-y-5">
-                {/* Beta Banner & System Font Detection Bar */}
-                <section className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-4 space-y-3">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <h3 className="text-xs font-semibold text-neutral-100">
-                          Studio Typography
-                        </h3>
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wide bg-amber-500/15 text-amber-300 border border-amber-500/30">
-                          Beta
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-neutral-400 mt-1 leading-relaxed">
-                        Choose a separate font for each role in LumiRaw. The compiled Windows{' '}
-                        <span className="font-mono text-neutral-300">.EXE</span> automatically lists
-                        installed system fonts. In preview mode, upload{' '}
-                        <span className="font-mono text-neutral-300">.ttf / .otf / .woff / .woff2</span>{' '}
-                        files to test live and export your approved spec.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      data-testid="detect-system-fonts-btn"
-                      onClick={handleDetectSystemFonts}
-                      disabled={detectingFonts}
-                      className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-xs font-medium text-neutral-100 inline-flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer disabled:opacity-60"
-                    >
-                      <RefreshCw
-                        className={`w-3.5 h-3.5 text-amber-400 ${detectingFonts ? 'animate-spin' : ''}`}
-                      />
-                      <span>{detectingFonts ? 'Detecting...' : 'Detect System Fonts'}</span>
-                    </button>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-neutral-800/70">
-                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                      <span
-                        data-testid="font-source-label"
-                        className="px-2 py-0.5 rounded-md bg-[#1B1D21] border border-neutral-700/70 text-neutral-200 font-medium"
-                      >
-                        {fontSource === 'windows-native'
-                          ? 'Source: Windows Native'
-                          : fontSource === 'local-font-api'
-                          ? 'Source: Browser Local Fonts'
-                          : 'Source: Curated Fallback'}
-                      </span>
-                      <span className="text-neutral-400 tabular-nums">
-                        {detectedFonts.length} fonts listed
-                        {uploadedFonts.length > 0 ? ` · ${uploadedFonts.length} uploaded` : ''}
-                      </span>
-                    </div>
-                    <div className="relative w-full sm:w-52">
-                      <Search className="w-3.5 h-3.5 text-neutral-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-                      <input
-                        type="text"
-                        data-testid="font-search-input"
-                        value={fontSearchQuery}
-                        onChange={(e) => setFontSearchQuery(e.target.value)}
-                        placeholder="Filter font list..."
-                        className="w-full h-7 pl-8 pr-2.5 rounded-md bg-[#1B1D21] border border-neutral-700/80 text-[11px] text-neutral-100 placeholder:text-neutral-500 focus:outline-none focus:border-amber-500/70"
-                      />
-                    </div>
-                  </div>
-
-                  {fontDetectNote && fontSource === 'curated-fallback' && (
-                    <div className="text-[10.5px] text-neutral-500 leading-snug">
-                      {fontDetectNote}
-                    </div>
-                  )}
-
-                  {fontUploadError && (
-                    <div className="px-3 py-2 rounded-lg bg-rose-500/10 border border-rose-500/35 text-[11px] text-rose-300">
-                      {fontUploadError}
-                    </div>
-                  )}
-                </section>
-
-                {/* Per-Role Font Selectors */}
-                <section className="space-y-3">
-                  {FONT_ROLE_METADATA.map((role) => {
-                    const currentFamily = activeFonts[role.id];
-                    const isDefault = currentFamily === role.defaultFamily;
-                    const isUploading = fontUploadingRole === role.id;
-                    const stack = buildFontStack(currentFamily, role.id);
-                    const hasCurrentInOptions =
-                      uploadedFonts.some((f) => f.familyName === currentFamily) ||
-                      detectedFonts.includes(currentFamily);
-
-                    return (
-                      <div
-                        key={role.id}
-                        data-testid={`font-role-card-${role.id}`}
-                        className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-3.5 space-y-2.5"
-                      >
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="text-xs font-semibold text-neutral-100">
-                                {role.label}
-                              </span>
-                              <span className="px-1.5 py-0.5 rounded bg-[#1B1D21] border border-neutral-800 text-[10px] font-mono text-neutral-400">
-                                {role.cssVar}
-                              </span>
-                            </div>
-                            <p className="text-[11px] text-neutral-500 mt-0.5">
-                              {role.description}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            disabled={isDefault}
-                            onClick={() => handleUpdateFontRole(role.id, role.defaultFamily)}
-                            title={`Reset ${role.label} to ${role.defaultFamily}`}
-                            className="h-7 px-2 rounded-md bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/70 text-[11px] text-neutral-300 inline-flex items-center gap-1 cursor-pointer disabled:opacity-40 disabled:cursor-default"
-                          >
-                            <RotateCcw className="w-3 h-3" />
-                            <span>Reset</span>
-                          </button>
-                        </div>
-
-                        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                          <select
-                            data-testid={`font-select-${role.id}`}
-                            value={currentFamily}
-                            onChange={(e) => handleUpdateFontRole(role.id, e.target.value)}
-                            className="flex-1 h-8 px-2.5 rounded-lg bg-[#1B1D21] border border-neutral-700/80 text-xs text-neutral-100 focus:outline-none focus:border-amber-500/70"
-                          >
-                            {!hasCurrentInOptions && (
-                              <option value={currentFamily}>{currentFamily} (Current)</option>
-                            )}
-                            {filteredUploadedFonts.length > 0 && (
-                              <optgroup label="Uploaded Preview Fonts">
-                                {filteredUploadedFonts.map((f) => (
-                                  <option key={f.id} value={f.familyName}>
-                                    {f.familyName} ({f.fileName})
-                                  </option>
-                                ))}
-                              </optgroup>
-                            )}
-                            <optgroup
-                              label={
-                                fontSource === 'windows-native'
-                                  ? 'Windows System Fonts'
-                                  : fontSource === 'local-font-api'
-                                  ? 'Local System Fonts'
-                                  : 'Curated Fonts'
-                              }
-                            >
-                              {filteredDetectedFonts.map((name) => (
-                                <option key={name} value={name}>
-                                  {name}
-                                </option>
-                              ))}
-                            </optgroup>
-                          </select>
-
-                          <label
-                            data-testid={`font-upload-${role.id}`}
-                            className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-xs font-medium text-neutral-100 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer shrink-0 transition-colors"
-                          >
-                            <Upload className="w-3.5 h-3.5 text-amber-400" />
-                            <span>{isUploading ? 'Loading...' : 'Upload Font'}</span>
-                            <input
-                              type="file"
-                              accept=".ttf,.otf,.woff,.woff2"
-                              className="hidden"
-                              disabled={isUploading}
-                              onChange={(e) => {
-                                const file = e.target.files?.[0];
-                                if (file) {
-                                  void handleUploadPreviewFont(role.id, file);
-                                  e.target.value = '';
-                                }
-                              }}
-                            />
-                          </label>
-                        </div>
-
-                        <div
-                          className="rounded-lg bg-[#141518] border border-neutral-800/70 px-3 py-2 text-neutral-100 truncate"
-                          style={{
-                            fontFamily: stack,
-                            fontSize: role.id === 'brand' ? '17px' : role.id === 'mono' ? '11.5px' : '12.5px',
-                            fontStyle: role.sampleStyle?.fontStyle || 'normal',
-                            fontWeight: role.sampleStyle?.fontWeight || 400,
-                            fontVariantNumeric: role.id === 'mono' ? 'tabular-nums' : undefined,
-                          }}
-                        >
-                          {role.sampleText}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </section>
-
-                {/* Uploaded Preview Font Library */}
-                <section className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-3.5 space-y-2.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <h4 className="text-xs font-semibold text-neutral-100">
-                      Uploaded Preview Fonts ({uploadedFonts.length})
-                    </h4>
-                    <span className="text-[10.5px] text-neutral-500">
-                      Stored locally in your browser/app for live testing
-                    </span>
-                  </div>
-                  {uploadedFonts.length === 0 ? (
-                    <div className="text-[11px] text-neutral-500 py-1">
-                      No font files uploaded yet. Use <span className="text-neutral-300">Upload Font</span> on any role above to preview a <span className="font-mono">.ttf</span>, <span className="font-mono">.otf</span>, <span className="font-mono">.woff</span>, or <span className="font-mono">.woff2</span> file.
-                    </div>
-                  ) : (
-                    <div className="space-y-1.5">
-                      {uploadedFonts.map((f) => (
-                        <div
-                          key={f.id}
-                          className="flex items-center justify-between gap-3 px-2.5 py-2 rounded-lg bg-[#141518] border border-neutral-800/70"
-                        >
-                          <div className="min-w-0">
-                            <div
-                              className="text-xs font-medium text-neutral-100 truncate"
-                              style={{ fontFamily: `'${f.familyName}', sans-serif` }}
-                            >
-                              {f.familyName}
-                            </div>
-                            <div className="text-[10.5px] text-neutral-500 font-mono truncate">
-                              {f.fileName} · {f.format.toUpperCase()} · {Math.max(1, Math.round(f.byteLength / 1024))} KB
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteUploadedFont(f)}
-                            title={`Remove ${f.fileName}`}
-                            className="p-1.5 rounded-md text-neutral-400 hover:text-rose-300 hover:bg-neutral-800 transition-colors cursor-pointer shrink-0"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </section>
-
-                {/* Approved Spec Export Actions */}
-                <section className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      data-testid="copy-font-spec-btn"
-                      onClick={handleCopyFontSpec}
-                      className="h-8 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                    >
-                      {copiedFontSpec ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                      <span>{copiedFontSpec ? 'Copied Spec' : 'Copy Font Spec'}</span>
-                    </button>
-                    <button
-                      type="button"
-                      data-testid="export-font-spec-btn"
-                      onClick={handleExportFontSpecJson}
-                      className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-xs font-medium text-neutral-100 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                    >
-                      <Download className="w-3.5 h-3.5 text-neutral-300" />
-                      <span>Export Font Spec (.json)</span>
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    data-testid="reset-all-fonts-btn"
-                    onClick={() => onUpdateSettings({ fonts: { ...DEFAULT_FONT_SETTINGS } })}
-                    className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-xs text-neutral-300 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Reset All Fonts</span>
-                  </button>
-                </section>
-              </div>
-            )}
-
             {activeTab === 'editors' && (
               <div data-testid="settings-panel-editors" className="space-y-5">
                 <section className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-4 space-y-3">
@@ -1801,6 +1442,188 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </div>
                   </div>
                 )}
+              </div>
+            )}
+
+            {activeTab === 'diagnostics' && (
+              <div
+                data-testid="settings-panel-diagnostics"
+                className="flex flex-col gap-3 h-full min-h-[380px]"
+              >
+                <section className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-3.5 space-y-3 shrink-0">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2">
+                        <h3 className="text-xs font-semibold text-neutral-100">
+                          Diagnostics & Debug Log
+                        </h3>
+                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wide bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                          Beta
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-neutral-400 mt-1 leading-relaxed">
+                        Bounded in-memory buffer (last 800 entries) plus rolling desktop file log
+                        for imports, RAW previews, window state, drag-and-drop, clipboard, and
+                        errors. Shortcut: <span className="font-mono text-neutral-300">Ctrl+Shift+D</span>.
+                      </p>
+                    </div>
+                    <span className="px-2 py-0.5 rounded-md bg-[#1B1D21] border border-neutral-700/70 text-[10.5px] font-mono tabular-nums text-neutral-300 shrink-0">
+                      {filteredLogs.length} / {logEntries.length}
+                    </span>
+                  </div>
+
+                  {/* Action Buttons */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="diagnostics-copy-btn"
+                      onClick={handleCopyAllLogs}
+                      className="h-7 px-2.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      {diagCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      <span>{diagCopied ? 'Copied' : 'Copy All Logs'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="diagnostics-export-btn"
+                      onClick={handleExportLogs}
+                      className="h-7 px-2.5 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-[11px] font-medium text-neutral-100 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <Download className="w-3.5 h-3.5 text-neutral-300" />
+                      <span>Export .txt</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="diagnostics-open-folder-btn"
+                      onClick={handleOpenLogsFolder}
+                      className="h-7 px-2.5 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-[11px] font-medium text-neutral-100 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-neutral-300" />
+                      <span>Open Log Folder</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="diagnostics-clear-btn"
+                      onClick={handleClearLogs}
+                      className="h-7 px-2.5 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-[11px] text-neutral-300 inline-flex items-center gap-1.5 cursor-pointer transition-colors ml-auto"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Clear</span>
+                    </button>
+                  </div>
+
+                  {/* Category Filters + Search */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-neutral-800/70">
+                    <div className="flex flex-wrap items-center gap-1">
+                      <button
+                        type="button"
+                        data-testid="diagnostics-filter-all"
+                        onClick={() => setLogCategoryFilter('all')}
+                        className={`px-2 py-0.5 rounded-md text-[10.5px] font-medium transition-colors cursor-pointer ${
+                          logCategoryFilter === 'all'
+                            ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                            : 'bg-[#1B1D21] text-neutral-400 hover:text-neutral-100 border border-neutral-800'
+                        }`}
+                      >
+                        All
+                      </button>
+                      {DEBUG_LOG_CATEGORIES.map((cat) => (
+                        <button
+                          key={cat}
+                          type="button"
+                          data-testid={`diagnostics-filter-${cat}`}
+                          onClick={() => setLogCategoryFilter(cat)}
+                          className={`px-2 py-0.5 rounded-md text-[10.5px] font-medium capitalize transition-colors cursor-pointer ${
+                            logCategoryFilter === cat
+                              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                              : 'bg-[#1B1D21] text-neutral-400 hover:text-neutral-100 border border-neutral-800'
+                          }`}
+                        >
+                          {cat}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="relative w-full sm:w-44">
+                      <Search className="w-3 h-3 text-neutral-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        data-testid="diagnostics-search-input"
+                        value={diagSearchQuery}
+                        onChange={(e) => setDiagSearchQuery(e.target.value)}
+                        placeholder="Search logs..."
+                        className="w-full h-6.5 pl-7 pr-2 rounded-md bg-[#1B1D21] border border-neutral-700/80 text-[10.5px] text-neutral-100 placeholder:text-neutral-500 focus:outline-none focus:border-amber-500/70"
+                      />
+                    </div>
+                  </div>
+
+                  {diagStatusMessage && (
+                    <div className="text-[10.5px] text-amber-300/90 leading-snug">
+                      {diagStatusMessage}
+                    </div>
+                  )}
+                </section>
+
+                {/* Scrollable Monospace Log Viewer */}
+                <div
+                  ref={diagListRef}
+                  data-testid="diagnostics-log-list"
+                  className="flex-1 min-h-[220px] max-h-[380px] overflow-y-auto rounded-xl bg-[#0B0C0E] border border-neutral-800/90 p-2 font-mono text-[10.5px] leading-relaxed"
+                >
+                  {filteredLogs.length === 0 ? (
+                    <div className="h-full min-h-[140px] flex items-center justify-center text-neutral-500 text-[11px]">
+                      No diagnostic entries match the current filter.
+                    </div>
+                  ) : (
+                    <div className="space-y-1">
+                      {filteredLogs
+                        .slice()
+                        .reverse()
+                        .map((entry) => {
+                          const levelBadge =
+                            entry.level === 'error'
+                              ? 'text-rose-300 bg-rose-500/15 border-rose-500/35'
+                              : entry.level === 'warn'
+                              ? 'text-amber-300 bg-amber-500/15 border-amber-500/35'
+                              : entry.level === 'debug'
+                              ? 'text-neutral-400 bg-neutral-700/30 border-neutral-700/60'
+                              : 'text-sky-300 bg-sky-500/15 border-sky-500/30';
+                          const tsLabel = new Date(entry.ts).toISOString().slice(11, 23);
+                          return (
+                            <div
+                              key={entry.id}
+                              title={formatLogLine(entry)}
+                              className="px-2 py-1 rounded-md bg-[#121316] border border-neutral-800/60 hover:border-neutral-700/80 break-words"
+                            >
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="text-neutral-500 tabular-nums shrink-0">
+                                  {tsLabel}
+                                </span>
+                                <span className="px-1 rounded text-[9px] font-semibold bg-neutral-800 text-neutral-300 border border-neutral-700/70 shrink-0">
+                                  {entry.source}
+                                </span>
+                                <span
+                                  className={`px-1 rounded text-[9px] font-semibold uppercase border shrink-0 ${levelBadge}`}
+                                >
+                                  {entry.level}
+                                </span>
+                                <span className="px-1 rounded text-[9px] uppercase bg-neutral-900 text-neutral-400 border border-neutral-800 shrink-0">
+                                  {entry.category}
+                                </span>
+                                <span className="text-neutral-100 min-w-0 flex-1">
+                                  {entry.message}
+                                </span>
+                              </div>
+                              {entry.detail && (
+                                <div className="text-neutral-400 mt-0.5 pl-1 border-l border-neutral-700/70 text-[10px] whitespace-pre-wrap break-all">
+                                  {entry.detail}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>

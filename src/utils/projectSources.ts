@@ -326,9 +326,62 @@ export function ensureProjectSources(
   return { sources: [defaultSource], photos: nextPhotos };
 }
 
+function normalizeDiskPathKey(rawPath?: string | null): string {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  return rawPath.trim().replace(/\\/g, '/').replace(/\/+/g, '/').toLowerCase();
+}
+
+export function getPhotoDedupKey(photo: PhotoAsset): string {
+  const pathKey = normalizeDiskPathKey(photo.filePath || photo.nefPath || photo.jpgPath);
+  if (pathKey) return `path:${pathKey}`;
+  const mod = typeof photo.lastModified === 'number' && Number.isFinite(photo.lastModified) ? photo.lastModified : 0;
+  return `sig:${photo.displayFilename.trim().toLowerCase()}::${photo.fileSize || 0}::${mod}`;
+}
+
+/**
+ * Sanitizes a catalog photo list by removing duplicate entries (matching normalized
+ * absolute path or filename+size+lastModified) and rewriting any colliding IDs.
+ */
+export function deduplicatePhotos(photos: PhotoAsset[]): {
+  photos: PhotoAsset[];
+  removedCount: number;
+  repairedIds: number;
+} {
+  const seenKeys = new Set<string>();
+  const seenIds = new Set<string>();
+  const out: PhotoAsset[] = [];
+  let removedCount = 0;
+  let repairedIds = 0;
+
+  for (const photo of photos) {
+    const key = getPhotoDedupKey(photo);
+    if (seenKeys.has(key)) {
+      removedCount++;
+      continue;
+    }
+    seenKeys.add(key);
+
+    let finalId = photo.id;
+    if (!finalId || seenIds.has(finalId)) {
+      repairedIds++;
+      const prefix = photo.sourceId ? `${photo.sourceId}::` : 'dedup_';
+      let attempt = 1;
+      do {
+        finalId = `${prefix}${photo.id || photo.basename}_${attempt++}_${Math.random().toString(36).slice(2, 6)}`;
+      } while (seenIds.has(finalId));
+      out.push({ ...photo, id: finalId });
+    } else {
+      out.push(photo);
+    }
+    seenIds.add(finalId);
+  }
+
+  return { photos: out, removedCount, repairedIds };
+}
+
 /**
  * Appends incoming assets from a new source into an existing catalog without ID collisions
- * across folders, while skipping exact filename duplicates within the same source.
+ * or duplicates across normalized absolute disk paths / file signatures.
  */
 export function mergeIncomingSourcePhotos(
   existingPhotos: PhotoAsset[],
@@ -341,6 +394,7 @@ export function mergeIncomingSourcePhotos(
   skippedDuplicates: number;
 } {
   const existingIds = new Set(existingPhotos.map((p) => p.id));
+  const existingGlobalKeys = new Set(existingPhotos.map((p) => getPhotoDedupKey(p)));
   const existingKeysInSource = new Set(
     existingPhotos
       .filter((p) => p.sourceId === sourceId)
@@ -351,20 +405,22 @@ export function mergeIncomingSourcePhotos(
   let skippedDuplicates = 0;
 
   for (const raw of incomingAssets) {
-    const dupKey = `${raw.displayFilename.toLowerCase()}::${raw.fileSize}`;
-    if (existingKeysInSource.has(dupKey)) {
+    const globalKey = getPhotoDedupKey(raw);
+    const sourceDupKey = `${raw.displayFilename.toLowerCase()}::${raw.fileSize}`;
+    if (existingGlobalKeys.has(globalKey) || existingKeysInSource.has(sourceDupKey)) {
       skippedDuplicates++;
       continue;
     }
-    existingKeysInSource.add(dupKey);
+    existingGlobalKeys.add(globalKey);
+    existingKeysInSource.add(sourceDupKey);
 
     let finalId = raw.id;
-    if (existingIds.has(finalId)) {
-      finalId = `${sourceId}::${raw.id}`;
+    if (!finalId || existingIds.has(finalId)) {
+      finalId = `${sourceId}::${raw.id || raw.basename}`;
     }
     let attempt = 1;
     while (existingIds.has(finalId)) {
-      finalId = `${sourceId}::${raw.id}_${attempt++}`;
+      finalId = `${sourceId}::${raw.id || raw.basename}_${attempt++}`;
     }
     existingIds.add(finalId);
 

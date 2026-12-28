@@ -22,6 +22,7 @@ import {
   isPhotoEdited,
 } from '../utils/xmpSidecar';
 import {
+  buildLumiMediaUrl,
   isElectronEnvironment,
   resolvePhotoDiskPath,
   tryStartElectronNativeDrag,
@@ -30,6 +31,7 @@ import {
   getCachedTrueFullResPreview,
   resolveTrueFullResPreview,
 } from '../utils/rawPreviewCache';
+import { logWarn } from '../utils/debugLogger';
 import { ResizeHandle } from './ResizeHandle';
 import { TagAvatar } from './TagAvatar';
 
@@ -159,6 +161,9 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       source: string;
     } | null>(null);
     const [isDecodingTrueFullRes, setIsDecodingTrueFullRes] = useState(false);
+    const [previewError, setPreviewError] = useState<string | null>(null);
+    const [previewRetryNonce, setPreviewRetryNonce] = useState(0);
+    const [failedSrcs, setFailedSrcs] = useState<Set<string>>(() => new Set());
 
     const dragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
     const panRafRef = useRef<number | null>(null);
@@ -240,6 +245,8 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       setPan((prev) => (prev.x === 0 && prev.y === 0 ? prev : { x: 0, y: 0 }));
       setNaturalSize(null);
       setCompareSplit(50);
+      setPreviewError(null);
+      setFailedSrcs(new Set());
     }, [photo?.id]);
 
     // Thumbnail-first instant frame switch: upgrade to full-res JPEG after 80ms settle (or immediately if cached)
@@ -260,27 +267,33 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       return () => window.clearTimeout(timer);
     }, [photo?.id, photo?.fullResUrl, photo?.thumbnailUrl]);
 
-    // True 100% native-resolution RAW preview loader (bounded LRU cache, zero downscaling)
+    // True 100% native-resolution RAW preview loader + fallback recovery when preview URL is missing
     useEffect(() => {
       if (!photo) {
         setTrueFullResState(null);
         setIsDecodingTrueFullRes(false);
+        setPreviewError(null);
         return;
       }
+      const missingDirectUrl = !photo.thumbnailUrl && !photo.fullResUrl;
       const needsTrueFullRes =
-        fitMode === 'actual' || zoom > 1.05 || isFullscreen || isZHeld;
+        missingDirectUrl || fitMode === 'actual' || zoom > 1.05 || isFullscreen || isZHeld;
       if (!needsTrueFullRes) {
         setIsDecodingTrueFullRes(false);
         return;
       }
       const isRaw =
         photo.format === 'RAW' || photo.format === 'NEF' || photo.format === 'RAW+JPG';
-      if (!isRaw || photo.isSample) {
+      if (!isRaw && !missingDirectUrl) {
+        setIsDecodingTrueFullRes(false);
+        return;
+      }
+      if (photo.isSample && !missingDirectUrl) {
         setIsDecodingTrueFullRes(false);
         return;
       }
       const cached = getCachedTrueFullResPreview(photo);
-      if (cached) {
+      if (cached && !failedSrcs.has(cached.objectUrl)) {
         setTrueFullResState({
           photoId: photo.id,
           url: cached.objectUrl,
@@ -291,31 +304,68 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         if (cached.width > 0 && cached.height > 0) {
           setNaturalSize({ w: cached.width, h: cached.height });
         }
+        setPreviewError(null);
         setIsDecodingTrueFullRes(false);
         return;
       }
 
       let cancelled = false;
       setIsDecodingTrueFullRes(true);
-      void resolveTrueFullResPreview(photo).then((entry) => {
+      if (missingDirectUrl) setPreviewError(null);
+      const hangTimer = window.setTimeout(() => {
         if (cancelled) return;
         setIsDecodingTrueFullRes(false);
-        if (!entry) return;
-        setTrueFullResState({
-          photoId: photo.id,
-          url: entry.objectUrl,
-          width: entry.width,
-          height: entry.height,
-          source: entry.source,
-        });
-        if (entry.width > 0 && entry.height > 0) {
-          setNaturalSize({ w: entry.width, h: entry.height });
+        if (missingDirectUrl) {
+          logWarn('preview', `Loupe preview extraction timed out for ${photo.displayFilename}`);
+          setPreviewError(`Preview extraction timed out for ${photo.displayFilename}.`);
         }
-      });
+      }, 10000);
+
+      void resolveTrueFullResPreview(photo)
+        .then((entry) => {
+          if (cancelled) return;
+          window.clearTimeout(hangTimer);
+          setIsDecodingTrueFullRes(false);
+          if (!entry) {
+            if (missingDirectUrl) {
+              setPreviewError(`Could not extract a preview from ${photo.displayFilename}.`);
+            }
+            return;
+          }
+          setPreviewError(null);
+          setTrueFullResState({
+            photoId: photo.id,
+            url: entry.objectUrl,
+            width: entry.width,
+            height: entry.height,
+            source: entry.source,
+          });
+          if (entry.width > 0 && entry.height > 0) {
+            setNaturalSize({ w: entry.width, h: entry.height });
+          }
+        })
+        .catch(() => {
+          if (cancelled) return;
+          window.clearTimeout(hangTimer);
+          setIsDecodingTrueFullRes(false);
+          if (missingDirectUrl) {
+            setPreviewError(`Failed to load preview for ${photo.displayFilename}.`);
+          }
+        });
       return () => {
         cancelled = true;
+        window.clearTimeout(hangTimer);
       };
-    }, [photo?.id, fitMode, zoom > 1.05, isFullscreen, isZHeld]);
+    }, [
+      photo?.id,
+      photo?.thumbnailUrl,
+      photo?.fullResUrl,
+      fitMode,
+      zoom > 1.05,
+      isFullscreen,
+      isZHeld,
+      previewRetryNonce,
+    ]);
 
     useEffect(() => {
       return () => {
@@ -755,15 +805,34 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         fullResSettledPhotoId === photo.id ||
         decodedLoupeUrlCache.has(photo.fullResUrl!));
     const upgradedTrueUrl =
-      trueFullResState && trueFullResState.photoId === photo.id
+      trueFullResState && trueFullResState.photoId === photo.id && !failedSrcs.has(trueFullResState.url)
         ? trueFullResState.url
         : null;
-    const originalSrc =
-      upgradedTrueUrl ||
-      (canUseFullRes ? photo.fullResUrl : photo.thumbnailUrl) ||
-      photo.fullResUrl ||
-      photo.thumbnailUrl;
-    const editedSrc = photo.editedPreviewUrl || originalSrc;
+    const lumiMediaFallbackUrl = !photo.isSample
+      ? buildLumiMediaUrl(photo.jpgPath || photo.filePath)
+      : '';
+    const candidateSources = [
+      upgradedTrueUrl,
+      canUseFullRes ? photo.fullResUrl : photo.thumbnailUrl,
+      photo.fullResUrl,
+      photo.thumbnailUrl,
+      lumiMediaFallbackUrl,
+    ].filter((u): u is string => typeof u === 'string' && u.length > 0 && !failedSrcs.has(u));
+    const originalSrc = candidateSources[0] || '';
+    const editedSrc =
+      photo.editedPreviewUrl && !failedSrcs.has(photo.editedPreviewUrl)
+        ? photo.editedPreviewUrl
+        : originalSrc;
+
+    const handlePreviewImgError = (badUrl: string) => {
+      if (!badUrl) return;
+      logWarn('preview', `Loupe image failed to decode for ${photo.displayFilename}`, badUrl.slice(0, 120));
+      setFailedSrcs((prev) => {
+        const next = new Set(prev);
+        next.add(badUrl);
+        return next;
+      });
+    };
 
     // Physical 1:1 pixel sizing accounting for devicePixelRatio
     const dpr = typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
@@ -1243,6 +1312,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
                     referrerPolicy="no-referrer"
                     decoding="async"
                     draggable={false}
+                    onError={() => handlePreviewImgError(originalSrc)}
                     style={getImageStyle({
                       cropTransform: shouldApplyXmpCrop ? cropAlignment.transform : undefined,
                     })}
@@ -1315,6 +1385,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
                       setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
                     }
                   }}
+                  onError={() => handlePreviewImgError(activeEdited ? editedSrc : originalSrc)}
                   style={getImageStyle({
                     filter: activeEdited && shouldApplyXmpFilter ? photo.xmpCssFilter : undefined,
                     cropTransform: activeEdited && shouldApplyXmpCrop ? cropAlignment.transform : undefined,
@@ -1324,8 +1395,30 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
               </div>
             )
           ) : (
-            <div className="absolute inset-0 flex items-center justify-center font-mono text-xs text-neutral-400">
-              Extracting full-resolution embedded JPEG preview from {photo.displayFilename}...
+            <div className="absolute inset-0 flex flex-col items-center justify-center gap-3 px-6 text-center">
+              {previewError || (!isDecodingTrueFullRes && failedSrcs.size > 0) ? (
+                <>
+                  <p className="font-mono text-xs text-neutral-300 max-w-md">
+                    {previewError || `Preview could not be decoded for ${photo.displayFilename}.`}
+                  </p>
+                  <button
+                    type="button"
+                    data-testid="loupe-retry-preview-btn"
+                    onClick={() => {
+                      setFailedSrcs(new Set());
+                      setPreviewError(null);
+                      setPreviewRetryNonce((n) => n + 1);
+                    }}
+                    className="px-3 py-1.5 rounded-md border border-[var(--st-border)] bg-[var(--st-bg-panel)] text-xs font-medium text-[var(--st-text)] hover:border-[var(--st-accent)] cursor-pointer transition-colors"
+                  >
+                    Retry Preview
+                  </button>
+                </>
+              ) : (
+                <div className="font-mono text-xs text-neutral-400">
+                  Extracting preview from {photo.displayFilename}...
+                </div>
+              )}
             </div>
           )}
 

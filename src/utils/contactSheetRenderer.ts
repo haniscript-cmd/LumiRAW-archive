@@ -683,6 +683,7 @@ export async function renderContactSheetToCanvas(
   // Reusable small scratch canvas for sampling real underlying pixels behind frosted filename pills
   let blurScratchCanvas: HTMLCanvasElement | null = null;
   let blurScratchCtx: CanvasRenderingContext2D | null = null;
+  const occupiedCellRects: Array<{ cx: number; cy: number; cellW: number; cellH: number }> = [];
 
   // Render Each Cell Edge-to-Edge (Zero outer margins, full canvas utilization)
   for (const rect of cellRects) {
@@ -707,6 +708,7 @@ export async function renderContactSheetToCanvas(
       continue;
     }
 
+    occupiedCellRects.push({ cx, cy, cellW, cellH });
     ctx.fillStyle = '#0E1015';
     ctx.fillRect(cx, cy, cellW, cellH);
 
@@ -868,7 +870,7 @@ export async function renderContactSheetToCanvas(
 
   // Render optional sheet-wide Watermark overlay (auto-scaled proportionally to canvas resolution)
   if (watermark && watermark.enabled && watermark.text.trim().length > 0) {
-    drawWatermarkOverlay(ctx, width, height, watermark);
+    drawWatermarkOverlay(ctx, width, height, watermark, occupiedCellRects);
   }
 }
 
@@ -899,17 +901,24 @@ export function computeWatermarkLayout(
 ): ComputedWatermarkLayout {
   const minEdge = Math.max(120, Math.min(width, height));
   const sizeScale = Math.max(0.5, Math.min(2.0, Number(config.sizeScale) || 1));
-  const baseFactor = config.position === 'tiled' ? 0.042 : config.position === 'center' ? 0.072 : 0.036;
+  const baseFactor =
+    config.position === 'tiled'
+      ? 0.042
+      : config.position === 'center'
+        ? 0.072
+        : config.position === 'per-cell-center'
+          ? 0.085
+          : 0.036;
   const fontSize = Math.max(10, Math.round(minEdge * baseFactor * sizeScale));
   const strokeWidth = Math.max(1.5, Number((fontSize * 0.14).toFixed(2)));
   const alpha = Math.max(0.05, Math.min(1, (Number(config.opacity) || 35) / 100));
   const marginX = Math.round(minEdge * 0.042);
   const marginY = Math.round(minEdge * 0.038);
 
-  const rawFamily = (config.fontFamily || 'Playfair Display')
+  const rawFamily = (config.fontFamily || 'Plus Jakarta Sans')
     .replace(/["'`;\\<>]/g, '')
     .trim();
-  const safeFamily = rawFamily || 'Playfair Display';
+  const safeFamily = rawFamily || 'Plus Jakarta Sans';
   const fontString = `600 ${fontSize}px "${safeFamily}", "Plus Jakarta Sans", Georgia, sans-serif`;
 
   let anchorX = width / 2;
@@ -921,11 +930,6 @@ export function computeWatermarkLayout(
     anchorX = width - marginX;
     anchorY = height - marginY;
     textAlign = 'right';
-    textBaseline = 'bottom';
-  } else if (config.position === 'bottom-left') {
-    anchorX = marginX;
-    anchorY = height - marginY;
-    textAlign = 'left';
     textBaseline = 'bottom';
   }
 
@@ -949,7 +953,8 @@ export function drawWatermarkOverlay(
   ctx: CanvasRenderingContext2D,
   width: number,
   height: number,
-  config: ContactSheetWatermarkConfig
+  config: ContactSheetWatermarkConfig,
+  cellRects?: Array<{ cx: number; cy: number; cellW: number; cellH: number }>
 ): void {
   const text = config.text.trim();
   if (!text) return;
@@ -967,15 +972,20 @@ export function drawWatermarkOverlay(
   ctx.strokeStyle = 'rgba(0, 0, 0, 0.88)';
   ctx.fillStyle = '#FFFFFF';
 
-  const drawStamp = (x: number, y: number, maxWidth?: number) => {
+  const drawStamp = (
+    x: number,
+    y: number,
+    maxWidth?: number,
+    fontSizeOverride = layout.fontSize
+  ) => {
     if (config.outline) {
       ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
-      ctx.shadowBlur = Math.max(2, Math.round(layout.fontSize * 0.16));
+      ctx.shadowBlur = Math.max(2, Math.round(fontSizeOverride * 0.16));
       ctx.strokeText(text, x, y, maxWidth);
       ctx.shadowBlur = 0;
     } else {
       ctx.shadowColor = 'rgba(0, 0, 0, 0.35)';
-      ctx.shadowBlur = Math.max(1.5, Math.round(layout.fontSize * 0.12));
+      ctx.shadowBlur = Math.max(1.5, Math.round(fontSizeOverride * 0.12));
     }
     ctx.fillText(text, x, y, maxWidth);
     ctx.shadowBlur = 0;
@@ -995,6 +1005,30 @@ export function drawWatermarkOverlay(
         drawStamp(x, y);
       }
       rowIdx++;
+    }
+  } else if (config.position === 'per-cell-center' && cellRects && cellRects.length > 0) {
+    const safeFamily =
+      (config.fontFamily || 'Plus Jakarta Sans').replace(/["'`;\\<>]/g, '').trim() ||
+      'Plus Jakarta Sans';
+    const sizeScale = Math.max(0.5, Math.min(2.0, Number(config.sizeScale) || 1));
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const cell of cellRects) {
+      const cellMin = Math.max(40, Math.min(cell.cellW, cell.cellH));
+      const cellFontSize = Math.max(10, Math.round(cellMin * 0.095 * sizeScale));
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(cell.cx, cell.cy, cell.cellW, cell.cellH);
+      ctx.clip();
+      ctx.font = `600 ${cellFontSize}px "${safeFamily}", "Plus Jakarta Sans", Georgia, sans-serif`;
+      ctx.lineWidth = Math.max(1.2, Number((cellFontSize * 0.14).toFixed(2)));
+      drawStamp(
+        cell.cx + cell.cellW / 2,
+        cell.cy + cell.cellH / 2,
+        Math.max(40, cell.cellW * 0.86),
+        cellFontSize
+      );
+      ctx.restore();
     }
   } else {
     const maxW = Math.max(60, width - layout.marginX * 2);

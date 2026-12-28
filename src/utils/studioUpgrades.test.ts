@@ -7,7 +7,10 @@ import {
   sanitizeCompareDisplayMode,
 } from './exifAndRating';
 import { BoundedFullResCache, isEmbeddedPreviewFullRes } from './rawPreviewCache';
-import { ContactSheetWatermarkConfig } from '../types/studio';
+import { ContactSheetWatermarkConfig, PhotoAsset } from '../types/studio';
+import { pairFilesIntoAssets } from './cullingLogic';
+import { deduplicatePhotos, mergeIncomingSourcePhotos } from './projectSources';
+import { DEBUG_LOG_MAX_ENTRIES, createLogRingBuffer } from './debugLogger';
 
 test('computeWatermarkLayout scales proportionally across 1080p, 4K, and 8K', () => {
   const cfg: ContactSheetWatermarkConfig = {
@@ -28,6 +31,22 @@ test('computeWatermarkLayout scales proportionally across 1080p, 4K, and 8K', ()
   assert.equal(l1080.textAlign, 'right');
   assert.equal(l1080.textBaseline, 'bottom');
   assert.equal(l1080.alpha, 0.45);
+});
+
+test('computeWatermarkLayout defaults to Plus Jakarta Sans and supports per-cell-center', () => {
+  const cfg: ContactSheetWatermarkConfig = {
+    enabled: true,
+    text: 'PROOF',
+    outline: true,
+    fontFamily: '',
+    opacity: 35,
+    position: 'per-cell-center',
+    sizeScale: 1.0,
+  };
+  const layout = computeWatermarkLayout(1920, 1080, cfg);
+  assert.ok(layout.fontString.includes('"Plus Jakarta Sans"'));
+  assert.equal(layout.textAlign, 'center');
+  assert.equal(layout.textBaseline, 'middle');
 });
 
 test('sanitizeCompareDisplayMode restricts Overlay strictly to 2-photo mode', () => {
@@ -106,3 +125,62 @@ test('BoundedFullResCache enforces LRU cap and invokes onEvict on eviction & cle
   assert.equal(cache.size, 0);
   assert.equal(evicted.length, 4);
 });
+
+test('pairFilesIntoAssets deduplicates identical paths and generates globally unique IDs', () => {
+  const batchA = pairFilesIntoAssets([
+    { name: 'DSC_0662.NEF', size: 25000000, lastModified: 1000, diskPath: 'D:\\Shoot\\DSC_0662.NEF' },
+    { name: 'DSC_0662.NEF', size: 25000000, lastModified: 1000, diskPath: 'd:/shoot/DSC_0662.NEF' },
+    { name: 'DSC_0663.NEF', size: 26000000, lastModified: 2000, diskPath: 'D:\\Shoot\\DSC_0663.NEF' },
+  ]);
+  assert.equal(batchA.length, 2);
+
+  const batchB = pairFilesIntoAssets([
+    { name: 'DSC_0662.NEF', size: 25000000, lastModified: 1000, diskPath: 'D:\\Shoot2\\DSC_0662.NEF' },
+  ]);
+  assert.equal(batchB.length, 1);
+  assert.notEqual(batchA[0].id, batchB[0].id);
+
+  // Cross-source merge skips exact same normalized diskPath
+  const mergedDup = mergeIncomingSourcePhotos(
+    batchA as PhotoAsset[],
+    [
+      {
+        ...batchA[0],
+        id: 'dup_other_id',
+        filePath: 'd:/shoot/DSC_0662.NEF',
+      },
+    ],
+    'src_second',
+    'Second Source'
+  );
+  assert.equal(mergedDup.skippedDuplicates, 1);
+  assert.equal(mergedDup.addedAssets.length, 0);
+
+  // deduplicatePhotos collapses duplicate IDs and normalized disk paths
+  const deduped = deduplicatePhotos([
+    batchA[0],
+    { ...batchA[0] },
+    { ...batchA[1], id: 'other_id', filePath: 'd:/shoot/DSC_0663.NEF' },
+    batchB[0],
+  ]);
+  assert.equal(deduped.photos.length, 3);
+  assert.equal(deduped.removedCount, 1);
+});
+
+test('createLogRingBuffer enforces bounded cap of 800 entries and evicts oldest', () => {
+  const buf = createLogRingBuffer(DEBUG_LOG_MAX_ENTRIES);
+  for (let i = 0; i < DEBUG_LOG_MAX_ENTRIES + 25; i++) {
+    buf.push({
+      ts: 1000 + i,
+      source: i % 2 === 0 ? 'MAIN' : 'RENDERER',
+      level: 'info',
+      category: 'preview',
+      message: `entry-${i}`,
+    });
+  }
+  assert.equal(buf.size(), DEBUG_LOG_MAX_ENTRIES);
+  const all = buf.getAll();
+  assert.equal(all[0].message, 'entry-25');
+  assert.equal(all[all.length - 1].message, `entry-${DEBUG_LOG_MAX_ENTRIES + 24}`);
+});
+

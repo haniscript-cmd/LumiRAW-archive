@@ -6,6 +6,7 @@ export interface LumiNativeWindowApi {
   isFullscreen: () => Promise<boolean>;
   close: () => Promise<boolean>;
   confirmClose: () => Promise<boolean>;
+  forceClose: () => Promise<boolean>;
   onMaximizedChanged: (callback: (isMaximized: boolean) => void) => () => void;
   onFullscreenChanged: (callback: (isFullscreen: boolean) => void) => () => void;
   onCloseRequested: (callback: () => void) => () => void;
@@ -62,6 +63,25 @@ export interface LumiNativeEditorsApi {
   }) => Promise<{ ok: boolean; fallback?: boolean; error?: string }>;
 }
 
+export interface LumiNativeLogEntry {
+  id?: number;
+  ts: number;
+  source: 'MAIN' | 'RENDERER';
+  level: 'debug' | 'info' | 'warn' | 'error';
+  category: 'import' | 'preview' | 'raw' | 'window' | 'drag' | 'clipboard' | 'error' | 'app';
+  message: string;
+  detail?: string;
+}
+
+export interface LumiNativeLogsApi {
+  append: (entry: LumiNativeLogEntry) => void;
+  getAll: () => Promise<LumiNativeLogEntry[]>;
+  clear: () => Promise<boolean>;
+  openFolder: () => Promise<boolean>;
+  exportToFile: (content: string) => Promise<{ ok: boolean; path?: string; canceled?: boolean }>;
+  onEntry: (callback: (entry: LumiNativeLogEntry) => void) => () => void;
+}
+
 export interface LumiNativeBridge {
   isElectron: true;
   platform: string;
@@ -73,9 +93,10 @@ export interface LumiNativeBridge {
     startNativeDrag: (filePaths: string[]) => void;
   };
   clipboard: {
-    copyFiles: (filePaths: string[]) => Promise<{ ok: boolean; count: number }>;
+    copyFiles: (filePaths: string[]) => Promise<{ ok: boolean; count: number; error?: string }>;
   };
   editors: LumiNativeEditorsApi;
+  logs?: LumiNativeLogsApi;
 }
 
 declare global {
@@ -136,6 +157,21 @@ export function resolvePhotoDiskPath(
   if (prefer === 'jpg') return jpg || main || raw;
   if (prefer === 'raw') return raw || main || jpg;
   return main || raw || jpg;
+}
+
+const LOCAL_RASTER_EXT_RE = /\.(jpe?g|png|webp|gif|bmp|tiff?)$/i;
+
+export function buildLumiMediaUrl(diskPath: string | undefined | null): string {
+  if (!diskPath || typeof diskPath !== 'string') return '';
+  const trimmed = diskPath.trim();
+  if (!trimmed || !isElectronEnvironment()) return '';
+  if (!LOCAL_RASTER_EXT_RE.test(trimmed)) return '';
+  return `lumi-media://local/media?path=${encodeURIComponent(trimmed)}`;
+}
+
+export function isLocalRasterPath(diskPath: string | undefined | null): boolean {
+  if (!diskPath || typeof diskPath !== 'string') return false;
+  return LOCAL_RASTER_EXT_RE.test(diskPath.trim());
 }
 
 export function tryStartElectronNativeDrag(filePaths: string[]): boolean {

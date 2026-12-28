@@ -269,12 +269,44 @@ export interface RawFileEntry {
   diskPath?: string;
 }
 
+let globalAssetSeq = 1;
+
+export function normalizeDiskPathForDedup(rawPath: string | undefined | null): string {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  return rawPath
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\/+/g, '/')
+    .toLowerCase();
+}
+
+export function normalizePhotoDedupKey(photo: {
+  filePath?: string;
+  nefPath?: string;
+  jpgPath?: string;
+  displayFilename: string;
+  fileSize: number;
+  lastModified?: number;
+}): string {
+  const disk = normalizeDiskPathForDedup(photo.filePath || photo.nefPath || photo.jpgPath);
+  if (disk) return `path:${disk}`;
+  const mod = typeof photo.lastModified === 'number' && Number.isFinite(photo.lastModified) ? photo.lastModified : 0;
+  return `sig:${photo.displayFilename.trim().toLowerCase()}::${photo.fileSize || 0}::${mod}`;
+}
+
+function makeUniqueAssetId(baseKey: string): string {
+  const cleanKey = baseKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'photo';
+  const rand = Math.random().toString(36).slice(2, 7);
+  return `asset_${cleanKey}_${Date.now().toString(36)}_${globalAssetSeq++}_${rand}`;
+}
+
 /**
  * Pairs any Camera RAW file (.CR3, .CR2, .ARW, .NEF, .RAF, .DNG, .ORF, .RW2, .PEF, etc.)
  * and .JPG/.JPEG/.PNG/.WEBP files that share the same basename into a single unified PhotoAsset,
- * or creates standalone RAW or JPG PhotoAssets.
+ * or creates standalone RAW or JPG PhotoAssets. Strictly deduplicates identical entries.
  */
 export function pairFilesIntoAssets(entries: RawFileEntry[]): PhotoAsset[] {
+  const seenEntryKeys = new Set<string>();
   const groups = new Map<
     string,
     {
@@ -296,6 +328,13 @@ export function pairFilesIntoAssets(entries: RawFileEntry[]): PhotoAsset[] {
     const isStd = isStandardImageExtension(ext);
     if (!isRaw && !isStd) continue;
 
+    const entryDisk = normalizeDiskPathForDedup(entry.diskPath || getFileDiskPath(entry.file));
+    const entryDedupKey = entryDisk
+      ? `path:${entryDisk}`
+      : `sig:${entry.name.toLowerCase()}::${entry.size || 0}::${entry.lastModified || 0}`;
+    if (seenEntryKeys.has(entryDedupKey)) continue;
+    seenEntryKeys.add(entryDedupKey);
+
     let group = groups.get(key);
     if (!group) {
       group = { basename: base };
@@ -312,7 +351,6 @@ export function pairFilesIntoAssets(entries: RawFileEntry[]): PhotoAsset[] {
   }
 
   const assets: PhotoAsset[] = [];
-  let idx = 0;
   const sortedKeys = Array.from(groups.keys()).sort((a, b) =>
     a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' })
   );
@@ -330,7 +368,7 @@ export function pairFilesIntoAssets(entries: RawFileEntry[]): PhotoAsset[] {
     const filePath = nefPath || jpgPath || undefined;
 
     assets.push({
-      id: `asset_${key}_${idx++}`,
+      id: makeUniqueAssetId(key),
       basename: group.basename,
       displayFilename: group.nef ? group.nef.name : group.jpg!.name,
       nefFilename: group.nef?.name,

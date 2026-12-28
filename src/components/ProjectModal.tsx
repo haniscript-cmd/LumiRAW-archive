@@ -46,6 +46,7 @@ export interface ProjectModalValues {
   description: string;
   color: string;
   icon: string;
+  sourceDir: string;
   saveDir: string;
 }
 
@@ -85,7 +86,9 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
   const [description, setDescription] = useState('');
   const [color, setColor] = useState<string>(CATEGORY_COLOR_PALETTE[0]);
   const [icon, setIcon] = useState<string>('camera');
+  const [sourceDir, setSourceDir] = useState('');
   const [saveDir, setSaveDir] = useState('');
+  const [saveDirEditedManually, setSaveDirEditedManually] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -95,13 +98,17 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
       setDescription(project.description || '');
       setColor(project.color || CATEGORY_COLOR_PALETTE[0]);
       setIcon(project.icon || 'folder');
+      setSourceDir('');
       setSaveDir(project.saveDir || '');
+      setSaveDirEditedManually(Boolean(project.saveDir));
     } else {
       setName(defaultName);
       setDescription('');
       setColor(CATEGORY_COLOR_PALETTE[0]);
       setIcon('camera');
+      setSourceDir('');
       setSaveDir('');
+      setSaveDirEditedManually(false);
     }
   }, [open, mode, project, defaultName]);
 
@@ -110,11 +117,16 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
   const isElectron = Boolean(getLumiNative());
   const sources: ProjectSource[] = project?.sources || [];
 
-  const handleBrowseSaveDir = async () => {
+  const handleBrowseSourceDir = async () => {
     const native = getLumiNative();
     if (native) {
-      const picked = await native.fs.pickDirectory(saveDir || undefined);
-      if (picked) setSaveDir(picked);
+      const picked = await native.fs.pickDirectory(sourceDir || saveDir || undefined);
+      if (picked) {
+        setSourceDir(picked);
+        if (!saveDirEditedManually) {
+          setSaveDir(picked);
+        }
+      }
       return;
     }
     const picker = (window as unknown as { showDirectoryPicker?: () => Promise<{ name: string }> })
@@ -122,7 +134,37 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
     if (typeof picker === 'function') {
       try {
         const handle = await picker();
-        if (handle?.name) setSaveDir(handle.name);
+        if (handle?.name) {
+          setSourceDir(handle.name);
+          if (!saveDirEditedManually) {
+            setSaveDir(handle.name);
+          }
+        }
+      } catch {
+        // Cancelled
+      }
+    }
+  };
+
+  const handleBrowseSaveDir = async () => {
+    const native = getLumiNative();
+    if (native) {
+      const picked = await native.fs.pickDirectory(saveDir || sourceDir || undefined);
+      if (picked) {
+        setSaveDir(picked);
+        setSaveDirEditedManually(true);
+      }
+      return;
+    }
+    const picker = (window as unknown as { showDirectoryPicker?: () => Promise<{ name: string }> })
+      .showDirectoryPicker;
+    if (typeof picker === 'function') {
+      try {
+        const handle = await picker();
+        if (handle?.name) {
+          setSaveDir(handle.name);
+          setSaveDirEditedManually(true);
+        }
       } catch {
         // Cancelled
       }
@@ -133,12 +175,15 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
     e.preventDefault();
     const trimmed = name.trim();
     if (!trimmed) return;
+    const trimmedSource = sourceDir.trim();
+    const trimmedSave = saveDir.trim() || trimmedSource;
     onSubmit({
       name: trimmed,
       description: description.trim(),
       color,
       icon,
-      saveDir: saveDir.trim(),
+      sourceDir: trimmedSource,
+      saveDir: trimmedSave,
     });
     onClose();
   };
@@ -349,16 +394,57 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                   </div>
                 </div>
 
+                {mode === 'new' && (
+                  <div className="space-y-1.5">
+                    <label className="block text-[11px] font-medium text-neutral-300">
+                      Source Folder <span className="text-neutral-500 font-normal">(auto-imports photos)</span>
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="text"
+                        data-testid="project-modal-source-dir-input"
+                        value={sourceDir}
+                        onChange={(e) => {
+                          const next = e.target.value;
+                          setSourceDir(next);
+                          if (!saveDirEditedManually) setSaveDir(next);
+                        }}
+                        placeholder={
+                          isElectron
+                            ? 'Select photo folder to scan & import...'
+                            : 'Optional source folder label'
+                        }
+                        className="flex-1 h-9 px-3 rounded-lg bg-[#0F1012] border border-neutral-800 text-xs font-mono text-neutral-200 placeholder-neutral-500 focus:outline-none focus:border-[var(--st-accent)]"
+                      />
+                      <button
+                        type="button"
+                        data-testid="project-modal-browse-source-btn"
+                        onClick={handleBrowseSourceDir}
+                        className="h-9 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-700 border border-neutral-700/80 text-xs font-medium text-neutral-200 flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
+                      >
+                        <FolderOpen className="w-3.5 h-3.5" />
+                        <span>Browse</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 <div className="space-y-1.5">
                   <label className="block text-[11px] font-medium text-neutral-300">
-                    Project / Save Directory
+                    Project Save Location{' '}
+                    {mode === 'new' && !saveDirEditedManually && sourceDir && (
+                      <span className="text-neutral-500 font-normal">(defaults to Source Folder)</span>
+                    )}
                   </label>
                   <div className="flex items-center gap-2">
                     <input
                       type="text"
-                      data-testid="project-modal-dir-input"
+                      data-testid="project-modal-save-dir-input"
                       value={saveDir}
-                      onChange={(e) => setSaveDir(e.target.value)}
+                      onChange={(e) => {
+                        setSaveDir(e.target.value);
+                        setSaveDirEditedManually(true);
+                      }}
                       placeholder={
                         isElectron
                           ? 'Choose folder for .lumiraw project file...'
@@ -368,6 +454,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                     />
                     <button
                       type="button"
+                      data-testid="project-modal-browse-save-btn"
                       onClick={handleBrowseSaveDir}
                       className="h-9 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-700 border border-neutral-700/80 text-xs font-medium text-neutral-200 flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
                     >

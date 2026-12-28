@@ -5,8 +5,15 @@ import {
   readRawSensorDimensions,
 } from './nefExtractor';
 import { decodeFullRawSensorToBlob } from './rawConverter';
+import { buildLumiMediaUrl, getLumiNative } from './nativeBridge';
+import { logDebug, logError, logInfo, logWarn } from './debugLogger';
 
-export type FullResPreviewSource = 'embedded-full' | 'paired-jpeg' | 'libraw-wasm' | 'direct-image';
+export type FullResPreviewSource =
+  | 'embedded-full'
+  | 'paired-jpeg'
+  | 'libraw-wasm'
+  | 'direct-image'
+  | 'lumi-media';
 
 export interface FullResPreviewEntry {
   photoId: string;
@@ -16,6 +23,27 @@ export interface FullResPreviewEntry {
   width: number;
   height: number;
   source: FullResPreviewSource;
+}
+
+const PREVIEW_RESOLVE_TIMEOUT_MS = 12000;
+const LIBRAW_DECODE_TIMEOUT_MS = 15000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`Timeout after ${ms}ms during ${label}`));
+    }, ms);
+    promise.then(
+      (val) => {
+        clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
 }
 
 /**
@@ -101,7 +129,7 @@ export class BoundedFullResCache<T> {
   }
 }
 
-const DEFAULT_CACHE_LIMIT = 6;
+const DEFAULT_CACHE_LIMIT = 8;
 
 function disposeEntry(entry: FullResPreviewEntry): void {
   try {
@@ -116,6 +144,10 @@ function disposeEntry(entry: FullResPreviewEntry): void {
       // Ignore already-revoked URL
     }
   }
+  logDebug('preview', `LRU evicted full-res preview for ${entry.photoId}`, {
+    source: entry.source,
+    ownedUrl: entry.ownsObjectUrl,
+  });
 }
 
 const fullResCache = new BoundedFullResCache<FullResPreviewEntry>(
@@ -125,7 +157,7 @@ const fullResCache = new BoundedFullResCache<FullResPreviewEntry>(
 const pendingResolutions = new Map<string, Promise<FullResPreviewEntry | null>>();
 
 function cacheKeyForPhoto(photo: PhotoAsset): string {
-  return `${photo.id}|${photo.fileSize}|${photo.lastModified}|${photo.fullResUrl || ''}`;
+  return `${photo.id}|${photo.fileSize}|${photo.lastModified}|${photo.filePath || ''}|${photo.fullResUrl || ''}`;
 }
 
 export function getCachedTrueFullResPreview(photo: PhotoAsset): FullResPreviewEntry | null {
@@ -150,11 +182,29 @@ async function createBitmapFromBlobSafe(blob: Blob): Promise<ImageBitmap | null>
   }
 }
 
+async function readDiskBytesViaElectron(diskPath: string | undefined): Promise<Uint8Array | null> {
+  if (!diskPath) return null;
+  const native = getLumiNative();
+  if (!native) return null;
+  try {
+    const ab = await withTimeout(
+      native.fs.readFile(diskPath),
+      PREVIEW_RESOLVE_TIMEOUT_MS,
+      `fs.readFile(${diskPath})`
+    );
+    return new Uint8Array(ab);
+  } catch (err) {
+    logWarn('raw', `Electron fs.readFile failed for ${diskPath}`, err);
+    return null;
+  }
+}
+
 /**
  * Resolves a true 100% native-resolution preview for Loupe, Fullscreen, Compare, and Hold Z.
- * - For RAW files: extracts the largest full-sensor embedded JPEG with zero downscaling caps;
- *   if smaller than sensor dimensions (or missing), falls back to full-res `libraw-wasm` decoding.
- * - Uses a bounded LRU cache (6 decoded bitmaps) that immediately closes/revokes evicted entries.
+ * - For JPEG/raster files in Electron: prefers safe `lumi-media://` protocol when diskPath exists.
+ * - For RAW files: reads bytes from `nefFile` -> `nefHandle` -> Electron `fs.readFile(diskPath)`;
+ *   extracts largest full-sensor embedded JPEG, or falls back to `libraw-wasm` with timeouts.
+ * - Never revokes thumbnail URLs owned outside this cache.
  */
 export async function resolveTrueFullResPreview(
   photo: PhotoAsset
@@ -167,13 +217,31 @@ export async function resolveTrueFullResPreview(
   if (pending) return pending;
 
   const job = (async (): Promise<FullResPreviewEntry | null> => {
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const finishLog = (source: FullResPreviewSource, width: number, height: number) => {
+      const elapsed = Math.round(
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt
+      );
+      logInfo('preview', `Resolved ${photo.displayFilename} via ${source} (${elapsed}ms)`, {
+        photoId: photo.id,
+        width,
+        height,
+      });
+    };
+
     try {
-      // 1) Pure JPEG / sample photo — return existing full image with zero downscaling
+      // 1) Pure JPEG / sample photo — prefer lumi-media:// in Electron, otherwise direct URL
       const isRawFormat =
         photo.format === 'RAW' || photo.format === 'NEF' || photo.format === 'RAW+JPG';
       if (!isRawFormat || photo.isSample) {
-        const directUrl = photo.fullResUrl || photo.thumbnailUrl;
-        if (!directUrl) return null;
+        const mediaUrl = !photo.isSample ? buildLumiMediaUrl(photo.jpgPath || photo.filePath) : '';
+        const directUrl = photo.fullResUrl || mediaUrl || photo.thumbnailUrl;
+        if (!directUrl) {
+          logWarn('preview', `No direct preview URL available for ${photo.displayFilename}`);
+          return null;
+        }
+        const source: FullResPreviewSource =
+          !photo.fullResUrl && mediaUrl ? 'lumi-media' : 'direct-image';
         const entry: FullResPreviewEntry = {
           photoId: photo.id,
           objectUrl: directUrl,
@@ -181,41 +249,64 @@ export async function resolveTrueFullResPreview(
           bitmap: null,
           width: 0,
           height: 0,
-          source: 'direct-image',
+          source,
         };
         fullResCache.set(key, entry);
+        finishLog(source, 0, 0);
         return entry;
       }
 
-      // 2) Resolve paired camera JPEG file if RAW+JPG
+      // 2) Resolve paired camera JPEG (Blob or lumi-media:// URL in Electron)
+      const pairedDiskPath = photo.jpgPath || '';
+      const pairedMediaUrl = buildLumiMediaUrl(pairedDiskPath);
       let pairedJpegBlob: Blob | null = photo.jpgFile || null;
       if (!pairedJpegBlob && photo.jpgHandle && typeof photo.jpgHandle.getFile === 'function') {
         try {
-          pairedJpegBlob = await photo.jpgHandle.getFile();
+          pairedJpegBlob = await withTimeout(
+            photo.jpgHandle.getFile(),
+            PREVIEW_RESOLVE_TIMEOUT_MS,
+            `jpgHandle.getFile(${photo.displayFilename})`
+          );
         } catch {
           pairedJpegBlob = null;
         }
       }
 
-      // 3) Resolve RAW source file (nefFile or nefHandle)
+      // 3) Resolve RAW bytes (nefFile -> nefHandle -> Electron fs.readFile)
+      let rawBytes: Uint8Array | null = null;
       let rawFile: File | null = photo.nefFile || null;
       if (!rawFile && photo.nefHandle && typeof photo.nefHandle.getFile === 'function') {
         try {
-          rawFile = await photo.nefHandle.getFile();
+          rawFile = await withTimeout(
+            photo.nefHandle.getFile(),
+            PREVIEW_RESOLVE_TIMEOUT_MS,
+            `nefHandle.getFile(${photo.displayFilename})`
+          );
         } catch {
           rawFile = null;
         }
       }
 
-      // If we have a RAW file, inspect its sensor dimensions & largest embedded JPEG
       if (rawFile && rawFile.size > 0) {
-        const buffer = await rawFile.arrayBuffer();
-        const bytes = new Uint8Array(buffer);
-        const sensorDims = readRawSensorDimensions(bytes);
-        const extracted = extractLargestJpegFromBuffer(bytes);
+        const buffer = await withTimeout(
+          rawFile.arrayBuffer(),
+          PREVIEW_RESOLVE_TIMEOUT_MS,
+          `rawFile.arrayBuffer(${photo.displayFilename})`
+        );
+        rawBytes = new Uint8Array(buffer);
+      } else {
+        const rawDiskPath = photo.nefPath || photo.filePath;
+        if (rawDiskPath) {
+          rawBytes = await readDiskBytesViaElectron(rawDiskPath);
+        }
+      }
+
+      if (rawBytes && rawBytes.byteLength > 0) {
+        const sensorDims = readRawSensorDimensions(rawBytes);
+        const extracted = extractLargestJpegFromBuffer(rawBytes);
         const embDims = extracted ? readJpegDimensions(extracted.jpegBytes) : null;
 
-        // If the embedded JPEG is genuinely full sensor resolution, decode zero-compression directly
+        // Fast path: full-resolution embedded JPEG
         if (
           extracted &&
           embDims &&
@@ -241,10 +332,11 @@ export async function resolveTrueFullResPreview(
             source: 'embedded-full',
           };
           fullResCache.set(key, entry);
+          finishLog('embedded-full', entry.width, entry.height);
           return entry;
         }
 
-        // If RAW+JPG has a full-resolution paired camera JPEG, check if it beats the embedded preview
+        // Next: paired full-res camera JPEG
         if (pairedJpegBlob && pairedJpegBlob.size > 0) {
           const bmp = await createBitmapFromBlobSafe(pairedJpegBlob);
           if (
@@ -267,14 +359,33 @@ export async function resolveTrueFullResPreview(
               source: 'paired-jpeg',
             };
             fullResCache.set(key, entry);
+            finishLog('paired-jpeg', entry.width, entry.height);
             return entry;
           }
           bmp?.close();
+        } else if (pairedMediaUrl) {
+          const entry: FullResPreviewEntry = {
+            photoId: photo.id,
+            objectUrl: pairedMediaUrl,
+            ownsObjectUrl: false,
+            bitmap: null,
+            width: 0,
+            height: 0,
+            source: 'lumi-media',
+          };
+          fullResCache.set(key, entry);
+          finishLog('lumi-media', 0, 0);
+          return entry;
         }
 
-        // Seamless fallback: full-resolution LibRaw WASM sensor decode (zero downscaling!)
+        // Fallback: full-resolution LibRaw WASM decode with strict timeout
         try {
-          const decoded = await decodeFullRawSensorToBlob(bytes, 3, 0.98);
+          logDebug('raw', `Attempting libraw-wasm full decode for ${photo.displayFilename}`);
+          const decoded = await withTimeout(
+            decodeFullRawSensorToBlob(rawBytes, 3, 0.98),
+            LIBRAW_DECODE_TIMEOUT_MS,
+            `libraw-wasm(${photo.displayFilename})`
+          );
           const bitmap = await createBitmapFromBlobSafe(decoded.blob);
           const objectUrl = URL.createObjectURL(decoded.blob);
           const entry: FullResPreviewEntry = {
@@ -287,9 +398,11 @@ export async function resolveTrueFullResPreview(
             source: 'libraw-wasm',
           };
           fullResCache.set(key, entry);
+          finishLog('libraw-wasm', entry.width, entry.height);
           return entry;
-        } catch {
-          // If LibRaw WASM cannot decode this exotic variant, still return the largest embedded JPEG if found
+        } catch (wasmErr) {
+          logWarn('raw', `libraw-wasm failed for ${photo.displayFilename}`, wasmErr);
+          // Return largest embedded JPEG even if smaller than sensor
           if (extracted) {
             const copy = new Uint8Array(extracted.jpegBytes.byteLength);
             copy.set(extracted.jpegBytes);
@@ -306,13 +419,28 @@ export async function resolveTrueFullResPreview(
               source: 'embedded-full',
             };
             fullResCache.set(key, entry);
+            finishLog('embedded-full', entry.width, entry.height);
             return entry;
           }
         }
       }
 
-      // 4) Fallback when RAW file handle isn't attached (e.g. hydrated from IndexedDB):
-      // decode paired JPEG or existing fullBlob directly without downscaling caps.
+      // 4) Fallbacks when RAW bytes weren't available
+      if (pairedMediaUrl) {
+        const entry: FullResPreviewEntry = {
+          photoId: photo.id,
+          objectUrl: pairedMediaUrl,
+          ownsObjectUrl: false,
+          bitmap: null,
+          width: 0,
+          height: 0,
+          source: 'lumi-media',
+        };
+        fullResCache.set(key, entry);
+        finishLog('lumi-media', 0, 0);
+        return entry;
+      }
+
       const fallbackBlob = pairedJpegBlob || photo.fullBlob;
       if (fallbackBlob && fallbackBlob.size > 0) {
         const bitmap = await createBitmapFromBlobSafe(fallbackBlob);
@@ -327,11 +455,19 @@ export async function resolveTrueFullResPreview(
           source: pairedJpegBlob ? 'paired-jpeg' : 'embedded-full',
         };
         fullResCache.set(key, entry);
+        finishLog(entry.source, entry.width, entry.height);
         return entry;
       }
 
+      logWarn('preview', `No preview source resolved for ${photo.displayFilename}`, {
+        photoId: photo.id,
+        hasNefFile: Boolean(photo.nefFile),
+        hasJpgFile: Boolean(photo.jpgFile),
+        filePath: photo.filePath,
+      });
       return null;
-    } catch {
+    } catch (err) {
+      logError('preview', `Preview resolution failed for ${photo.displayFilename}`, err);
       return null;
     } finally {
       pendingResolutions.delete(key);

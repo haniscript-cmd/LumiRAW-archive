@@ -311,6 +311,7 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
               <button
                 key={cat.id}
                 type="button"
+                data-drop-tag-id={cat.id}
                 onClick={() => onAssignCategoryToCurrentSelection(cat.id)}
                 onDragOver={(e) => {
                   if (hasPhotoDragPayload(e.dataTransfer)) {
@@ -353,6 +354,7 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
         <div className="flex flex-col items-center gap-2">
           <button
             type="button"
+            data-drop-nav-id="sheet"
             onClick={onOpenContactSheetModal}
             onDragOver={(e) => {
               if (hasPhotoDragPayload(e.dataTransfer)) {
@@ -525,6 +527,7 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
                   <button
                     key={`qv_${cat.id}`}
                     type="button"
+                    data-drop-tag-id={cat.id}
                     data-testid={`quick-view-tag-${cat.id}`}
                     data-drop-active={photoDropCatId === `qv_${cat.id}` ? 'true' : 'false'}
                     onClick={() => onSelectQuickViewTag(cat.id)}
@@ -991,6 +994,7 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
                   onCategoryContextMenu(e, cat);
                 }
               }}
+              data-drop-tag-id={cat.id}
               onDragOver={(e) => {
                 if (hasPhotoDragPayload(e.dataTransfer)) {
                   e.preventDefault();
@@ -1215,6 +1219,7 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
                 key={cat.id}
                 data-testid={`category-row-${displayIdx}`}
                 data-category-id={cat.id}
+                data-drop-tag-id={cat.id}
                 data-drop-active={isPhotoDropTarget ? 'true' : 'false'}
                 draggable={isManualSort}
                 onContextMenu={(e) => {

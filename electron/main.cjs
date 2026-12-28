@@ -6,15 +6,143 @@ const {
   shell,
   clipboard,
   nativeImage,
+  protocol,
+  screen,
 } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { spawn } = require('child_process');
 
+// Register safe custom protocol BEFORE app.whenReady()
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: 'lumi-media',
+    privileges: {
+      standard: true,
+      secure: true,
+      supportFetchAPI: true,
+      corsEnabled: true,
+      stream: true,
+    },
+  },
+]);
+
 /** @type {BrowserWindow | null} */
 let mainWindow = null;
 let allowAppClose = false;
+let isQuitting = false;
+let wasMaximizedBeforeFullscreen = false;
+
+// ---------------------------------------------------------------------------
+// Beta Diagnostics Rolling Logger (main + renderer forwarding)
+// ---------------------------------------------------------------------------
+const MAX_MAIN_LOG_ENTRIES = 800;
+const MAX_LOG_FILE_BYTES = 2 * 1024 * 1024; // ~2 MB
+/** @type {Array<{id:number,ts:number,source:string,level:string,category:string,message:string,detail?:string}>} */
+let mainLogBuffer = [];
+let nextLogId = 1;
+let logFileAppendChain = Promise.resolve();
+
+function getLogsDir() {
+  return path.join(app.getPath('userData'), 'logs');
+}
+
+function getLogFilePath() {
+  return path.join(getLogsDir(), 'lumiraw-debug.log');
+}
+
+function formatMainLogLine(entry) {
+  const iso = new Date(entry.ts).toISOString();
+  const lvl = String(entry.level || 'info').toUpperCase().padEnd(5, ' ');
+  const src = String(entry.source || 'MAIN').padEnd(8, ' ');
+  const cat = String(entry.category || 'app').toUpperCase().padEnd(9, ' ');
+  const base = `[${iso}] [${src}] [${lvl}] [${cat}] ${entry.message}`;
+  return entry.detail ? `${base} | ${String(entry.detail).replace(/\s+/g, ' ').trim()}` : base;
+}
+
+function enqueueLogFileWrite(line) {
+  logFileAppendChain = logFileAppendChain
+    .then(async () => {
+      const dir = getLogsDir();
+      const logPath = getLogFilePath();
+      await fs.promises.mkdir(dir, { recursive: true });
+      try {
+        const st = await fs.promises.stat(logPath);
+        if (st.size > MAX_LOG_FILE_BYTES) {
+          const oldPath = `${logPath}.old`;
+          await fs.promises.rm(oldPath, { force: true }).catch(() => {});
+          await fs.promises.rename(logPath, oldPath).catch(() => {});
+        }
+      } catch {
+        // File does not exist yet
+      }
+      await fs.promises.appendFile(logPath, `${line}\n`, 'utf8');
+    })
+    .catch(() => {
+      // Never crash app due to logging IO errors
+    });
+}
+
+function recordLogEntry(payload) {
+  const entry = {
+    id: nextLogId++,
+    ts: typeof payload.ts === 'number' && Number.isFinite(payload.ts) ? payload.ts : Date.now(),
+    source: payload.source === 'RENDERER' ? 'RENDERER' : 'MAIN',
+    level: ['debug', 'info', 'warn', 'error'].includes(payload.level) ? payload.level : 'info',
+    category: ['import', 'preview', 'raw', 'window', 'drag', 'clipboard', 'error', 'app'].includes(
+      payload.category
+    )
+      ? payload.category
+      : 'app',
+    message: String(payload.message ?? '').slice(0, 1000),
+    detail: payload.detail ? String(payload.detail).slice(0, 4000) : undefined,
+  };
+  mainLogBuffer.push(entry);
+  if (mainLogBuffer.length > MAX_MAIN_LOG_ENTRIES) {
+    mainLogBuffer = mainLogBuffer.slice(mainLogBuffer.length - MAX_MAIN_LOG_ENTRIES);
+  }
+  if (app.isReady()) {
+    enqueueLogFileWrite(formatMainLogLine(entry));
+  }
+  if (entry.source === 'MAIN' && mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.send('logs:entry', entry);
+  }
+  return entry;
+}
+
+function writeMainLog(level, category, message, detail) {
+  const detailStr =
+    detail instanceof Error
+      ? detail.stack || `${detail.name}: ${detail.message}`
+      : detail !== undefined && detail !== null
+        ? typeof detail === 'string'
+          ? detail
+          : (() => {
+              try {
+                return JSON.stringify(detail);
+              } catch {
+                return String(detail);
+              }
+            })()
+        : undefined;
+  return recordLogEntry({
+    ts: Date.now(),
+    source: 'MAIN',
+    level,
+    category,
+    message,
+    detail: detailStr,
+  });
+}
+
+process.on('uncaughtException', (err) => {
+  writeMainLog('error', 'error', 'Main process uncaughtException', err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  writeMainLog('error', 'error', 'Main process unhandledRejection', reason);
+});
 
 function isNonEmptyString(value) {
   return typeof value === 'string' && value.trim().length > 0 && !value.includes('\0');
@@ -30,6 +158,59 @@ function assertSafeAbsolutePath(rawPath, label) {
     throw new Error(`Refusing unsafe operation on root path: ${resolved}`);
   }
   return resolved;
+}
+
+const ALLOWED_MEDIA_MIME_TYPES = Object.freeze({
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.tif': 'image/tiff',
+  '.tiff': 'image/tiff',
+});
+
+function registerLumiMediaProtocol() {
+  protocol.handle('lumi-media', async (request) => {
+    try {
+      const parsed = new URL(request.url);
+      let rawPath = parsed.searchParams.get('path') || '';
+      if (!rawPath && parsed.pathname && parsed.pathname !== '/' && parsed.pathname !== '/media') {
+        rawPath = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+      }
+      if (!isNonEmptyString(rawPath)) {
+        writeMainLog('warn', 'preview', 'lumi-media rejected empty path', request.url);
+        return new Response('Missing path', { status: 400 });
+      }
+      const resolved = assertSafeAbsolutePath(rawPath, 'media path');
+      const ext = path.extname(resolved).toLowerCase();
+      const mimeType = ALLOWED_MEDIA_MIME_TYPES[ext];
+      if (!mimeType) {
+        writeMainLog('warn', 'preview', 'lumi-media blocked unsupported extension', resolved);
+        return new Response('Unsupported media type', { status: 403 });
+      }
+      const stat = await fs.promises.stat(resolved);
+      if (!stat.isFile()) {
+        return new Response('Not a file', { status: 404 });
+      }
+      const data = await fs.promises.readFile(resolved);
+      return new Response(data, {
+        status: 200,
+        headers: {
+          'Content-Type': mimeType,
+          'Content-Length': String(data.byteLength),
+          'Cache-Control': 'private, max-age=300',
+        },
+      });
+    } catch (err) {
+      writeMainLog('error', 'preview', 'lumi-media failed to serve file', {
+        url: request.url,
+        error: err && err.message ? err.message : String(err),
+      });
+      return new Response('File not accessible', { status: 404 });
+    }
+  });
 }
 
 function getAppIconPath() {
@@ -62,6 +243,7 @@ function createMainWindow() {
     backgroundColor: '#0F1012',
     frame: false,
     titleBarStyle: 'hidden',
+    fullscreenable: true,
     title: 'LumiRaw',
     icon: iconPath,
     show: false,
@@ -78,13 +260,18 @@ function createMainWindow() {
   mainWindow.once('ready-to-show', () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.show();
+      writeMainLog('info', 'window', 'Main window shown');
     }
   });
 
   mainWindow.on('close', (event) => {
-    if (allowAppClose) return;
+    if (allowAppClose || isQuitting) {
+      writeMainLog('info', 'window', 'Main window closing (allowed)');
+      return;
+    }
     if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isDestroyed()) return;
     event.preventDefault();
+    writeMainLog('info', 'window', 'Close requested; prompting renderer');
     mainWindow.webContents.send('window:closeRequested');
   });
 
@@ -100,9 +287,11 @@ function createMainWindow() {
     mainWindow?.webContents.send('window:maximizedChanged', false);
   });
   mainWindow.on('enter-full-screen', () => {
+    writeMainLog('info', 'window', 'Entered fullscreen');
     mainWindow?.webContents.send('window:fullscreenChanged', true);
   });
   mainWindow.on('leave-full-screen', () => {
+    writeMainLog('info', 'window', 'Left fullscreen');
     mainWindow?.webContents.send('window:fullscreenChanged', false);
   });
 
@@ -126,6 +315,20 @@ function createMainWindow() {
   } else {
     void mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   }
+}
+
+function forceCloseApp() {
+  isQuitting = true;
+  allowAppClose = true;
+  writeMainLog('info', 'window', 'Force closing application');
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.destroy();
+    }
+  } catch (err) {
+    writeMainLog('error', 'window', 'Error destroying main window', err);
+  }
+  app.quit();
 }
 
 // ---------------------------------------------------------------------------
@@ -154,8 +357,48 @@ ipcMain.handle('window:isMaximized', () => {
 ipcMain.handle('window:setFullscreen', (_event, flag) => {
   if (!mainWindow || mainWindow.isDestroyed()) return false;
   const target = Boolean(flag);
-  mainWindow.setFullScreen(target);
-  return mainWindow.isFullScreen();
+  try {
+    const current = mainWindow.isFullScreen();
+    if (target === current) return current;
+
+    if (target) {
+      wasMaximizedBeforeFullscreen = mainWindow.isMaximized();
+      if (process.platform === 'win32' && wasMaximizedBeforeFullscreen) {
+        // On frameless Windows windows, unmaximizing first avoids taskbar staying visible
+        mainWindow.unmaximize();
+      }
+      const display = screen.getDisplayMatching(mainWindow.getBounds());
+      if (process.platform === 'win32' && display && display.bounds) {
+        mainWindow.setFullScreenable(true);
+        mainWindow.setFullScreen(true);
+        mainWindow.setBounds(display.bounds);
+      } else {
+        mainWindow.setFullScreenable(true);
+        mainWindow.setFullScreen(true);
+      }
+      // Ensure frameless fullscreen renders above taskbar on Windows
+      if (!mainWindow.isFullScreen()) {
+        mainWindow.setFullScreen(true);
+      }
+    } else {
+      mainWindow.setFullScreen(false);
+      if (wasMaximizedBeforeFullscreen) {
+        wasMaximizedBeforeFullscreen = false;
+        setTimeout(() => {
+          if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isFullScreen()) {
+            mainWindow.maximize();
+          }
+        }, 40);
+      }
+    }
+    const nextState = mainWindow.isFullScreen();
+    writeMainLog('info', 'window', `window:setFullscreen(${target}) -> ${nextState}`);
+    mainWindow.webContents.send('window:fullscreenChanged', nextState);
+    return nextState;
+  } catch (err) {
+    writeMainLog('error', 'window', 'window:setFullscreen failed', err);
+    return Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isFullScreen());
+  }
 });
 
 ipcMain.handle('window:isFullscreen', () => {
@@ -169,11 +412,71 @@ ipcMain.handle('window:close', () => {
 });
 
 ipcMain.handle('window:confirmClose', () => {
-  allowAppClose = true;
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.close();
+  forceCloseApp();
+  return true;
+});
+
+ipcMain.handle('window:force-close', () => {
+  forceCloseApp();
+  return true;
+});
+
+// ---------------------------------------------------------------------------
+// Beta Diagnostics IPC
+// ---------------------------------------------------------------------------
+ipcMain.on('logs:append', (_event, payload) => {
+  if (!payload || typeof payload !== 'object') return;
+  recordLogEntry({
+    ts: payload.ts,
+    source: 'RENDERER',
+    level: payload.level,
+    category: payload.category,
+    message: payload.message,
+    detail: payload.detail,
+  });
+});
+
+ipcMain.handle('logs:getAll', () => {
+  return mainLogBuffer.slice();
+});
+
+ipcMain.handle('logs:clear', async () => {
+  mainLogBuffer = [];
+  try {
+    await fs.promises.rm(getLogFilePath(), { force: true });
+    await fs.promises.rm(`${getLogFilePath()}.old`, { force: true });
+  } catch {
+    // Ignore
   }
   return true;
+});
+
+ipcMain.handle('logs:openFolder', async () => {
+  try {
+    const dir = getLogsDir();
+    await fs.promises.mkdir(dir, { recursive: true });
+    const errMsg = await shell.openPath(dir);
+    return errMsg === '';
+  } catch {
+    return false;
+  }
+});
+
+ipcMain.handle('logs:export', async (_event, content) => {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const opts = {
+    title: 'Export LumiRaw Diagnostics Log',
+    defaultPath: path.join(app.getPath('desktop'), `lumiraw-diagnostics-${stamp}.txt`),
+    filters: [{ name: 'Text Log', extensions: ['txt', 'log'] }],
+  };
+  const result = mainWindow
+    ? await dialog.showSaveDialog(mainWindow, opts)
+    : await dialog.showSaveDialog(opts);
+  if (result.canceled || !result.filePath) {
+    return { ok: false, canceled: true };
+  }
+  await fs.promises.writeFile(result.filePath, String(content ?? ''), 'utf8');
+  return { ok: true, path: result.filePath };
 });
 
 // ---------------------------------------------------------------------------
@@ -319,6 +622,7 @@ ipcMain.handle('fs:scanDirectory', async (_event, rawDir, recursive = true) => {
   }
 
   await walk(rootDir, 0);
+  writeMainLog('info', 'import', `fs:scanDirectory completed (${results.length} files)`, rootDir);
   return results;
 });
 
@@ -385,8 +689,13 @@ ipcMain.handle('fs:listDir', async (_event, rawPath) => {
 
 ipcMain.handle('fs:readFile', async (_event, rawPath) => {
   const resolved = assertSafeAbsolutePath(rawPath, 'read path');
-  const buf = await fs.promises.readFile(resolved);
-  return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+  try {
+    const buf = await fs.promises.readFile(resolved);
+    return buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
+  } catch (err) {
+    writeMainLog('error', 'raw', `fs:readFile failed`, { path: resolved, error: err?.message || String(err) });
+    throw err;
+  }
 });
 
 ipcMain.handle('fs:writeFile', async (_event, rawPath, data) => {
@@ -451,7 +760,7 @@ ipcMain.handle('fs:deleteFile', async (_event, rawPath) => {
 });
 
 // ---------------------------------------------------------------------------
-// Native OS Drag-Out & Clipboard (Windows CF_HDROP support)
+// Native OS Drag-Out & Clipboard (Windows PowerShell SetFileDropList)
 // ---------------------------------------------------------------------------
 ipcMain.on('drag:startNativeDrag', (event, filePaths) => {
   if (!Array.isArray(filePaths)) return;
@@ -460,49 +769,92 @@ ipcMain.on('drag:startNativeDrag', (event, filePaths) => {
     .filter((p) => isNonEmptyString(p))
     .map((p) => path.resolve(p.trim()))
     .filter((p) => fs.existsSync(p));
-  if (validFiles.length === 0) return;
+  if (validFiles.length === 0) {
+    writeMainLog('warn', 'drag', 'startNativeDrag called with 0 existing disk paths');
+    return;
+  }
 
   try {
     const icon = getDragIconPath();
+    writeMainLog('info', 'drag', `Starting native OS drag (${validFiles.length} file(s))`, validFiles[0]);
     event.sender.startDrag({
       file: validFiles[0],
       files: validFiles,
       icon,
     });
-  } catch {
-    // Ignore drag errors on unsupported surfaces
+  } catch (err) {
+    writeMainLog('error', 'drag', 'startNativeDrag failed', err);
   }
 });
 
-function buildWindowsDropFilesBuffer(filePaths) {
-  // DROPFILES struct (20 bytes): pFiles(4), pt.x(4), pt.y(4), fNC(4), fWide(4)
-  const joined = filePaths.join('\0') + '\0\0';
-  const strBuf = Buffer.from(joined, 'utf16le');
-  const header = Buffer.alloc(20);
-  header.writeUInt32LE(20, 0); // pFiles offset
-  header.writeUInt32LE(0, 4);  // pt.x
-  header.writeUInt32LE(0, 8);  // pt.y
-  header.writeUInt32LE(0, 12); // fNC
-  header.writeUInt32LE(1, 16); // fWide = Unicode UTF-16LE
-  return Buffer.concat([header, strBuf]);
+async function setWindowsFileDropClipboard(validFiles) {
+  const tmpFile = path.join(
+    os.tmpdir(),
+    `lumiraw-clip-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.json`
+  );
+  try {
+    await fs.promises.writeFile(tmpFile, JSON.stringify(validFiles), 'utf8');
+    // Pass temp file path via environment variable to avoid any shell/quote injection
+    const psScript = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$raw = Get-Content -LiteralPath $env:LUMIRAW_CLIP_JSON -Raw -Encoding UTF8',
+      '$items = $raw | ConvertFrom-Json',
+      '$col = New-Object System.Collections.Specialized.StringCollection',
+      'foreach ($p in @($items)) { if ($p) { [void]$col.Add([string]$p) } }',
+      'if ($col.Count -gt 0) { [System.Windows.Forms.Clipboard]::SetFileDropList($col) }',
+    ].join('; ');
+
+    await new Promise((resolve, reject) => {
+      const child = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-STA', '-Command', psScript],
+        {
+          windowsHide: true,
+          shell: false,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, LUMIRAW_CLIP_JSON: tmpFile },
+        }
+      );
+      let stderr = '';
+      child.stderr.on('data', (chunk) => {
+        stderr += String(chunk);
+      });
+      child.on('error', reject);
+      child.on('close', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`PowerShell exited with code ${code}: ${stderr.trim()}`));
+      });
+    });
+  } finally {
+    await fs.promises.rm(tmpFile, { force: true }).catch(() => {});
+  }
 }
 
 ipcMain.handle('clipboard:copyFiles', async (_event, filePaths) => {
-  if (!Array.isArray(filePaths)) return { ok: false, count: 0 };
+  if (!Array.isArray(filePaths)) return { ok: false, count: 0, error: 'Invalid file list' };
   const validFiles = filePaths
     .slice(0, 100)
     .filter((p) => isNonEmptyString(p))
     .map((p) => path.resolve(p.trim()))
     .filter((p) => fs.existsSync(p));
-  if (validFiles.length === 0) return { ok: false, count: 0 };
-
-  if (process.platform === 'win32') {
-    const dropBuf = buildWindowsDropFilesBuffer(validFiles);
-    clipboard.writeBuffer('CF_HDROP', dropBuf);
-    return { ok: true, count: validFiles.length };
+  if (validFiles.length === 0) {
+    writeMainLog('warn', 'clipboard', 'copyFiles skipped: 0 readable disk paths');
+    return { ok: false, count: 0, error: 'No readable disk paths found' };
   }
-  clipboard.writeText(validFiles.join('\n'));
-  return { ok: true, count: validFiles.length };
+
+  try {
+    if (process.platform === 'win32') {
+      await setWindowsFileDropClipboard(validFiles);
+      writeMainLog('info', 'clipboard', `Copied ${validFiles.length} file(s) via PowerShell SetFileDropList`);
+      return { ok: true, count: validFiles.length };
+    }
+    clipboard.writeText(validFiles.join('\n'));
+    writeMainLog('info', 'clipboard', `Copied ${validFiles.length} path(s) to clipboard`);
+    return { ok: true, count: validFiles.length };
+  } catch (err) {
+    writeMainLog('error', 'clipboard', 'copyFiles failed', err);
+    return { ok: false, count: 0, error: err && err.message ? err.message : String(err) };
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -646,10 +998,22 @@ ipcMain.handle('editors:launch', async (_event, payload) => {
 // ---------------------------------------------------------------------------
 // App Lifecycle
 // ---------------------------------------------------------------------------
+app.on('before-quit', () => {
+  isQuitting = true;
+  allowAppClose = true;
+  writeMainLog('info', 'window', 'App before-quit triggered');
+});
+
 app.whenReady().then(() => {
   if (process.platform === 'win32') {
     app.setAppUserModelId('com.lumiraw.studio');
   }
+  registerLumiMediaProtocol();
+  writeMainLog('info', 'app', 'LumiRaw Electron ready', {
+    platform: process.platform,
+    electron: process.versions.electron,
+    userData: app.getPath('userData'),
+  });
   createMainWindow();
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createMainWindow();

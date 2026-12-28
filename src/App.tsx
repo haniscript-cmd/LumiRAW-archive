@@ -135,6 +135,7 @@ import { ShortcutsModal } from './components/ShortcutsModal';
 import { StandaloneExeModal } from './components/StandaloneExeModal';
 import {
   createProjectSource,
+  deduplicatePhotos,
   discoverSubfoldersFromDirHandle,
   discoverSubfoldersFromFileList,
   ensureProjectSources,
@@ -173,7 +174,13 @@ import {
   openProjectFromElectronDialog,
   saveProjectToFile,
 } from './utils/projectFile';
-import { getLumiNative } from './utils/nativeBridge';
+import { buildLumiMediaUrl, getLumiNative } from './utils/nativeBridge';
+import {
+  installGlobalErrorHandlers,
+  logError,
+  logInfo,
+  logWarn,
+} from './utils/debugLogger';
 import {
   generateAutoTagAvatarFromPhoto,
   pickDefaultTagAvatarPhoto,
@@ -262,6 +269,7 @@ export default function App() {
   const [studioSettings, setStudioSettings] = useState<StudioSettings>(loadStudioSettings);
   const [customThemes, setCustomThemes] = useState<CustomThemeDefinition[]>(loadCustomThemes);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
   const [loupeFullscreen, setLoupeFullscreen] = useState(false);
   const [loupeShowEdited, setLoupeShowEdited] = useState(false);
   const [loupeCompareMode, setLoupeCompareMode] = useState(false);
@@ -435,10 +443,12 @@ export default function App() {
   const folderInputRef = useRef<HTMLInputElement>(null);
   const projectFileInputRef = useRef<HTMLInputElement>(null);
 
-  // Initialize Web Worker Pool
+  // Initialize Web Worker Pool & Beta Diagnostics Error Handlers
   useEffect(() => {
+    const uninstallLogs = installGlobalErrorHandlers();
     workerPoolRef.current = new NefWorkerPool();
     return () => {
+      uninstallLogs();
       workerPoolRef.current?.destroy();
       for (const u of objectUrlsRef.current) {
         URL.revokeObjectURL(u);
@@ -480,10 +490,17 @@ export default function App() {
           }
           if (Array.isArray(restored.projects) && restored.projects.length > 0) {
             const normalizedProjects = restored.projects.map((p) => {
+              const deduped = deduplicatePhotos(p.photos || []);
+              if (deduped.removedCount > 0 || deduped.repairedIds > 0) {
+                logWarn('import', `Sanitized restored project "${p.name}"`, {
+                  removedDuplicates: deduped.removedCount,
+                  repairedIds: deduped.repairedIds,
+                });
+              }
               const ensured = ensureProjectSources(
                 p.folderName,
                 p.dirHandle || null,
-                p.photos,
+                deduped.photos,
                 p.sources
               );
               return {
@@ -512,10 +529,17 @@ export default function App() {
             setFocusedPhotoId(firstId);
             setSelectedPhotoIds(firstId ? new Set([firstId]) : new Set());
           } else {
+            const deduped = deduplicatePhotos(restored.photos || []);
+            if (deduped.removedCount > 0 || deduped.repairedIds > 0) {
+              logWarn('import', `Sanitized restored legacy session "${restored.folderName}"`, {
+                removedDuplicates: deduped.removedCount,
+                repairedIds: deduped.repairedIds,
+              });
+            }
             const ensured = ensureProjectSources(
               restored.folderName,
               restored.dirHandle || null,
-              restored.photos
+              deduped.photos
             );
             setFolderName(restored.folderName);
             setProjectSources(ensured.sources);
@@ -1020,6 +1044,12 @@ export default function App() {
         setDeletedBatches([]);
       });
       notifyStatus(`Created new project "${newName}".`);
+      if (values?.sourceDir && values.sourceDir.trim()) {
+        pendingProjectSourceDirRef.current = {
+          projectId: newId,
+          sourceDir: values.sourceDir.trim(),
+        };
+      }
     },
     [syncedProjects, notifyStatus]
   );
@@ -1922,6 +1952,13 @@ export default function App() {
         setSidebarCollapsed((c) => !c);
         return;
       }
+      // Toggle Beta Diagnostics in Settings: Ctrl/Cmd + Shift + D
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && letter === 'D') {
+        e.preventDefault();
+        setSettingsInitialTab('diagnostics');
+        setSettingsOpen(true);
+        return;
+      }
       // Toggle Split Left Photo Panel: Ctrl/Cmd + \
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && (e.code === 'Backslash' || e.key === '\\')) {
         e.preventDefault();
@@ -2455,6 +2492,233 @@ export default function App() {
     };
   }, []);
 
+  const pendingProjectSourceDirRef = useRef<{ projectId: string; sourceDir: string } | null>(null);
+
+  // Reusable non-blocking preview & EXIF extraction pipeline (used by BOTH regular & subfolder imports)
+  const runPreviewExtractionPool = useCallback(
+    (assetsToExtract: PhotoAsset[], savedSession: SessionPersistenceData | null) => {
+      if (assetsToExtract.length === 0) return;
+
+      // Fast-path for Electron local JPEGs/rasters: immediately attach safe lumi-media:// URLs
+      const instantUpdates = new Map<string, string>();
+      for (const asset of assetsToExtract) {
+        if (asset.format === 'JPG') {
+          const mediaUrl = buildLumiMediaUrl(asset.jpgPath || asset.filePath);
+          if (mediaUrl) {
+            instantUpdates.set(asset.id, mediaUrl);
+          }
+        }
+      }
+      if (instantUpdates.size > 0) {
+        setPhotos((prev) =>
+          prev.map((p) => {
+            const u = instantUpdates.get(p.id);
+            return u && !p.thumbnailUrl ? { ...p, thumbnailUrl: u, fullResUrl: u } : p;
+          })
+        );
+      }
+
+      const pool = workerPoolRef.current;
+      if (!pool) {
+        logWarn('preview', 'NefWorkerPool unavailable — falling back to on-demand preview resolution');
+        return;
+      }
+
+      const total = assetsToExtract.length;
+      setImportProgress({
+        processed: 0,
+        total,
+        activeFilename: assetsToExtract[0].displayFilename,
+      });
+
+      let completed = 0;
+      let failed = 0;
+      let latestFilename = assetsToExtract[0].displayFilename;
+      let flushTimer: number | null = null;
+      const pendingUpdates = new Map<
+        string,
+        {
+          thumbUrl: string;
+          fullUrl: string;
+          thumbBlob: Blob;
+          fullBlob: Blob;
+          extractedByteLength: number;
+          dimensions: string;
+          orientationDegrees: number;
+          exif?: ExtractedExifFields;
+        }
+      >();
+
+      const flushBatch = (isFinal: boolean) => {
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        setImportProgress(
+          !isFinal && completed < total
+            ? {
+                processed: completed,
+                total,
+                activeFilename: latestFilename,
+              }
+            : null
+        );
+
+        if (pendingUpdates.size === 0) return;
+        const batch = new Map(pendingUpdates);
+        pendingUpdates.clear();
+
+        React.startTransition(() => {
+          setPhotos((prev) =>
+            prev.map((p) => {
+              const upd = batch.get(p.id);
+              if (!upd) return p;
+              const hasSavedRot = Boolean(
+                savedSession &&
+                  (savedSession.assignments[p.basename] ||
+                    savedSession.assignments[p.displayFilename])
+              );
+              const nextRotation = hasSavedRot
+                ? p.rotation || 0
+                : upd.orientationDegrees;
+              return {
+                ...p,
+                thumbnailUrl: upd.thumbUrl,
+                fullResUrl: upd.fullUrl,
+                thumbBlob: upd.thumbBlob,
+                fullBlob: upd.fullBlob,
+                extractedJpegSize: upd.extractedByteLength,
+                rotation: nextRotation,
+                exif: {
+                  camera: upd.exif?.camera || p.exif.camera,
+                  lens: upd.exif?.lens || p.exif.lens,
+                  focalLength: upd.exif?.focalLength || p.exif.focalLength,
+                  aperture: upd.exif?.aperture || p.exif.aperture,
+                  shutterSpeed: upd.exif?.shutterSpeed || p.exif.shutterSpeed,
+                  iso: upd.exif?.iso || p.exif.iso,
+                  dimensions: upd.dimensions || p.exif.dimensions,
+                },
+              };
+            })
+          );
+        });
+      };
+
+      const finishOne = (err?: unknown, filename?: string) => {
+        completed++;
+        if (err) {
+          failed++;
+          logWarn('raw', `Thumbnail extraction failed for ${filename || 'photo'}`, err);
+        }
+        if (completed >= total) {
+          logInfo('preview', `Preview extraction batch complete (${completed - failed}/${total} ok, ${failed} failed)`);
+          flushBatch(true);
+        } else if (completed <= 6) {
+          flushBatch(false);
+        } else if (flushTimer === null) {
+          flushTimer = window.setTimeout(() => {
+            flushTimer = null;
+            flushBatch(completed >= total);
+          }, 160);
+        }
+      };
+
+      for (const asset of assetsToExtract) {
+        const sourceFile = asset.nefFile || asset.jpgFile;
+        if (!sourceFile) {
+          // Electron fallback when only diskPath exists (e.g., New Project Source Folder scan)
+          const native = getLumiNative();
+          const diskPath = asset.nefPath || asset.jpgPath || asset.filePath;
+          if (native && diskPath) {
+            if (asset.format === 'JPG' && instantUpdates.has(asset.id)) {
+              finishOne();
+              continue;
+            }
+            native.fs
+              .readFile(diskPath)
+              .then((ab) => {
+                const fileName = asset.displayFilename || 'photo.nef';
+                const syntheticFile = new File([ab], fileName, {
+                  lastModified: asset.lastModified || Date.now(),
+                });
+                return pool.processFile(asset.id, syntheticFile, 480, true);
+              })
+              .then(
+                ({
+                  thumbBlob,
+                  fullBlob,
+                  extractedByteLength,
+                  dimensions,
+                  orientationDegrees,
+                  exif,
+                }) => {
+                  const thumbUrl = URL.createObjectURL(thumbBlob);
+                  const fullUrl =
+                    fullBlob && fullBlob !== thumbBlob
+                      ? URL.createObjectURL(fullBlob)
+                      : thumbUrl;
+                  objectUrlsRef.current.push(thumbUrl);
+                  if (fullUrl !== thumbUrl) objectUrlsRef.current.push(fullUrl);
+                  latestFilename = asset.displayFilename;
+                  pendingUpdates.set(asset.id, {
+                    thumbUrl,
+                    fullUrl,
+                    thumbBlob,
+                    fullBlob: fullBlob || thumbBlob,
+                    extractedByteLength,
+                    dimensions,
+                    orientationDegrees: orientationDegrees || 0,
+                    exif,
+                  });
+                  finishOne();
+                }
+              )
+              .catch((err) => finishOne(err, asset.displayFilename));
+            continue;
+          }
+          finishOne();
+          continue;
+        }
+
+        pool
+          .processFile(asset.id, sourceFile, 480, true)
+          .then(
+            ({
+              thumbBlob,
+              fullBlob,
+              extractedByteLength,
+              dimensions,
+              orientationDegrees,
+              exif,
+            }) => {
+              const thumbUrl = URL.createObjectURL(thumbBlob);
+              const fullUrl =
+                fullBlob && fullBlob !== thumbBlob
+                  ? URL.createObjectURL(fullBlob)
+                  : thumbUrl;
+              objectUrlsRef.current.push(thumbUrl);
+              if (fullUrl !== thumbUrl) objectUrlsRef.current.push(fullUrl);
+
+              latestFilename = asset.displayFilename;
+              pendingUpdates.set(asset.id, {
+                thumbUrl,
+                fullUrl,
+                thumbBlob,
+                fullBlob: fullBlob || thumbBlob,
+                extractedByteLength,
+                dimensions,
+                orientationDegrees: orientationDegrees || 0,
+                exif,
+              });
+              finishOne();
+            }
+          )
+          .catch((err) => finishOne(err, asset.displayFilename));
+      }
+    },
+    []
+  );
+
   // Process raw File entries through our pairing, multi-source manager & Web Worker extraction pipeline
   const ingestRawFileEntries = useCallback(
     async (
@@ -2513,7 +2777,7 @@ export default function App() {
       const sourceKind: ProjectSource['kind'] =
         options?.sourceKind || (handle ? 'folder' : 'files');
 
-      const currentPhotos = photos;
+      const currentPhotos = photosRef.current;
       const onlySamplesOrEmpty =
         currentPhotos.length === 0 || currentPhotos.every((p) => Boolean(p.isSample));
 
@@ -2521,6 +2785,13 @@ export default function App() {
       const shouldAppend =
         !shouldResync &&
         (mode === 'append' || (mode === 'auto' && !onlySamplesOrEmpty));
+
+      logInfo('import', `Ingesting ${sidecarEnrichedAssets.length} paired asset(s) from "${sourceFolderName}"`, {
+        mode,
+        shouldResync,
+        shouldAppend,
+        existingCount: currentPhotos.length,
+      });
 
       // Apply any saved session tags/rotations for this folder name when replacing
       const savedSession = !shouldAppend && !shouldResync ? loadSessionFromLocal(sourceFolderName) : null;
@@ -2675,148 +2946,11 @@ export default function App() {
         assetsToExtract = taggedAssets;
       }
 
-      // Stream thumbnail & upright EXIF-oriented extraction via Web Worker Pool non-blockingly
-      const pool = workerPoolRef.current;
-      if (!pool || assetsToExtract.length === 0) return;
-
-      const total = assetsToExtract.length;
-      setImportProgress({
-        processed: 0,
-        total,
-        activeFilename: assetsToExtract[0].displayFilename,
-      });
-
-      let completed = 0;
-      let latestFilename = hydratedAssets[0].displayFilename;
-      let flushTimer: number | null = null;
-      const pendingUpdates = new Map<
-        string,
-        {
-          thumbUrl: string;
-          fullUrl: string;
-          thumbBlob: Blob;
-          fullBlob: Blob;
-          extractedByteLength: number;
-          dimensions: string;
-          orientationDegrees: number;
-          exif?: ExtractedExifFields;
-        }
-      >();
-
-      const flushBatch = (isFinal: boolean) => {
-        if (flushTimer !== null) {
-          window.clearTimeout(flushTimer);
-          flushTimer = null;
-        }
-        setImportProgress(
-          !isFinal && completed < total
-            ? {
-                processed: completed,
-                total,
-                activeFilename: latestFilename,
-              }
-            : null
-        );
-
-        if (pendingUpdates.size === 0) return;
-        const batch = new Map(pendingUpdates);
-        pendingUpdates.clear();
-
-        React.startTransition(() => {
-          setPhotos((prev) =>
-            prev.map((p) => {
-              const upd = batch.get(p.id);
-              if (!upd) return p;
-              const hasSavedRot = Boolean(
-                savedSession &&
-                  (savedSession.assignments[p.basename] ||
-                    savedSession.assignments[p.displayFilename])
-              );
-              const nextRotation = hasSavedRot
-                ? p.rotation || 0
-                : upd.orientationDegrees;
-              return {
-                ...p,
-                thumbnailUrl: upd.thumbUrl,
-                fullResUrl: upd.fullUrl,
-                thumbBlob: upd.thumbBlob,
-                fullBlob: upd.fullBlob,
-                extractedJpegSize: upd.extractedByteLength,
-                rotation: nextRotation,
-                exif: {
-                  camera: upd.exif?.camera || p.exif.camera,
-                  lens: upd.exif?.lens || p.exif.lens,
-                  focalLength: upd.exif?.focalLength || p.exif.focalLength,
-                  aperture: upd.exif?.aperture || p.exif.aperture,
-                  shutterSpeed: upd.exif?.shutterSpeed || p.exif.shutterSpeed,
-                  iso: upd.exif?.iso || p.exif.iso,
-                  dimensions: upd.dimensions || p.exif.dimensions,
-                },
-              };
-            })
-          );
-        });
-      };
-
-      for (const asset of assetsToExtract) {
-        const sourceFile = asset.nefFile || asset.jpgFile;
-        if (!sourceFile) {
-          completed++;
-          if (completed >= total) flushBatch(true);
-          continue;
-        }
-
-        pool
-          .processFile(asset.id, sourceFile, 480, true)
-          .then(
-            ({
-              thumbBlob,
-              fullBlob,
-              extractedByteLength,
-              dimensions,
-              orientationDegrees,
-              exif,
-            }) => {
-              const thumbUrl = URL.createObjectURL(thumbBlob);
-              const fullUrl =
-                fullBlob && fullBlob !== thumbBlob
-                  ? URL.createObjectURL(fullBlob)
-                  : thumbUrl;
-              objectUrlsRef.current.push(thumbUrl);
-              if (fullUrl !== thumbUrl) objectUrlsRef.current.push(fullUrl);
-
-              completed++;
-              latestFilename = asset.displayFilename;
-              pendingUpdates.set(asset.id, {
-                thumbUrl,
-                fullUrl,
-                thumbBlob,
-                fullBlob: fullBlob || thumbBlob,
-                extractedByteLength,
-                dimensions,
-                orientationDegrees: orientationDegrees || 0,
-                exif,
-              });
-
-              if (completed <= 6 || completed >= total) {
-                flushBatch(completed >= total);
-              } else if (flushTimer === null) {
-                flushTimer = window.setTimeout(() => {
-                  flushTimer = null;
-                  flushBatch(completed >= total);
-                }, 160);
-              }
-            }
-          )
-          .catch(() => {
-            completed++;
-            if (completed >= total) {
-              flushBatch(true);
-            }
-          });
+      if (assetsToExtract.length > 0) {
+        runPreviewExtractionPool(assetsToExtract, savedSession);
       }
     },
-    [activeProjectId, dirHandle, notifyStatus, photos, projectSources]
+    [activeProjectId, dirHandle, notifyStatus, projectSources, runPreviewExtractionPool]
   );
 
   // Loading Method 1: Native File System Access API (`window.showDirectoryPicker`)
@@ -2955,6 +3089,7 @@ export default function App() {
 
       const rootAssets = pairFilesIntoAssets(prompt.rootEntries).map((a) => ({
         ...a,
+        id: `${parentId}::${a.id}`,
         sourceId: parentId,
         sourceLabel: prompt.rootFolderName,
       }));
@@ -3002,31 +3137,62 @@ export default function App() {
         allIncoming = allIncoming.concat(paired);
       }
 
+      const dedupedIncoming = deduplicatePhotos(allIncoming).photos;
+      const currentPhotos = photosRef.current;
       const shouldReplace =
         prompt.intent.mode === 'replace' ||
         (prompt.intent.mode === 'auto' &&
-          (photos.length === 0 || photos.every((p) => Boolean(p.isSample))));
+          (currentPhotos.length === 0 || currentPhotos.every((p) => Boolean(p.isSample))));
 
+      let assetsToExtract: PhotoAsset[] = [];
       if (shouldReplace) {
         setFolderName(prompt.rootFolderName);
         setDirHandle(prompt.rootDirHandle);
         setProjectSources(newSources);
-        setPhotos(allIncoming);
-        if (allIncoming[0]) {
-          setFocusedPhotoId(allIncoming[0].id);
-          setSelectedPhotoIds(new Set([allIncoming[0].id]));
+        setPhotos(dedupedIncoming);
+        if (dedupedIncoming[0]) {
+          setFocusedPhotoId(dedupedIncoming[0].id);
+          setSelectedPhotoIds(new Set([dedupedIncoming[0].id]));
+        } else {
+          setFocusedPhotoId(null);
+          setSelectedPhotoIds(new Set());
         }
+        assetsToExtract = dedupedIncoming;
       } else {
+        const merged = mergeIncomingSourcePhotos(
+          currentPhotos,
+          dedupedIncoming,
+          parentId,
+          prompt.rootFolderName
+        );
+        // Preserve per-subfolder sourceId/sourceLabel assigned above
+        const metaById = new Map(dedupedIncoming.map((a) => [a.id, { sourceId: a.sourceId, sourceLabel: a.sourceLabel }]));
+        const restoredSourcePhotos = merged.addedAssets.map((a) => {
+          const origMeta = metaById.get(a.id);
+          return origMeta ? { ...a, sourceId: origMeta.sourceId, sourceLabel: origMeta.sourceLabel } : a;
+        });
+        const mergedMap = new Map(restoredSourcePhotos.map((a) => [a.id, a]));
+        const finalList = merged.nextPhotos.map((p) => mergedMap.get(p.id) || p);
         setProjectSources((prev) => [...prev, ...newSources]);
-        setPhotos((prev) => [...prev, ...allIncoming]);
+        setPhotos(finalList);
         if (!dirHandle && prompt.rootDirHandle) setDirHandle(prompt.rootDirHandle);
+        assetsToExtract = restoredSourcePhotos;
+      }
+
+      logInfo('import', `Subfolder import added ${assetsToExtract.length} photo(s) from "${prompt.rootFolderName}"`, {
+        subfolders: chosenSubs.length,
+        replace: shouldReplace,
+      });
+
+      if (assetsToExtract.length > 0) {
+        runPreviewExtractionPool(assetsToExtract, null);
       }
 
       notifyStatus(
-        `Imported "${prompt.rootFolderName}" + ${chosenSubs.length} subfolder${chosenSubs.length === 1 ? '' : 's'} (${allIncoming.length} photos).`
+        `Imported "${prompt.rootFolderName}" + ${chosenSubs.length} subfolder${chosenSubs.length === 1 ? '' : 's'} (${assetsToExtract.length} photos).`
       );
     },
-    [subfolderPrompt, projectSources, photos, dirHandle, notifyStatus]
+    [subfolderPrompt, projectSources, dirHandle, notifyStatus, runPreviewExtractionPool]
   );
 
   // Copy selected photos to system clipboard (Ctrl+C & Context Menu)
@@ -3040,6 +3206,9 @@ export default function App() {
         targetPhotos.length > 0 ? targetPhotos : focusedPhoto ? [focusedPhoto] : [],
         studioSettings.copyIncludesFilenamesText
       );
+      logInfo('clipboard', `Copy photos action: ${res.message}`, {
+        count: targetPhotos.length,
+      });
       notifyStatus(res.message);
     },
     [photos, focusedPhoto, studioSettings.copyIncludesFilenamesText, notifyStatus]
@@ -3506,6 +3675,40 @@ export default function App() {
     [recordCategoryUsage, notifyStatus]
   );
 
+  // Auto-scan & import Source Folder when a new project is created with one in Electron
+  useEffect(() => {
+    const pending = pendingProjectSourceDirRef.current;
+    if (!pending || pending.projectId !== activeProjectId) return;
+    pendingProjectSourceDirRef.current = null;
+    const native = getLumiNative();
+    if (!native) return;
+    const dir = pending.sourceDir;
+    const folderLabel = dir.split(/[\\/]/).filter(Boolean).pop() || 'Source Folder';
+    logInfo('import', `Auto-scanning new project Source Folder: ${dir}`);
+    native.fs
+      .scanDirectory(dir, true)
+      .then((scanned) => {
+        if (!scanned || scanned.length === 0) {
+          notifyStatus(`No supported photos found in "${folderLabel}".`);
+          return;
+        }
+        const rawEntries: RawFileEntry[] = scanned.map((entry) => ({
+          name: entry.name,
+          size: entry.size,
+          lastModified: entry.lastModified,
+          diskPath: entry.path,
+        }));
+        void ingestRawFileEntries(rawEntries, folderLabel, null, {
+          mode: 'replace',
+          sourceKind: 'folder',
+        });
+      })
+      .catch((err) => {
+        logError('import', `Failed to scan new project Source Folder: ${dir}`, err);
+        notifyStatus(`Could not scan "${folderLabel}".`);
+      });
+  }, [activeProjectId, ingestRawFileEntries, notifyStatus]);
+
   const handleDropPhotosToProject = useCallback(
     (photoIds: string[], targetProjectId: string) => {
       if (photoIds.length === 0 || targetProjectId === activeProjectId) return;
@@ -3548,6 +3751,49 @@ export default function App() {
     },
     [handleAddPhotosToRawQueue]
   );
+
+  useEffect(() => {
+    const onHover = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ targetType: string; targetId: string; count: number } | null>).detail;
+      if (!detail) {
+        setNavDropTarget(null);
+        return;
+      }
+      if (detail.targetType === 'nav') {
+        setNavDropTarget(detail.targetId);
+      } else if (detail.targetType === 'project') {
+        setNavDropTarget(`proj:${detail.targetId}`);
+      } else {
+        setNavDropTarget(null);
+      }
+    };
+    const onDrop = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ targetType: 'tag' | 'project' | 'nav'; targetId: string; photoIds: string[] } | null>).detail;
+      setNavDropTarget(null);
+      if (!detail || !Array.isArray(detail.photoIds) || detail.photoIds.length === 0) return;
+      if (detail.targetType === 'tag') {
+        handleAssignPhotosToCategory(detail.photoIds, detail.targetId);
+      } else if (detail.targetType === 'project') {
+        handleDropPhotosToProject(detail.photoIds, detail.targetId);
+      } else if (detail.targetType === 'nav') {
+        if (detail.targetId === 'sheet') handleOpenSelectionInContactSheet(detail.photoIds);
+        else if (detail.targetId === 'raw') handleDropPhotosToRawQueue(detail.photoIds);
+        else if (detail.targetId === 'org') handleOpenSelectionInOrganizer(detail.photoIds);
+      }
+    };
+    window.addEventListener('lumiraw:internal-drag-hover', onHover);
+    window.addEventListener('lumiraw:internal-photo-drop', onDrop);
+    return () => {
+      window.removeEventListener('lumiraw:internal-drag-hover', onHover);
+      window.removeEventListener('lumiraw:internal-photo-drop', onDrop);
+    };
+  }, [
+    handleAssignPhotosToCategory,
+    handleDropPhotosToProject,
+    handleDropPhotosToRawQueue,
+    handleOpenSelectionInContactSheet,
+    handleOpenSelectionInOrganizer,
+  ]);
 
   const handleSendSelectionToRaw = useCallback(() => {
     handleAddPhotosToRawQueue(targetPhotosForTaggingRef.current);
@@ -3647,7 +3893,8 @@ export default function App() {
     const offClose = native.window.onCloseRequested(() => {
       const dirtyProjects = projectsRef.current.filter((p) => p.isDirty);
       if (dirtyProjects.length === 0) {
-        void native.window.confirmClose();
+        logInfo('window', 'Clean quit (no dirty projects) — invoking forceClose');
+        void native.window.forceClose();
         return;
       }
       const names = dirtyProjects.slice(0, 3).map((p) => `"${p.name}"`).join(', ');
@@ -4828,6 +5075,7 @@ export default function App() {
           <button
             type="button"
             data-testid="open-contact-sheets-btn"
+            data-drop-nav-id="sheet"
             data-drop-active={navDropTarget === 'sheet' ? 'true' : undefined}
             aria-pressed={activeWorkspace === 'contact-sheet'}
             onClick={handleOpenContactSheet}
@@ -4871,6 +5119,7 @@ export default function App() {
           <button
             type="button"
             data-testid="open-raw-converter-btn"
+            data-drop-nav-id="raw"
             data-drop-active={navDropTarget === 'raw' ? 'true' : undefined}
             aria-pressed={activeWorkspace === 'raw-converter'}
             onClick={handleOpenRawConverter}
@@ -4923,6 +5172,7 @@ export default function App() {
           <button
             type="button"
             data-testid="open-organizer-btn"
+            data-drop-nav-id="org"
             data-drop-active={navDropTarget === 'org' ? 'true' : undefined}
             aria-pressed={activeWorkspace === 'file-organizer'}
             onClick={handleOpenOrganizer}
@@ -5003,7 +5253,10 @@ export default function App() {
             data-testid="open-settings-btn"
             aria-label="Open Studio Settings"
             title="Studio Settings & Themes"
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => {
+              setSettingsInitialTab(undefined);
+              setSettingsOpen(true);
+            }}
             className="h-7 w-7 rounded-md bg-neutral-900/70 hover:bg-neutral-800 border border-neutral-800 text-neutral-400 hover:text-white inline-flex items-center justify-center transition-colors shrink-0 cursor-pointer"
           >
             <Settings className="w-3.5 h-3.5" />
@@ -5102,6 +5355,7 @@ export default function App() {
                 key={proj.id}
                 data-testid={`project-tab-${idx}`}
                 data-active={isActive ? 'true' : 'false'}
+                data-drop-project-id={isActive ? undefined : proj.id}
                 data-drop-active={isDropActive ? 'true' : undefined}
                 onClick={() => handleSwitchProject(proj.id)}
                 onContextMenu={(e) => openProjectTabContextMenu(e, proj)}
@@ -5786,7 +6040,11 @@ export default function App() {
       {/* Studio Settings & Theme Builder Modal */}
       <SettingsModal
         open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
+        initialTab={settingsInitialTab}
+        onClose={() => {
+          setSettingsOpen(false);
+          setSettingsInitialTab(undefined);
+        }}
         settings={studioSettings}
         customThemes={customThemes}
         onUpdateSettings={handleUpdateSettings}
@@ -5870,7 +6128,8 @@ export default function App() {
           if (dlg.kind === 'close-tab' && dlg.projectId) {
             closeProjectTabImmediate(dlg.projectId);
           } else if (dlg.kind === 'quit-app') {
-            void getLumiNative()?.window.confirmClose();
+            logInfo('window', "UnsavedChangesModal Don't Save — invoking forceClose");
+            void getLumiNative()?.window.forceClose();
           }
         }}
         onSave={async () => {
@@ -5889,7 +6148,8 @@ export default function App() {
               if (!saved) return;
             }
             setUnsavedDialog(null);
-            void getLumiNative()?.window.confirmClose();
+            logInfo('window', 'UnsavedChangesModal Save complete — invoking forceClose');
+            void getLumiNative()?.window.forceClose();
           }
         }}
       />
