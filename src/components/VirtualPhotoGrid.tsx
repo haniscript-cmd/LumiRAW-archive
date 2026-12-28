@@ -13,6 +13,7 @@ import {
   Columns3,
   Cpu,
   FolderCog,
+  FolderPlus,
   Grid,
   LayoutGrid,
   List,
@@ -111,6 +112,7 @@ interface VirtualPhotoGridProps {
   showHoverMetadataInJustified?: boolean;
   onPhotoDimensionsLoaded?: (photoId: string, width: number, height: number) => void;
   onVisiblePhotoIdsChange?: (ids: string[]) => void;
+  onAddSourceFolder?: () => void;
 }
 
 interface CommonCardProps {
@@ -1023,6 +1025,7 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
     showHoverMetadataInJustified = true,
     onPhotoDimensionsLoaded,
     onVisiblePhotoIdsChange,
+    onAddSourceFolder,
   }) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const [containerEl, setContainerEl] = useState<HTMLDivElement | null>(null);
@@ -1765,25 +1768,37 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
           }}
           className="flex-1 flex flex-col items-center justify-center p-12 text-center select-none"
         >
-          <p className="text-sm font-medium text-neutral-300">
+          <p className="text-sm font-medium text-neutral-200">
             {activeFilterChips.length > 0
               ? 'No photos match the current filter criteria'
-              : 'Your workspace is empty'}
+              : 'This project has no photos yet'}
           </p>
-          <p className="text-xs text-neutral-500 mt-1 max-w-md">
+          <p className="text-xs text-neutral-500 mt-1.5 max-w-md">
             {activeFilterChips.length > 0
-              ? 'Clear active filters or load a Camera RAW (.CR3, .CR2, .ARW, .NEF, .RAF, .DNG) + .JPEG studio directory.'
-              : 'Click Open Folder or drag and drop photos here to start culling and tagging.'}
+              ? 'Clear active filters or switch folders to view more photos.'
+              : 'Link a source folder to scan RAW & JPG files, or drag and drop photos directly into this workspace.'}
           </p>
-          {activeFilterChips.length > 0 && onClearAllFilters && (
+          {activeFilterChips.length > 0 && onClearAllFilters ? (
             <button
               type="button"
               data-testid="empty-state-clear-filters-btn"
               onClick={onClearAllFilters}
-              className="mt-4 px-3 py-1.5 rounded-md bg-amber-500 hover:bg-amber-400 text-neutral-950 text-xs font-semibold cursor-pointer transition-colors"
+              className="mt-4 h-8 px-3.5 rounded-lg bg-[var(--st-accent)] hover:brightness-110 text-neutral-950 text-xs font-semibold cursor-pointer transition-all"
             >
               Clear All Filters ({activeFilterChips.length})
             </button>
+          ) : (
+            onAddSourceFolder && (
+              <button
+                type="button"
+                data-testid="empty-state-add-folder-btn"
+                onClick={onAddSourceFolder}
+                className="mt-4 h-9 px-4 rounded-lg bg-[var(--st-accent)] hover:brightness-110 text-neutral-950 text-xs font-semibold inline-flex items-center gap-2 cursor-pointer transition-all"
+              >
+                <FolderPlus className="w-3.5 h-3.5 stroke-[2.25]" />
+                <span>Add Source Folder</span>
+              </button>
+            )
           )}
         </div>
       );

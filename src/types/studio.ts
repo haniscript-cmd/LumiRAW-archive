@@ -161,6 +161,8 @@ export interface ProjectSource {
   parentSourceId?: string;
   /** Relative subfolder path inside the parent folder (e.g. "Day 1/Portraits") */
   relativePath?: string;
+  /** Real absolute on-disk folder path (Electron desktop app) */
+  diskPath?: string;
 }
 
 export interface ContactSheetCellCrop {
@@ -380,7 +382,9 @@ export interface LumiRawProjectFile {
     enabled: boolean;
     photoCount: number;
     addedAt: number;
+    parentSourceId?: string;
     relativePath?: string;
+    diskPath?: string;
   }>;
   categories: Category[];
   contactSheetCrops: Record<string, ContactSheetCellCrop>;
@@ -532,6 +536,8 @@ export interface StudioSettings {
   showHoverMetadataInJustified: boolean;
   /** Prompt to discover and import subfolders when selecting a folder */
   promptSubfolderDiscovery: boolean;
+  /** Default directory for auto-saving new .lumiraw project files (Electron) */
+  defaultProjectsDir?: string;
   /** Optional custom typography configuration (Beta) */
   fonts?: StudioFontSettings;
   /** Configured external photo editors (Photoshop, Lightroom) */
@@ -544,12 +550,20 @@ export interface DiscoveredSubfolder {
   depth: number;
   photoCount: number;
   dirHandle?: any | null;
+  diskPath?: string;
   files?: File[];
   entries?: Array<{
     name: string;
     size: number;
     lastModified: number;
-    file: File;
+    file?: File;
+    diskPath?: string;
     handle?: any;
+  }>;
+  nativeEntries?: Array<{
+    name: string;
+    size: number;
+    lastModified: number;
+    diskPath: string;
   }>;
 }

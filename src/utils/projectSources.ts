@@ -9,6 +9,7 @@ export function createProjectSource(params: {
   addedAt?: number;
   parentSourceId?: string;
   relativePath?: string;
+  diskPath?: string;
 }): ProjectSource {
   const now = params.addedAt ?? Date.now();
   return {
@@ -24,6 +25,7 @@ export function createProjectSource(params: {
     lastSyncedAt: now,
     ...(params.parentSourceId ? { parentSourceId: params.parentSourceId } : {}),
     ...(params.relativePath ? { relativePath: params.relativePath } : {}),
+    ...(params.diskPath ? { diskPath: params.diskPath } : {}),
   };
 }
 
@@ -250,6 +252,177 @@ export function discoverSubfoldersFromFileList(
     }));
 
   return { rootFolderName, rootFiles, subfolders };
+}
+
+/**
+ * Filters photos to a selected folder source in the Folder Tree.
+ * When `selectedFolderId` is null/empty, returns all photos unchanged.
+ * When `includeSubfolders` is true, also includes photos belonging to any descendant source.
+ */
+export function filterPhotosByFolderSelection(
+  photos: PhotoAsset[],
+  sources: ProjectSource[],
+  selectedFolderId: string | null | undefined,
+  includeSubfolders = true
+): PhotoAsset[] {
+  if (!selectedFolderId) return photos;
+  const allowedIds = new Set<string>([selectedFolderId]);
+  if (includeSubfolders) {
+    const descendants = getDescendantSourceIds(sources, selectedFolderId);
+    for (const id of descendants) allowedIds.add(id);
+  }
+  return photos.filter((p) => Boolean(p.sourceId && allowedIds.has(p.sourceId)));
+}
+
+/**
+ * Computes direct and rollup photo counts for every folder source node.
+ */
+export function computeFolderTreeCounts(
+  sources: ProjectSource[],
+  photos: PhotoAsset[]
+): { direct: Record<string, number>; total: Record<string, number> } {
+  const direct: Record<string, number> = {};
+  for (const s of sources) direct[s.id] = 0;
+
+  for (const p of photos) {
+    if (p.sourceId) {
+      direct[p.sourceId] = (direct[p.sourceId] || 0) + 1;
+    }
+  }
+
+  const total: Record<string, number> = {};
+  for (const s of sources) {
+    let sum = direct[s.id] || 0;
+    const descendants = getDescendantSourceIds(sources, s.id);
+    for (const descId of descendants) {
+      sum += direct[descId] || 0;
+    }
+    total[s.id] = sum;
+  }
+
+  return { direct, total };
+}
+
+/**
+ * Resolves the on-disk absolute path of a ProjectSource (including nested child subfolders
+ * whose `diskPath` may need to be joined from their parent root).
+ */
+export function resolveSourceDiskPath(
+  source: ProjectSource,
+  allSources: ProjectSource[]
+): string {
+  if (source.diskPath && source.diskPath.trim()) {
+    return source.diskPath.trim();
+  }
+  if (!source.parentSourceId || !source.relativePath) return '';
+  const byId = new Map(allSources.map((s) => [s.id, s]));
+  let currentParent = byId.get(source.parentSourceId);
+  const visited = new Set<string>([source.id]);
+  while (currentParent && !visited.has(currentParent.id)) {
+    visited.add(currentParent.id);
+    if (currentParent.diskPath && currentParent.diskPath.trim()) {
+      const root = currentParent.diskPath.trim().replace(/[\\/]+$/, '');
+      const sep = root.includes('\\') && !root.includes('/') ? '\\' : '/';
+      const rel = source.relativePath
+        .trim()
+        .replace(/^[/\\]+|[/\\]+$/g, '')
+        .replace(/[/\\]+/g, sep);
+      return rel ? `${root}${sep}${rel}` : root;
+    }
+    currentParent = currentParent.parentSourceId ? byId.get(currentParent.parentSourceId) : undefined;
+  }
+  return '';
+}
+
+export interface NativeScanEntryLike {
+  name: string;
+  path: string;
+  relativePath: string;
+  size: number;
+  lastModified: number;
+}
+
+/**
+ * Splits a flat Electron `fs:scanDirectory` output into root-level entries and
+ * discovered subfolder entries with real on-disk paths preserved.
+ */
+export function groupScannedEntriesBySubfolder(
+  rootDirPath: string,
+  entries: NativeScanEntryLike[],
+  isSupportedExt: (ext: string) => boolean
+): {
+  rootFolderName: string;
+  rootEntries: Array<{
+    name: string;
+    size: number;
+    lastModified: number;
+    diskPath: string;
+  }>;
+  subfolders: Array<DiscoveredSubfolder & { diskPath: string; nativeEntries: Array<{ name: string; size: number; lastModified: number; diskPath: string }> }>;
+} {
+  const cleanRoot = (rootDirPath || '').replace(/[\\/]+$/, '');
+  const sep = cleanRoot.includes('\\') && !cleanRoot.includes('/') ? '\\' : '/';
+  const rootFolderName = cleanRoot.split(/[\\/]/).filter(Boolean).pop() || 'Selected Folder';
+
+  const rootEntries: Array<{ name: string; size: number; lastModified: number; diskPath: string }> = [];
+  const subMap = new Map<
+    string,
+    {
+      relativePath: string;
+      name: string;
+      depth: number;
+      diskPath: string;
+      nativeEntries: Array<{ name: string; size: number; lastModified: number; diskPath: string }>;
+    }
+  >();
+
+  for (const entry of entries) {
+    const ext = entry.name.split('.').pop()?.toUpperCase() || '';
+    if (!isSupportedExt(ext)) continue;
+    const relNorm = (entry.relativePath || entry.name).replace(/\\/g, '/').replace(/^\/+/, '');
+    const parts = relNorm.split('/').filter(Boolean);
+    const mapped = {
+      name: entry.name,
+      size: entry.size,
+      lastModified: entry.lastModified,
+      diskPath: entry.path,
+    };
+    if (parts.length <= 1) {
+      rootEntries.push(mapped);
+    } else {
+      const folderRel = parts.slice(0, -1).join('/');
+      const folderName = parts[parts.length - 2];
+      let bucket = subMap.get(folderRel);
+      if (!bucket) {
+        const diskPath = cleanRoot
+          ? `${cleanRoot}${sep}${folderRel.replace(/\//g, sep)}`
+          : folderRel;
+        bucket = {
+          relativePath: folderRel,
+          name: folderName,
+          depth: parts.length - 1,
+          diskPath,
+          nativeEntries: [],
+        };
+        subMap.set(folderRel, bucket);
+      }
+      bucket.nativeEntries.push(mapped);
+    }
+  }
+
+  const subfolders = Array.from(subMap.values())
+    .sort((a, b) => a.relativePath.localeCompare(b.relativePath))
+    .map((b) => ({
+      relativePath: b.relativePath,
+      name: b.name,
+      depth: b.depth,
+      photoCount: b.nativeEntries.filter((e) => !e.name.toLowerCase().endsWith('.xmp')).length,
+      dirHandle: null,
+      diskPath: b.diskPath,
+      nativeEntries: b.nativeEntries,
+    }));
+
+  return { rootFolderName, rootEntries, subfolders };
 }
 
 /**

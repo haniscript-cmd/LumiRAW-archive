@@ -621,6 +621,26 @@ ipcMain.handle('fs:openFolderInExplorer', async (_event, targetPath) => {
   }
 });
 
+ipcMain.handle('fs:revealInExplorer', async (_event, targetPath) => {
+  if (!isNonEmptyString(targetPath)) return false;
+  try {
+    const resolved = assertSafeAbsolutePath(targetPath, 'reveal path');
+    if (!fs.existsSync(resolved)) return false;
+    shell.showItemInFolder(resolved);
+    return true;
+  } catch {
+    return false;
+  }
+});
+
+ipcMain.handle('fs:getDefaultProjectsDir', async () => {
+  try {
+    return path.join(app.getPath('documents'), 'LumiRAW Projects');
+  } catch {
+    return '';
+  }
+});
+
 const SUPPORTED_SCAN_EXTS = new Set([
   '.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff',
   '.nef', '.nrw', '.cr2', '.cr3', '.crw', '.arw', '.srf', '.sr2',

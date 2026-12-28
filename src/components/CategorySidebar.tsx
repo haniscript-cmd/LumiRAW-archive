@@ -30,6 +30,7 @@ import {
   ExifFacetKey,
   FilterMode,
   PhotoAsset,
+  ProjectSource,
   RatingFilter,
   TagSortBy,
   TagSortDir,
@@ -53,6 +54,7 @@ import {
 } from '../utils/gridSelectionAndDrag';
 import { ResizeHandle } from './ResizeHandle';
 import { TagAvatar } from './TagAvatar';
+import { FolderTreePanel } from './FolderTreePanel';
 
 export interface ProjectTagSource {
   id: string;
@@ -104,6 +106,19 @@ interface CategorySidebarProps {
   onCategoryContextMenu?: (e: React.MouseEvent, category: Category) => void;
   onQuickViewTagContextMenu?: (e: React.MouseEvent, category: Category) => void;
   onSidebarEmptyContextMenu?: (e: React.MouseEvent) => void;
+  sources?: ProjectSource[];
+  selectedFolderId?: string | null;
+  onSelectFolder?: (sourceId: string | null) => void;
+  includeSubfolders?: boolean;
+  onToggleIncludeSubfolders?: () => void;
+  offlineSourceIds?: Set<string>;
+  onAddFolderSource?: () => void;
+  onAddFilesSource?: () => void;
+  onResyncAllSources?: () => void;
+  onRelocateSource?: (sourceId: string) => void;
+  onFolderContextMenu?: (e: React.MouseEvent, source: ProjectSource) => void;
+  activeTopTab?: 'catalog' | 'folders';
+  onChangeTopTab?: (tab: 'catalog' | 'folders') => void;
 }
 
 export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
@@ -150,7 +165,26 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
   onCategoryContextMenu,
   onQuickViewTagContextMenu,
   onSidebarEmptyContextMenu,
+  sources = [],
+  selectedFolderId = null,
+  onSelectFolder,
+  includeSubfolders = true,
+  onToggleIncludeSubfolders,
+  offlineSourceIds,
+  onAddFolderSource,
+  onAddFilesSource,
+  onResyncAllSources,
+  onRelocateSource,
+  onFolderContextMenu,
+  activeTopTab: controlledTopTab,
+  onChangeTopTab,
 }) => {
+  const [internalTopTab, setInternalTopTab] = useState<'catalog' | 'folders'>('catalog');
+  const activeTopTab = controlledTopTab ?? internalTopTab;
+  const setActiveTopTab = (next: 'catalog' | 'folders') => {
+    setInternalTopTab(next);
+    onChangeTopTab?.(next);
+  };
   const [newCatName, setNewCatName] = useState('');
   const [newCatColor, setNewCatColor] = useState(CATEGORY_COLOR_PALETTE[0]);
   const [editingId, setEditingId] = useState<string | null>(null);
@@ -406,13 +440,46 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
       style={{ width: `${width}px` }}
       className="bg-[#0F1012] flex flex-col flex-1 min-h-0 w-full shrink-0 select-none overflow-hidden"
     >
-      {/* Sidebar Header (height locked to Row 2 across Grid & Loupe) */}
-      <div className="h-9 px-3 bg-[#141518] border-b border-neutral-800/80 flex items-center justify-between shrink-0">
-        <div className="flex items-center gap-2 min-w-0">
-          <Layers className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
-          <h2 className="text-[11px] font-semibold tracking-wider uppercase text-neutral-300 truncate">
-            Catalog &amp; People
-          </h2>
+      {/* Sidebar Header: Compact 2-Tab Segmented Switch (Catalog | Folders) flush under PROJECTS bar */}
+      <div className="h-10 px-2 bg-[#141518] border-b border-neutral-800/80 flex items-center justify-between gap-1.5 shrink-0">
+        <div
+          role="tablist"
+          aria-label="Sidebar Top Section"
+          className="flex-1 min-w-0 grid grid-cols-2 gap-0.5 p-0.5 rounded-md bg-[#0F1012] border border-neutral-800/90"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTopTab === 'catalog'}
+            data-testid="sidebar-tab-catalog"
+            onClick={() => setActiveTopTab('catalog')}
+            className={`h-6 px-2 rounded text-[11px] font-medium transition-colors truncate cursor-pointer ${
+              activeTopTab === 'catalog'
+                ? 'bg-[#1B1D21] text-white'
+                : 'text-neutral-400 hover:text-neutral-200'
+            }`}
+          >
+            Catalog
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTopTab === 'folders'}
+            data-testid="sidebar-tab-folders"
+            onClick={() => setActiveTopTab('folders')}
+            className={`h-6 px-2 rounded text-[11px] font-medium transition-colors truncate cursor-pointer flex items-center justify-center gap-1 ${
+              activeTopTab === 'folders'
+                ? 'bg-[#1B1D21] text-white'
+                : 'text-neutral-400 hover:text-neutral-200'
+            }`}
+          >
+            <span className="truncate">Folders</span>
+            {sources.length > 0 && (
+              <span className="font-mono text-[9.5px] text-neutral-500 tabular-nums shrink-0">
+                {sources.length}
+              </span>
+            )}
+          </button>
         </div>
         <button
           type="button"
@@ -425,6 +492,38 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
         </button>
       </div>
 
+      {activeTopTab === 'folders' ? (
+        <>
+          <div
+            data-testid="folders-top-slot"
+            style={{ height: `${Math.max(180, Math.min(quickViewsHeight + 90, 340))}px` }}
+            className="flex flex-col shrink-0 min-h-[160px] overflow-hidden"
+          >
+            <FolderTreePanel
+              sources={sources}
+              photos={photos}
+              selectedFolderId={selectedFolderId}
+              onSelectFolder={(id) => onSelectFolder?.(id)}
+              includeSubfolders={includeSubfolders}
+              onToggleIncludeSubfolders={() => onToggleIncludeSubfolders?.()}
+              offlineSourceIds={offlineSourceIds}
+              onAddFolderSource={onAddFolderSource}
+              onAddFilesSource={onAddFilesSource}
+              onResyncAllSources={onResyncAllSources}
+              onRelocateSource={onRelocateSource}
+              onFolderContextMenu={onFolderContextMenu}
+            />
+          </div>
+          <ResizeHandle
+            direction="vertical"
+            testId="resize-quickviews-divider"
+            ariaLabel="Resize Folders panel height"
+            onDragDelta={onResizeQuickViews}
+            onReset={onResetQuickViewsHeight}
+          />
+        </>
+      ) : (
+        <>
       {/* Resizable & Scrollable Quick Views Section (System Filters + Smart-Ranked Tags) */}
       <div
         data-testid="quick-views-panel"
@@ -829,6 +928,8 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
             </div>
           </div>
         </div>
+      )}
+        </>
       )}
 
       {/* People & Tags Header + Icon-Only Sort Controls + Copy Tags */}

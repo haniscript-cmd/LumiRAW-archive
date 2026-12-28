@@ -59,7 +59,7 @@ import {
   scanExternalEditors,
 } from '../utils/externalEditors';
 
-import { LumiUpdateStatus } from '../utils/nativeBridge';
+import { getLumiNative, LumiUpdateStatus } from '../utils/nativeBridge';
 
 interface SettingsModalProps {
   open: boolean;
@@ -77,6 +77,7 @@ interface SettingsModalProps {
   onCheckForUpdates?: () => void;
   onDownloadUpdate?: () => void;
   onInstallUpdate?: () => void;
+  defaultProjectsDirFallback?: string;
 }
 
 type SettingsTabId = 'themes' | 'editors' | 'workflow' | 'grid' | 'export' | 'diagnostics';
@@ -313,6 +314,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onCheckForUpdates,
   onDownloadUpdate,
   onInstallUpdate,
+  defaultProjectsDirFallback = '',
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTabId>('themes');
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -1278,6 +1280,59 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   checked={settings.confirmBeforeBulkDelete}
                   onChange={(v) => onUpdateSettings({ confirmBeforeBulkDelete: v })}
                 />
+
+                <div
+                  data-testid="settings-default-projects-dir"
+                  className="pt-4 border-t border-neutral-800/70 space-y-2"
+                >
+                  <div>
+                    <div className="text-xs font-semibold text-neutral-100">
+                      Default Projects Folder
+                    </div>
+                    <div className="text-[11px] text-neutral-500">
+                      New projects automatically save as <span className="font-mono">.lumiraw</span> files inside this central folder in the desktop app.
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      data-testid="settings-default-projects-dir-input"
+                      value={settings.defaultProjectsDir || ''}
+                      onChange={(e) => onUpdateSettings({ defaultProjectsDir: e.target.value })}
+                      placeholder={
+                        defaultProjectsDirFallback || 'Documents/LumiRAW Projects (default)'
+                      }
+                      className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#0F1012] border border-neutral-800 text-xs font-mono text-neutral-200 placeholder-neutral-500 focus:outline-none focus:border-[var(--st-accent)]"
+                    />
+                    <button
+                      type="button"
+                      data-testid="settings-default-projects-browse-btn"
+                      onClick={async () => {
+                        const native = getLumiNative();
+                        if (native?.fs?.pickDirectory) {
+                          const picked = await native.fs.pickDirectory(
+                            settings.defaultProjectsDir || defaultProjectsDirFallback || undefined
+                          );
+                          if (picked) onUpdateSettings({ defaultProjectsDir: picked });
+                        }
+                      }}
+                      className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-700 border border-neutral-700/80 text-xs font-medium text-neutral-200 flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      <span>Browse</span>
+                    </button>
+                    {settings.defaultProjectsDir && (
+                      <button
+                        type="button"
+                        data-testid="settings-default-projects-reset-btn"
+                        onClick={() => onUpdateSettings({ defaultProjectsDir: '' })}
+                        className="h-8 px-2.5 rounded-lg bg-transparent hover:bg-[#1B1D21] border border-neutral-800 text-[11px] text-neutral-400 hover:text-neutral-200 transition-colors shrink-0 cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                </div>
               </div>
             )}
 

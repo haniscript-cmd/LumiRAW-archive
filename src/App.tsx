@@ -31,6 +31,7 @@ import {
   Minimize2,
   Minus,
   Plus,
+  RefreshCw,
   RotateCcw,
   RotateCw,
   ScanFace,
@@ -141,11 +142,14 @@ import {
   discoverSubfoldersFromFileList,
   ensureProjectSources,
   filterPhotosByEnabledSources,
+  filterPhotosByFolderSelection,
   findParentSourceForFolder,
+  groupScannedEntriesBySubfolder,
   mergeIncomingSourcePhotos,
   reconcileResyncedSourcePhotos,
   removeProjectSource,
   renameProjectSource,
+  resolveSourceDiskPath,
   syncSourcePhotoCounts,
   toggleProjectSourceEnabled,
 } from './utils/projectSources';
@@ -177,7 +181,12 @@ import {
   openProjectFromElectronDialog,
   saveProjectToFile,
 } from './utils/projectFile';
-import { buildLumiMediaUrl, getLumiNative, LumiUpdateStatus } from './utils/nativeBridge';
+import {
+  buildLumiMediaUrl,
+  getLumiNative,
+  LumiUpdateStatus,
+  resolvePhotoDiskPath,
+} from './utils/nativeBridge';
 import { createPrioritizedQueue } from './utils/thumbQueue';
 import {
   installGlobalErrorHandlers,
@@ -258,6 +267,11 @@ export default function App() {
   const [folderName, setFolderName] = useState<string>('Catalog_1');
   const [dirHandle, setDirHandle] = useState<any | null>(null);
   const [projectSources, setProjectSources] = useState<ProjectSource[]>([]);
+  const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
+  const [includeSubfolders, setIncludeSubfolders] = useState<boolean>(true);
+  const [sidebarTopTab, setSidebarTopTab] = useState<'catalog' | 'folders'>('catalog');
+  const [offlineSourceIds, setOfflineSourceIds] = useState<Set<string>>(() => new Set());
+  const [defaultProjectsDirFallback, setDefaultProjectsDirFallback] = useState<string>('');
   const [categories, setCategories] = useState<Category[]>(getInitialCategories);
   const [photos, setPhotos] = useState<PhotoAsset[]>([]);
   const [contactSheetCrops, setContactSheetCrops] = useState<
@@ -337,6 +351,58 @@ export default function App() {
       unsubscribe();
     };
   }, []);
+
+  // Resolve Electron default projects directory (<Documents>/LumiRAW Projects)
+  useEffect(() => {
+    const native = getLumiNative();
+    if (!native?.fs?.getDefaultProjectsDir) return;
+    let mounted = true;
+    void native.fs
+      .getDefaultProjectsDir()
+      .then((dir) => {
+        if (mounted && dir) setDefaultProjectsDirFallback(dir);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // Detect offline/unreachable root source paths in Electron (e.g., unplugged external drive)
+  useEffect(() => {
+    const native = getLumiNative();
+    if (!native?.fs?.stat) {
+      setOfflineSourceIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+    const sourcesWithPaths = projectSources.filter(
+      (s) => s.kind === 'folder' && !s.parentSourceId && Boolean(s.diskPath)
+    );
+    if (sourcesWithPaths.length === 0) {
+      setOfflineSourceIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const nextOffline = new Set<string>();
+      for (const s of sourcesWithPaths) {
+        try {
+          const st = await native.fs.stat(s.diskPath!);
+          if (!st?.exists || !st?.isDirectory) {
+            nextOffline.add(s.id);
+          }
+        } catch {
+          nextOffline.add(s.id);
+        }
+      }
+      if (!cancelled) {
+        setOfflineSourceIds(nextOffline);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [projectSources]);
 
   const handleCheckForUpdates = useCallback(async () => {
     const native = getLumiNative();
@@ -501,6 +567,7 @@ export default function App() {
     rootFolderName: string;
     rootEntries: RawFileEntry[];
     rootDirHandle: any | null;
+    rootDiskPath?: string;
     subfolders: DiscoveredSubfolder[];
     intent: { mode: 'auto' | 'append' | 'replace' | 'resync'; resyncSourceId?: string };
   } | null>(null);
@@ -944,10 +1011,22 @@ export default function App() {
     [photos, liveProjectSources]
   );
 
-  // Compute visible filtered AND sorted photos (including disabled sources, excluded tags, rating & EXIF facets)
+  // Narrow further by selected node in Folder Tree (combines cleanly with all Catalog & Tag filters)
+  const folderScopedPhotos = useMemo(
+    () =>
+      filterPhotosByFolderSelection(
+        visibleSourcePhotos,
+        liveProjectSources,
+        selectedFolderId,
+        includeSubfolders
+      ),
+    [visibleSourcePhotos, liveProjectSources, selectedFolderId, includeSubfolders]
+  );
+
+  // Compute visible filtered AND sorted photos (including disabled sources, folder tree, excluded tags, rating & EXIF facets)
   const filteredPhotos = useMemo(() => {
     const filtered = computeFilteredPhotos(
-      visibleSourcePhotos,
+      folderScopedPhotos,
       filterMode,
       selectedCategoryIds,
       formatFilter,
@@ -958,7 +1037,7 @@ export default function App() {
     );
     return sortPhotosForGrid(filtered, categories, gridSortBy, gridSortDir);
   }, [
-    visibleSourcePhotos,
+    folderScopedPhotos,
     filterMode,
     selectedCategoryIds,
     formatFilter,
@@ -973,6 +1052,16 @@ export default function App() {
 
   const activeFilterChips = useMemo(() => {
     const chips: Array<{ id: string; label: string; tone?: 'amber' | 'rose' | 'sky'; onRemove: () => void }> = [];
+    if (selectedFolderId) {
+      const folderNode = liveProjectSources.find((s) => s.id === selectedFolderId);
+      if (folderNode) {
+        chips.push({
+          id: `folder-${selectedFolderId}`,
+          label: `Folder: ${folderNode.name}`,
+          onRemove: () => setSelectedFolderId(null),
+        });
+      }
+    }
     if (filterMode === 'untagged') {
       chips.push({ id: 'mode-untagged', label: 'Untagged', onRemove: () => setFilterMode('all') });
     } else if (filterMode === 'tagged') {
@@ -1116,6 +1205,7 @@ export default function App() {
         setFolderName(target.folderName);
         setDirHandle(target.dirHandle || null);
         setProjectSources(ensured.sources);
+        setSelectedFolderId(null);
         setCategories(target.categories);
         setPhotos(ensured.photos);
         setContactSheetCrops(target.contactSheetCrops || {});
@@ -1182,6 +1272,7 @@ export default function App() {
         setFolderName(newFolderName);
         setDirHandle(null);
         setProjectSources([]);
+        setSelectedFolderId(null);
         setCategories(freshCategories);
         setPhotos([]);
         setContactSheetCrops({});
@@ -1196,22 +1287,51 @@ export default function App() {
         setLastAnchorId(null);
         setDeletedBatches([]);
       });
-      notifyStatus(`Created new project "${newName}".`);
-      if (values?.sourceDir && values.sourceDir.trim()) {
-        pendingProjectSourceDirRef.current = {
-          projectId: newId,
-          sourceDir: values.sourceDir.trim(),
-        };
+      // Automatically save new project as <ProjectTitle>.lumiraw in central Default Projects Folder (Electron)
+      const effectiveDefaultDir =
+        (studioSettings.defaultProjectsDir || '').trim() || defaultProjectsDirFallback;
+      if (getLumiNative() && effectiveDefaultDir) {
+        void saveProjectToFile(newProj, {
+          promptForPath: false,
+          autoSaveDir: effectiveDefaultDir,
+        }).then((res) => {
+          if (res.ok && res.filePath) {
+            setProjects((prev) =>
+              prev.map((p) =>
+                p.id === newId
+                  ? {
+                      ...p,
+                      projectFilePath: res.filePath,
+                      saveDir: effectiveDefaultDir,
+                      lastSavedAt: res.savedAt,
+                      isDirty: false,
+                    }
+                  : p
+              )
+            );
+          }
+        });
       }
+      notifyStatus(`Created new project "${newName}".`);
     },
-    [syncedProjects, notifyStatus]
+    [
+      syncedProjects,
+      notifyStatus,
+      studioSettings.defaultProjectsDir,
+      defaultProjectsDirFallback,
+    ]
   );
 
   const handleSaveProjectToDisk = useCallback(
     async (projId: string, options?: { promptForPath?: boolean }): Promise<boolean> => {
       const target = syncedProjects.find((p) => p.id === projId);
       if (!target) return false;
-      const res = await saveProjectToFile(target, options);
+      const effectiveDefaultDir =
+        (studioSettings.defaultProjectsDir || '').trim() || defaultProjectsDirFallback;
+      const res = await saveProjectToFile(target, {
+        ...options,
+        autoSaveDir: options?.promptForPath ? undefined : effectiveDefaultDir,
+      });
       if (res.method === 'cancelled') return false;
       if (!res.ok) {
         notifyStatus(res.error || 'Could not save .lumiraw project file.');
@@ -1232,7 +1352,12 @@ export default function App() {
       notifyStatus(`Saved "${target.name}" (.lumiraw).`);
       return true;
     },
-    [syncedProjects, notifyStatus]
+    [
+      syncedProjects,
+      notifyStatus,
+      studioSettings.defaultProjectsDir,
+      defaultProjectsDirFallback,
+    ]
   );
 
   const handleOpenProjectFile = useCallback(async () => {
@@ -2972,6 +3097,7 @@ export default function App() {
         parentSourceId?: string;
         relativePath?: string;
         explicitSourceId?: string;
+        sourceDiskPath?: string;
       }
     ) => {
       // Partition incoming files so .xmp sidecars & companion rendered edits (e.g. DSC_1234-Edit.jpg)
@@ -3100,6 +3226,7 @@ export default function App() {
               ? {
                   ...s,
                   dirHandle: handle || s.dirHandle,
+                  ...(options?.sourceDiskPath ? { diskPath: options.sourceDiskPath } : {}),
                   lastSyncedAt: Date.now(),
                 }
               : s
@@ -3120,6 +3247,7 @@ export default function App() {
           photoCount: hydratedAssets.length,
           parentSourceId: options?.parentSourceId,
           relativePath: options?.relativePath,
+          diskPath: options?.sourceDiskPath,
         });
         const merged = mergeIncomingSourcePhotos(
           currentPhotos,
@@ -3154,6 +3282,7 @@ export default function App() {
           photoCount: hydratedAssets.length,
           parentSourceId: options?.parentSourceId,
           relativePath: options?.relativePath,
+          diskPath: options?.sourceDiskPath,
         });
         const taggedAssets = hydratedAssets.map((a) => ({
           ...a,
@@ -3198,6 +3327,52 @@ export default function App() {
     const win = window as any;
     const intent = pendingImportIntentRef.current;
     pendingImportIntentRef.current = { mode: 'auto' };
+
+    // Electron native directory dialog with real on-disk paths & subfolder tree detection
+    const native = getLumiNative();
+    if (native?.fs?.pickDirectory && native?.fs?.scanDirectory) {
+      const pickedDir = await native.fs.pickDirectory();
+      if (!pickedDir) return null;
+      try {
+        const scanned = await native.fs.scanDirectory(pickedDir, true);
+        const grouped = groupScannedEntriesBySubfolder(
+          pickedDir,
+          scanned || [],
+          (ext) => isSupportedPhotoExtension(ext) || (ext || '').toUpperCase() === 'XMP'
+        );
+        if (
+          studioSettings.promptSubfolderDiscovery &&
+          intent.mode !== 'resync' &&
+          grouped.subfolders.length > 0
+        ) {
+          setSubfolderPrompt({
+            rootFolderName: grouped.rootFolderName,
+            rootEntries: grouped.rootEntries,
+            rootDirHandle: null,
+            rootDiskPath: pickedDir,
+            subfolders: grouped.subfolders,
+            intent,
+          });
+          return null;
+        }
+        const allEntries: RawFileEntry[] = (scanned || []).map((entry) => ({
+          name: entry.name,
+          size: entry.size,
+          lastModified: entry.lastModified,
+          diskPath: entry.path,
+        }));
+        await ingestRawFileEntries(allEntries, grouped.rootFolderName, null, {
+          mode: intent.mode,
+          sourceKind: 'folder',
+          resyncSourceId: intent.resyncSourceId,
+          sourceDiskPath: pickedDir,
+        });
+      } catch (err) {
+        logError('import', `Failed to scan picked directory: ${pickedDir}`, err);
+        notifyStatus('Could not read the selected folder.');
+      }
+      return null;
+    }
 
     if (typeof win.showDirectoryPicker !== 'function') {
       pendingImportIntentRef.current = intent;
@@ -3248,7 +3423,7 @@ export default function App() {
       folderInputRef.current?.click();
       return null;
     }
-  }, [ingestRawFileEntries, projectSources, studioSettings.promptSubfolderDiscovery]);
+  }, [ingestRawFileEntries, notifyStatus, projectSources, studioSettings.promptSubfolderDiscovery]);
 
   // Loading Method 2 & 3: Direct File Input / webkitdirectory / Drag & Drop
   const handleFileListSelected = useCallback(
@@ -3343,20 +3518,23 @@ export default function App() {
           photoCount: rootAssets.length,
           parentSourceId: parentMatch?.parentSourceId,
           relativePath: parentMatch?.relativePath,
+          diskPath: prompt.rootDiskPath,
         }),
       ];
 
       let allIncoming: PhotoAsset[] = [...rootAssets];
       for (const sub of chosenSubs) {
         const subId = `src_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        const subEntries: RawFileEntry[] = sub.entries
-          ? (sub.entries as RawFileEntry[])
-          : (sub.files || []).map((file) => ({
-              name: file.name,
-              size: file.size,
-              lastModified: file.lastModified,
-              file,
-            }));
+        const subEntries: RawFileEntry[] = sub.nativeEntries
+          ? sub.nativeEntries
+          : sub.entries
+            ? (sub.entries as RawFileEntry[])
+            : (sub.files || []).map((file) => ({
+                name: file.name,
+                size: file.size,
+                lastModified: file.lastModified,
+                file,
+              }));
         const paired = pairFilesIntoAssets(subEntries).map((a) => ({
           ...a,
           id: `${subId}::${a.id}`,
@@ -3372,6 +3550,7 @@ export default function App() {
             photoCount: paired.length,
             parentSourceId: parentId,
             relativePath: sub.relativePath,
+            diskPath: sub.diskPath,
           })
         );
         allIncoming = allIncoming.concat(paired);
@@ -3554,15 +3733,42 @@ export default function App() {
       const res = removeProjectSource(projectSources, photos, sourceId);
       setProjectSources(res.nextSources);
       setPhotos(res.nextPhotos);
-      notifyStatus(`Removed source and ${res.removedCount} photo${res.removedCount === 1 ? '' : 's'}.`);
+      if (selectedFolderId === sourceId) {
+        setSelectedFolderId(null);
+      }
+      notifyStatus(`Removed folder from project (${res.removedCount} photo${res.removedCount === 1 ? '' : 's'} cleared from catalog).`);
     },
-    [projectSources, photos, notifyStatus]
+    [projectSources, photos, selectedFolderId, notifyStatus]
   );
 
   const handleResyncProjectSource = useCallback(
     async (sourceId: string) => {
       const src = projectSources.find((s) => s.id === sourceId);
       if (!src) return;
+
+      const resolvedDiskPath = resolveSourceDiskPath(src, projectSources);
+      const native = getLumiNative();
+      if (native?.fs?.scanDirectory && resolvedDiskPath) {
+        try {
+          const scanned = await native.fs.scanDirectory(resolvedDiskPath, false);
+          const entries: RawFileEntry[] = (scanned || []).map((entry) => ({
+            name: entry.name,
+            size: entry.size,
+            lastModified: entry.lastModified,
+            diskPath: entry.path,
+          }));
+          await ingestRawFileEntries(entries, src.name, null, {
+            mode: 'resync',
+            sourceKind: 'folder',
+            resyncSourceId: sourceId,
+            sourceDiskPath: resolvedDiskPath,
+          });
+          return;
+        } catch {
+          notifyStatus(`Could not reach "${src.name}" on disk. Use Relocate to pick a new path.`);
+          return;
+        }
+      }
 
       if (src.dirHandle && typeof src.dirHandle.values === 'function') {
         try {
@@ -3604,7 +3810,108 @@ export default function App() {
       pendingImportIntentRef.current = { mode: 'resync', resyncSourceId: sourceId };
       handlePickNativeDirectory();
     },
-    [projectSources, ingestRawFileEntries, handlePickNativeDirectory]
+    [projectSources, ingestRawFileEntries, handlePickNativeDirectory, notifyStatus]
+  );
+
+  const handleResyncAllSources = useCallback(async () => {
+    const folderSources = projectSources.filter((s) => s.kind === 'folder');
+    if (folderSources.length === 0) {
+      notifyStatus('No folder sources to resync.');
+      return;
+    }
+    for (const src of folderSources) {
+      await handleResyncProjectSource(src.id);
+    }
+  }, [projectSources, handleResyncProjectSource, notifyStatus]);
+
+  const handleRelocateProjectSource = useCallback(
+    async (sourceId: string) => {
+      const src = projectSources.find((s) => s.id === sourceId);
+      if (!src) return;
+      const native = getLumiNative();
+      if (native?.fs?.pickDirectory) {
+        const picked = await native.fs.pickDirectory(src.diskPath || undefined);
+        if (!picked) return;
+        const folderLabel = picked.split(/[\\/]/).filter(Boolean).pop() || src.name;
+        setProjectSources((prev) =>
+          prev.map((s) =>
+            s.id === sourceId ? { ...s, diskPath: picked, name: folderLabel } : s
+          )
+        );
+        setOfflineSourceIds((prev) => {
+          const next = new Set(prev);
+          next.delete(sourceId);
+          return next;
+        });
+        notifyStatus(`Relocated "${folderLabel}". Resyncing files…`);
+        if (native.fs.scanDirectory) {
+          try {
+            const scanned = await native.fs.scanDirectory(picked, false);
+            const entries: RawFileEntry[] = (scanned || []).map((entry) => ({
+              name: entry.name,
+              size: entry.size,
+              lastModified: entry.lastModified,
+              diskPath: entry.path,
+            }));
+            await ingestRawFileEntries(entries, folderLabel, null, {
+              mode: 'resync',
+              sourceKind: 'folder',
+              resyncSourceId: sourceId,
+              sourceDiskPath: picked,
+            });
+          } catch {
+            // Leave relocated path attached
+          }
+        }
+        return;
+      }
+      pendingImportIntentRef.current = { mode: 'resync', resyncSourceId: sourceId };
+      handlePickNativeDirectory();
+    },
+    [projectSources, ingestRawFileEntries, handlePickNativeDirectory, notifyStatus]
+  );
+
+  const handleRevealPhotoInExplorer = useCallback(
+    async (photo: PhotoAsset) => {
+      const diskPath = resolvePhotoDiskPath(photo, 'any');
+      const native = getLumiNative();
+      if (!native) {
+        notifyStatus('Open in Explorer is available in the LumiRaw desktop app.');
+        return;
+      }
+      if (!diskPath) {
+        notifyStatus('No on-disk file path is attached to this photo.');
+        return;
+      }
+      const reveal = native.revealInExplorer || native.fs?.revealInExplorer;
+      const ok = reveal
+        ? await reveal(diskPath)
+        : await native.openFolderInExplorer(diskPath);
+      if (!ok) {
+        notifyStatus('Could not locate this file in Windows Explorer.');
+      }
+    },
+    [notifyStatus]
+  );
+
+  const handleOpenFolderSourceInExplorer = useCallback(
+    async (source: ProjectSource) => {
+      const native = getLumiNative();
+      if (!native) {
+        notifyStatus('Open in Explorer is available in the LumiRaw desktop app.');
+        return;
+      }
+      const targetPath = resolveSourceDiskPath(source, projectSources);
+      if (!targetPath) {
+        notifyStatus(`No on-disk path stored for "${source.name}".`);
+        return;
+      }
+      const ok = await native.openFolderInExplorer(targetPath);
+      if (!ok) {
+        notifyStatus(`Could not open "${source.name}" in Windows Explorer.`);
+      }
+    },
+    [projectSources, notifyStatus]
   );
 
   // Reset workspace (clears IndexedDB auto-save and returns to a clean empty catalog)
@@ -3774,6 +4081,7 @@ export default function App() {
   }, []);
   const handleClearAllFilters = useCallback(() => {
     setFilterMode('all');
+    setSelectedFolderId(null);
     setSelectedCategoryIds([]);
     setExcludedCategoryIds([]);
     setRatingFilter(null);
@@ -4451,6 +4759,14 @@ export default function App() {
             void handleLaunchInExternalEditor('lightroom', effectivePhotos);
           },
         },
+        {
+          id: 'reveal-in-explorer',
+          label: 'Open in Explorer',
+          icon: <FolderOpen className="w-3.5 h-3.5 text-neutral-300" />,
+          onSelect: () => {
+            void handleRevealPhotoInExplorer(clickedPhoto);
+          },
+        },
         ...(loupeActions && loupeActions.canToggleEdited
           ? [
               {
@@ -4547,7 +4863,51 @@ export default function App() {
       handleSetRating,
       handleDeletePhotosFromCatalog,
       handleLaunchInExternalEditor,
+      handleRevealPhotoInExplorer,
       recordCategoryUsage,
+    ]
+  );
+
+  const openFolderContextMenu = useCallback(
+    (e: React.MouseEvent, source: ProjectSource) => {
+      e.preventDefault();
+      e.stopPropagation();
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        items: [
+          { id: 'hdr-folder', type: 'header', label: source.name },
+          {
+            id: 'folder-open-explorer',
+            label: 'Open in Explorer',
+            icon: <FolderOpen className="w-3.5 h-3.5 text-neutral-300" />,
+            onSelect: () => {
+              void handleOpenFolderSourceInExplorer(source);
+            },
+          },
+          {
+            id: 'folder-resync',
+            label: 'Resync Folder',
+            icon: <RefreshCw className="w-3.5 h-3.5 text-neutral-300" />,
+            onSelect: () => {
+              void handleResyncProjectSource(source.id);
+            },
+          },
+          { id: 'sep-folder', type: 'separator' },
+          {
+            id: 'folder-remove-project',
+            label: 'Remove from Project',
+            danger: true,
+            icon: <Trash2 className="w-3.5 h-3.5" />,
+            onSelect: () => handleRemoveProjectSource(source.id),
+          },
+        ],
+      });
+    },
+    [
+      handleOpenFolderSourceInExplorer,
+      handleResyncProjectSource,
+      handleRemoveProjectSource,
     ]
   );
 
@@ -5734,7 +6094,7 @@ export default function App() {
           </button>
         </div>
 
-        {/* Right: Grouped Open Folder (single restrained primary accent) + calm Sources control */}
+        {/* Right: Responsive narrow-viewport search only (Open Folder & Sources moved to unified Folder Tree) */}
         <div className="relative z-10 flex items-center gap-1.5 h-full pb-px shrink-0">
           <div className="lg:hidden w-32 sm:w-40 min-w-0">
             <GlobalSearchBar
@@ -5745,28 +6105,6 @@ export default function App() {
               onSelectTag={handleGlobalSearchSelectTag}
             />
           </div>
-          <button
-            type="button"
-            data-testid="open-folder-btn"
-            onClick={handlePickNativeDirectory}
-            className="h-6 px-2.5 text-[11px] font-semibold text-neutral-950 bg-amber-500 hover:bg-amber-400 rounded-md transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer"
-          >
-            <FolderOpen className="w-3 h-3 shrink-0" />
-            <span>Open Folder</span>
-          </button>
-          <button
-            type="button"
-            data-testid="open-project-sources-btn"
-            onClick={handleOpenProjectSources}
-            title="Manage multiple input folders and file batches for this project"
-            className="h-6 px-2.5 rounded-md bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-800/80 text-[11px] font-medium text-neutral-200 flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-          >
-            <Layers className="w-3 h-3 text-neutral-400 shrink-0" />
-            <span>Sources</span>
-            <span className="font-mono text-[10px] px-1 rounded bg-[#0F1012] border border-neutral-800/80 text-neutral-300 tabular-nums leading-tight">
-              {liveProjectSources.length}
-            </span>
-          </button>
         </div>
       </div>
       )}
@@ -5806,7 +6144,7 @@ export default function App() {
       <main className="flex-1 min-h-0 flex overflow-hidden relative">
         {activeWorkspace === 'catalog' && (
         <>
-        {/* Zone 1: Left Resizable & Collapsible Column (Row 1: Import RAW / .JPG | Row 2+: Sidebar) */}
+        {/* Zone 1: Left Resizable & Collapsible Column (Catalog | Folders flush under PROJECTS bar) */}
         <div
           data-testid="left-sidebar-column"
           style={sidebarCollapsed ? undefined : { width: `${panelSizes.sidebarWidth}px` }}
@@ -5814,31 +6152,6 @@ export default function App() {
             sidebarCollapsed ? 'w-12 border-r border-neutral-800/80' : ''
           }`}
         >
-          {/* Row 1 Left Slot: Height locked to h-10 flush with Grid toolbar & Loupe Row 1 */}
-          <div
-            data-testid="sidebar-import-bar"
-            className={`h-10 bg-[#141518] border-b border-neutral-800/80 flex items-center shrink-0 ${
-              sidebarCollapsed ? 'justify-center px-1.5' : 'px-2.5'
-            }`}
-          >
-            <button
-              type="button"
-              data-testid="import-raw-jpg-btn"
-              onClick={() => {
-                pendingImportIntentRef.current = { mode: 'auto' };
-                fileInputRef.current?.click();
-              }}
-              aria-label="Import RAW and JPG files"
-              title="Import Camera RAW (.CR3, .CR2, .ARW, .NEF, .RAF, .DNG, .ORF, .RW2, .PEF) & .JPG files"
-              className={`rounded-md bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-xs font-medium text-neutral-200 flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
-                sidebarCollapsed ? 'h-7 w-7 p-0' : 'h-7 w-full px-2.5'
-              }`}
-            >
-              <UploadCloud className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-              {!sidebarCollapsed && <span className="truncate">Import RAW / .JPG</span>}
-            </button>
-          </div>
-
           <CategorySidebar
             collapsed={sidebarCollapsed}
             width={panelSizes.sidebarWidth}
@@ -5883,6 +6196,19 @@ export default function App() {
             onCategoryContextMenu={openCategoryContextMenu}
             onQuickViewTagContextMenu={openCategoryContextMenu}
             onSidebarEmptyContextMenu={openSidebarEmptyContextMenu}
+            sources={liveProjectSources}
+            selectedFolderId={selectedFolderId}
+            onSelectFolder={setSelectedFolderId}
+            includeSubfolders={includeSubfolders}
+            onToggleIncludeSubfolders={() => setIncludeSubfolders((v) => !v)}
+            offlineSourceIds={offlineSourceIds}
+            onAddFolderSource={handleAddFolderSource}
+            onAddFilesSource={handleAddFilesSource}
+            onResyncAllSources={() => void handleResyncAllSources()}
+            onRelocateSource={(id) => void handleRelocateProjectSource(id)}
+            onFolderContextMenu={openFolderContextMenu}
+            activeTopTab={sidebarTopTab}
+            onChangeTopTab={setSidebarTopTab}
           />
         </div>
 
@@ -5935,6 +6261,7 @@ export default function App() {
                 showHoverMetadataInJustified={studioSettings.showHoverMetadataInJustified}
                 onPhotoDimensionsLoaded={handlePhotoDimensionsLoaded}
                 onVisiblePhotoIdsChange={handleVisiblePhotoIdsChange}
+                onAddSourceFolder={handleAddFolderSource}
               />
             </div>
           )}
@@ -6052,6 +6379,7 @@ export default function App() {
                   showHoverMetadataInJustified={studioSettings.showHoverMetadataInJustified}
                   onPhotoDimensionsLoaded={handlePhotoDimensionsLoaded}
                   onVisiblePhotoIdsChange={handleVisiblePhotoIdsChange}
+                  onAddSourceFolder={handleAddFolderSource}
                 />
               </div>
 
@@ -6373,6 +6701,7 @@ export default function App() {
         onCheckForUpdates={handleCheckForUpdates}
         onDownloadUpdate={handleDownloadUpdate}
         onInstallUpdate={handleInstallUpdateNow}
+        defaultProjectsDirFallback={defaultProjectsDirFallback}
       />
 
       {/* Subfolder Discovery Modal */}
@@ -6395,6 +6724,7 @@ export default function App() {
             : null
         }
         defaultName={`Project ${syncedProjects.length + 1}`}
+        defaultProjectsDir={(studioSettings.defaultProjectsDir || '').trim() || defaultProjectsDirFallback}
         onClose={() => setProjectModalState((s) => ({ ...s, open: false }))}
         onSubmit={(values) => {
           if (projectModalState.mode === 'edit' && projectModalState.projectId) {

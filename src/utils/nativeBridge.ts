@@ -26,6 +26,8 @@ export interface LumiNativeFsApi {
     filters?: Array<{ name: string; extensions: string[] }>;
   }) => Promise<string[]>;
   openFolderInExplorer: (targetPath: string) => Promise<boolean>;
+  revealInExplorer?: (targetPath: string) => Promise<boolean>;
+  getDefaultProjectsDir?: () => Promise<string>;
   scanDirectory: (dirPath: string, recursive?: boolean) => Promise<LumiNativeScanEntry[]>;
   stat: (targetPath: string) => Promise<{
     exists: boolean;
@@ -140,6 +142,7 @@ export interface LumiNativeBridge {
   platform: string;
   getPathForFile: (file: File) => string;
   openFolderInExplorer: (targetPath: string) => Promise<boolean>;
+  revealInExplorer?: (targetPath: string) => Promise<boolean>;
   window: LumiNativeWindowApi;
   fs: LumiNativeFsApi;
   drag: {

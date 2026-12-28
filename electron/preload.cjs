@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld('lumiNative', Object.freeze({
     }
   },
   openFolderInExplorer: (targetPath) => ipcRenderer.invoke('fs:openFolderInExplorer', targetPath),
+  revealInExplorer: (targetPath) => ipcRenderer.invoke('fs:revealInExplorer', targetPath),
   window: Object.freeze({
     minimize: () => ipcRenderer.invoke('window:minimize'),
     maximize: () => ipcRenderer.invoke('window:maximize'),
@@ -47,6 +48,8 @@ contextBridge.exposeInMainWorld('lumiNative', Object.freeze({
     pickDirectory: (defaultPath) => ipcRenderer.invoke('fs:pickDirectory', defaultPath),
     pickFiles: (options) => ipcRenderer.invoke('fs:pickFiles', options),
     openFolderInExplorer: (targetPath) => ipcRenderer.invoke('fs:openFolderInExplorer', targetPath),
+    revealInExplorer: (targetPath) => ipcRenderer.invoke('fs:revealInExplorer', targetPath),
+    getDefaultProjectsDir: () => ipcRenderer.invoke('fs:getDefaultProjectsDir'),
     scanDirectory: (dirPath, recursive = true) => ipcRenderer.invoke('fs:scanDirectory', dirPath, Boolean(recursive)),
     stat: (targetPath) => ipcRenderer.invoke('fs:stat', targetPath),
     listDir: (dirPath) => ipcRenderer.invoke('fs:listDir', dirPath),

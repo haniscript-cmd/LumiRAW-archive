@@ -63,6 +63,7 @@ interface ProjectModalProps {
   onAddFilesSource?: () => void;
   onToggleSource?: (sourceId: string) => void;
   onRemoveSource?: (sourceId: string) => void;
+  defaultProjectsDir?: string;
 }
 
 type EditTab = 'general' | 'sources';
@@ -80,6 +81,7 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
   onAddFilesSource,
   onToggleSource,
   onRemoveSource,
+  defaultProjectsDir = '',
 }) => {
   const [activeTab, setActiveTab] = useState<EditTab>('general');
   const [name, setName] = useState(defaultName);
@@ -220,8 +222,14 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
               </h2>
               <p className="text-[11px] text-neutral-400 truncate">
                 {mode === 'edit'
-                  ? `Format: .lumiraw · ${project?.isDirty ? 'Unsaved changes' : `Last saved ${formatLastSavedLabel(project?.lastSavedAt)}`}`
-                  : 'Configure project details, color badge, and .lumiraw save location'}
+                  ? `Format: .lumiraw · ${
+                      project?.isDirty
+                        ? 'Unsaved changes'
+                        : project?.lastSavedAt
+                          ? `Last saved ${formatLastSavedLabel(project.lastSavedAt)}`
+                          : 'Not saved yet'
+                    }`
+                  : 'Create an instant project workspace — add folders any time'}
               </p>
             </div>
           </div>
@@ -395,79 +403,54 @@ export const ProjectModal: React.FC<ProjectModalProps> = ({
                 </div>
 
                 {mode === 'new' && (
-                  <div className="space-y-1.5">
-                    <label className="block text-[11px] font-medium text-neutral-300">
-                      Source Folder <span className="text-neutral-500 font-normal">(auto-imports photos)</span>
-                    </label>
-                    <div className="flex items-center gap-2">
-                      <input
-                        type="text"
-                        data-testid="project-modal-source-dir-input"
-                        value={sourceDir}
-                        onChange={(e) => {
-                          const next = e.target.value;
-                          setSourceDir(next);
-                          if (!saveDirEditedManually) setSaveDir(next);
-                        }}
-                        placeholder={
-                          isElectron
-                            ? 'Select photo folder to scan & import...'
-                            : 'Optional source folder label'
-                        }
-                        className="flex-1 h-9 px-3 rounded-lg bg-[#0F1012] border border-neutral-800 text-xs font-mono text-neutral-200 placeholder-neutral-500 focus:outline-none focus:border-[var(--st-accent)]"
-                      />
-                      <button
-                        type="button"
-                        data-testid="project-modal-browse-source-btn"
-                        onClick={handleBrowseSourceDir}
-                        className="h-9 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-700 border border-neutral-700/80 text-xs font-medium text-neutral-200 flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
-                      >
-                        <FolderOpen className="w-3.5 h-3.5" />
-                        <span>Browse</span>
-                      </button>
+                  <p className="text-[11px] text-neutral-500 pt-1">
+                    {isElectron
+                      ? `Auto-saves as .lumiraw in ${defaultProjectsDir || 'Documents/LumiRAW Projects'}.`
+                      : 'Add source folders or drag RAW / JPG files right after creating the project.'}
+                  </p>
+                )}
+
+                {mode === 'edit' && (
+                  <div
+                    data-testid="project-modal-file-location"
+                    className="rounded-xl bg-[#0F1012] border border-neutral-800/90 p-3.5 space-y-2.5"
+                  >
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="min-w-0 space-y-1">
+                        <div className="text-[11px] font-medium text-neutral-200">
+                          Project File Location (.lumiraw)
+                        </div>
+                        <p
+                          data-testid="project-modal-file-path"
+                          className="text-[11px] font-mono text-neutral-400 break-all"
+                        >
+                          {project?.projectFilePath ||
+                            (defaultProjectsDir
+                              ? `${defaultProjectsDir.replace(/[\\/]+$/, '')}/${name.trim() || project?.name || 'project'}.lumiraw`
+                              : 'Not saved to disk yet')}
+                        </p>
+                      </div>
+                      {onSaveAs && (
+                        <button
+                          type="button"
+                          data-testid="project-modal-change-location-btn"
+                          onClick={onSaveAs}
+                          className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-700 border border-neutral-700/80 text-[11px] font-medium text-neutral-200 flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer"
+                        >
+                          <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                          <span>Change Location / Save As…</span>
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[10.5px] text-neutral-500 border-t border-neutral-800/70 pt-2">
+                      <Clock className="w-3 h-3 shrink-0" />
+                      <span>
+                        Last saved: {formatLastSavedLabel(project?.lastSavedAt)}
+                        {project?.isDirty ? ' · Unsaved changes pending' : ''}
+                      </span>
                     </div>
                   </div>
                 )}
-
-                <div className="space-y-1.5">
-                  <label className="block text-[11px] font-medium text-neutral-300">
-                    Project Save Location{' '}
-                    {mode === 'new' && !saveDirEditedManually && sourceDir && (
-                      <span className="text-neutral-500 font-normal">(defaults to Source Folder)</span>
-                    )}
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      data-testid="project-modal-save-dir-input"
-                      value={saveDir}
-                      onChange={(e) => {
-                        setSaveDir(e.target.value);
-                        setSaveDirEditedManually(true);
-                      }}
-                      placeholder={
-                        isElectron
-                          ? 'Choose folder for .lumiraw project file...'
-                          : 'Optional folder label (saves via browser download)'
-                      }
-                      className="flex-1 h-9 px-3 rounded-lg bg-[#0F1012] border border-neutral-800 text-xs font-mono text-neutral-200 placeholder-neutral-500 focus:outline-none focus:border-[var(--st-accent)]"
-                    />
-                    <button
-                      type="button"
-                      data-testid="project-modal-browse-save-btn"
-                      onClick={handleBrowseSaveDir}
-                      className="h-9 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-700 border border-neutral-700/80 text-xs font-medium text-neutral-200 flex items-center gap-1.5 transition-colors cursor-pointer shrink-0"
-                    >
-                      <FolderOpen className="w-3.5 h-3.5" />
-                      <span>Browse</span>
-                    </button>
-                  </div>
-                  {mode === 'edit' && project?.projectFilePath && (
-                    <p className="text-[10px] font-mono text-neutral-500 truncate">
-                      File: {project.projectFilePath}
-                    </p>
-                  )}
-                </div>
               </>
             )}
 

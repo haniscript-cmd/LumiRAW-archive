@@ -17,6 +17,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   copyIncludesFilenamesText: false,
   showHoverMetadataInJustified: true,
   promptSubfolderDiscovery: true,
+  defaultProjectsDir: '',
   fonts: { ...DEFAULT_FONT_SETTINGS },
   externalEditors: {
     photoshop: { ...DEFAULT_EXTERNAL_EDITORS.photoshop },

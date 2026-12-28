@@ -18,6 +18,14 @@ export function sanitizeProjectFilename(name: string): string {
     : `${base}${LUMIRAW_EXTENSION}`;
 }
 
+export function joinProjectFilePath(dir: string, projectName: string): string {
+  const cleanDir = (dir || '').trim().replace(/[\\/]+$/, '');
+  const filename = sanitizeProjectFilename(projectName);
+  if (!cleanDir) return filename;
+  const sep = cleanDir.includes('\\') && !cleanDir.includes('/') ? '\\' : '/';
+  return `${cleanDir}${sep}${filename}`;
+}
+
 export function serializeLumiRawProject(project: StudioProject): LumiRawProjectFile {
   const photosMap: LumiRawProjectFile['photos'] = {};
   for (const photo of project.photos) {
@@ -65,7 +73,9 @@ export function serializeLumiRawProject(project: StudioProject): LumiRawProjectF
       enabled: s.enabled,
       photoCount: s.photoCount,
       addedAt: s.addedAt,
+      ...(s.parentSourceId ? { parentSourceId: s.parentSourceId } : {}),
       ...(s.relativePath ? { relativePath: s.relativePath } : {}),
+      ...(s.diskPath ? { diskPath: s.diskPath } : {}),
     })),
     categories: project.categories.map((c) => ({ ...c })),
     contactSheetCrops: { ...(project.contactSheetCrops || {}) },
@@ -165,7 +175,7 @@ export interface SaveProjectFileResult {
 
 export async function saveProjectToFile(
   project: StudioProject,
-  options: { promptForPath?: boolean } = {}
+  options: { promptForPath?: boolean; autoSaveDir?: string } = {}
 ): Promise<SaveProjectFileResult> {
   const serialized = serializeLumiRawProject(project);
   const jsonText = JSON.stringify(serialized, null, 2);
@@ -176,8 +186,14 @@ export async function saveProjectToFile(
   if (native) {
     try {
       let targetPath = !options.promptForPath ? project.projectFilePath : undefined;
+      if (!targetPath && !options.promptForPath && options.autoSaveDir?.trim()) {
+        targetPath = joinProjectFilePath(options.autoSaveDir.trim(), project.name);
+      }
       if (!targetPath) {
-        const picked = await native.fs.saveProjectDialog(defaultFileName, project.saveDir);
+        const picked = await native.fs.saveProjectDialog(
+          defaultFileName,
+          project.saveDir || options.autoSaveDir
+        );
         if (!picked) {
           return { ok: false, savedAt: now, method: 'cancelled' };
         }
