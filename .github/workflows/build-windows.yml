@@ -19,14 +19,13 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
-          cache: npm
+          node-version: 22
 
       - name: Install project dependencies
         run: npm install --no-audit --no-fund
 
       - name: Install Electron build toolchain
-        run: npm install --no-save --no-audit --no-fund electron electron-builder
+        run: npm install --save-dev --no-audit --no-fund electron electron-builder
 
       - name: Build production web bundle for Electron
         env:
