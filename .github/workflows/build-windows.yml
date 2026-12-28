@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-windows:
     runs-on: windows-latest
@@ -24,7 +28,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Auto-bump patch version on manual dispatch
+      - name: Auto-bump patch version and push tag on manual dispatch
         if: github.event_name == 'workflow_dispatch'
         shell: bash
         run: |
@@ -36,7 +40,9 @@ jobs:
           git add package.json
           if [ -f package-lock.json ]; then git add package-lock.json; fi
           git commit -m "chore(release): bump version to ${NEW_VER} [skip ci]"
-          git push origin HEAD:${GITHUB_REF_NAME}
+          git tag -f "${NEW_VER}"
+          git push origin "HEAD:${GITHUB_REF_NAME}"
+          git push origin "refs/tags/${NEW_VER}"
 
       - name: Resolve version on tag push
         if: startsWith(github.ref, 'refs/tags/v')
@@ -55,10 +61,30 @@ jobs:
           ELECTRON_BUILD: 'true'
         run: npm run build
 
-      - name: Package & publish NSIS Windows installer + auto-update metadata
+      - name: Package NSIS Windows installer & generate auto-update metadata
+        run: npx electron-builder --win nsis --publish never
+
+      - name: Verify auto-update metadata exists
+        shell: bash
+        run: |
+          ls -lh release/
+          test -f release/latest.yml
+
+      - name: Create/update GitHub Release and upload installer + metadata
+        uses: softprops/action-gh-release@v2
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: npx electron-builder --win nsis --publish always
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ env.APP_VERSION }}
+          name: LumiRaw ${{ env.APP_VERSION }}
+          draft: false
+          prerelease: false
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release/*.exe
+            release/*.blockmap
+            release/latest.yml
 
       - name: Upload Windows installer & auto-update metadata as artifact
         uses: actions/upload-artifact@v4
