@@ -3,10 +3,12 @@ productName: LumiRaw
 copyright: Copyright © 2026 LumiRaw
 directories:
   output: release
+npmRebuild: false
 files:
   - dist/**/*
   - electron/**/*
   - package.json
+  - '!node_modules/**/*'
 win:
   icon: public/LumiRaw.ico
   target:
