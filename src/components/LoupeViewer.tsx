@@ -85,6 +85,7 @@ interface LoupeViewerProps {
     photo: PhotoAsset,
     loupeActions?: LoupeContextMenuActions
   ) => void;
+  onHoverPhotoChange?: (photoId: string | null) => void;
   topBarLeftSlot?: React.ReactNode;
 }
 
@@ -127,6 +128,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
     onSetRating,
     onTriggerQuickTagHud,
     onPhotoContextMenu,
+    onHoverPhotoChange,
     topBarLeftSlot,
   }) => {
     const viewportRef = useRef<HTMLDivElement>(null);
@@ -926,6 +928,8 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
               key={item.id}
               type="button"
               onClick={() => onSelectPhotoById?.(item.id)}
+              onMouseEnter={() => onHoverPhotoChange?.(item.id)}
+              onMouseLeave={() => onHoverPhotoChange?.(null)}
               onContextMenu={(e) => {
                 if (onPhotoContextMenu) {
                   e.preventDefault();
@@ -1242,9 +1246,13 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
           ref={viewportRef}
           data-testid="loupe-canvas-viewport"
           onMouseDown={handleMouseDown}
+          onMouseEnter={() => onHoverPhotoChange?.(photo.id)}
           onMouseMove={handleViewportMouseMove}
           onMouseUp={handleMouseUp}
-          onMouseLeave={handleViewportMouseLeave}
+          onMouseLeave={() => {
+            handleViewportMouseLeave();
+            onHoverPhotoChange?.(null);
+          }}
           onDoubleClick={handleDoubleClick}
           draggable={isElectronEnvironment() && !canPan && !activeCompare && Boolean(resolvePhotoDiskPath(photo))}
           onDragStart={(e) => {

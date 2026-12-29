@@ -770,6 +770,26 @@ ipcMain.handle('fs:readFile', async (_event, rawPath) => {
   }
 });
 
+ipcMain.handle('fs:readFileHead', async (_event, rawPath, maxBytes) => {
+  const resolved = assertSafeAbsolutePath(rawPath, 'read head path');
+  const limit = Math.max(1024, Math.min(2 * 1024 * 1024, Number(maxBytes) || 262144));
+  let handle;
+  try {
+    handle = await fs.promises.open(resolved, 'r');
+    const buf = Buffer.allocUnsafe(limit);
+    const { bytesRead } = await handle.read(buf, 0, limit, 0);
+    const slice = buf.subarray(0, bytesRead);
+    return slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength);
+  } catch (err) {
+    writeMainLog('error', 'raw', `fs:readFileHead failed`, { path: resolved, error: err?.message || String(err) });
+    throw err;
+  } finally {
+    if (handle) {
+      await handle.close().catch(() => {});
+    }
+  }
+});
+
 ipcMain.handle('fs:writeFile', async (_event, rawPath, data) => {
   const resolved = assertSafeAbsolutePath(rawPath, 'write path');
   await fs.promises.mkdir(path.dirname(resolved), { recursive: true });
@@ -1313,7 +1333,7 @@ ipcMain.handle('updater:installNow', async () => {
     allowAppClose = true;
     isQuitting = true;
     setImmediate(() => {
-      updater.quitAndInstall(false, true);
+      updater.quitAndInstall(true, true);
     });
     return { ok: true };
   } catch (err) {

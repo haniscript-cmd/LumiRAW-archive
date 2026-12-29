@@ -390,13 +390,13 @@ export function pairFilesIntoAssets(entries: RawFileEntry[]): PhotoAsset[] {
       rating: 0,
       rotation: 0,
       exif: {
-        camera: hasRaw ? defaultCameraLabelForRawExt(rawExt) : 'JPEG',
-        lens: 'Standard Lens',
+        camera: hasRaw ? defaultCameraLabelForRawExt(rawExt) : '',
+        lens: hasRaw ? '' : '',
         focalLength: '—',
         aperture: '—',
         shutterSpeed: '—',
-        iso: 100,
-        dimensions: '6048 × 4024',
+        iso: 0,
+        dimensions: '',
       },
     });
   }

@@ -40,6 +40,7 @@ export interface LumiNativeFsApi {
     Array<{ name: string; isDirectory: boolean; isFile: boolean }>
   >;
   readFile: (filePath: string) => Promise<ArrayBuffer>;
+  readFileHead?: (filePath: string, maxBytes?: number) => Promise<ArrayBuffer>;
   writeFile: (
     filePath: string,
     data: ArrayBuffer | Uint8Array | string

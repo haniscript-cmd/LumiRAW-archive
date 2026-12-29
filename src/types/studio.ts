@@ -176,6 +176,10 @@ export interface ContactSheetCellCrop {
 
 export type FilterMode = 'all' | 'untagged' | 'tagged' | 'edited' | 'rejected';
 export type FormatFilter = 'ALL' | 'RAW' | 'NEF' | 'JPG' | 'RAW+JPG';
+export type FileTypeFilter =
+  | { kind: 'all' }
+  | { kind: 'jpeg' }
+  | { kind: 'raw'; ext?: string };
 export type ViewMode = 'grid' | 'loupe' | 'split' | 'compare';
 export type LoupeFitMode = 'fit' | 'fill' | 'actual';
 export type GridDisplayMode = 'grid' | 'justified' | 'list';
@@ -352,6 +356,8 @@ export interface StudioProject {
   filterMode: FilterMode;
   viewMode: ViewMode;
   thumbnailSize?: number;
+  /** Relative subfolder paths rejected by the user during smart Resync so they are not prompted again */
+  rejectedSubfolders?: string[];
   focusedPhotoId: string | null;
   createdAt: number;
   updatedAt: number;
@@ -374,6 +380,7 @@ export interface LumiRawProjectFile {
     thumbnailSize?: number;
     filterMode?: FilterMode;
     excludedCategoryIds?: string[];
+    rejectedSubfolders?: string[];
   };
   sources: Array<{
     id: string;

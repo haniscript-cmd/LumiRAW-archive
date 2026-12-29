@@ -28,6 +28,7 @@ import {
   Category,
   ExifFacetFilter,
   ExifFacetKey,
+  FileTypeFilter,
   FilterMode,
   PhotoAsset,
   ProjectSource,
@@ -46,6 +47,7 @@ import {
   buildRatingCounts,
   EXIF_SUB_SORT_KEYS,
 } from '../utils/exifAndRating';
+import { computeFileTypeCounts } from '../utils/releasePolish';
 import {
   clearActiveDraggedPhotoIds,
   decodeDraggedPhotoIds,
@@ -85,6 +87,8 @@ interface CategorySidebarProps {
   onChangeRatingFilter?: (next: RatingFilter) => void;
   exifFacetFilter?: ExifFacetFilter;
   onChangeExifFacetFilter?: (next: ExifFacetFilter) => void;
+  fileTypeFilter?: FileTypeFilter;
+  onChangeFileTypeFilter?: (next: FileTypeFilter) => void;
   onClearAllFilters?: () => void;
   activeBank: number;
   onCycleBank: () => void;
@@ -112,6 +116,13 @@ interface CategorySidebarProps {
   includeSubfolders?: boolean;
   onToggleIncludeSubfolders?: () => void;
   offlineSourceIds?: Set<string>;
+  unseenSourceIds?: Set<string>;
+  pendingNewSubfolders?: string[];
+  onAcceptAllNewSubfolders?: () => void;
+  onChooseNewSubfolders?: () => void;
+  onIgnoreNewSubfolders?: () => void;
+  onCreateTagsFromFolders?: () => void;
+  onDropPhotosToFolder?: (photoIds: string[], targetSourceId: string, mode: 'move' | 'copy') => void;
   onAddFolderSource?: () => void;
   onAddFilesSource?: () => void;
   onResyncAllSources?: () => void;
@@ -144,6 +155,8 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
   onChangeRatingFilter,
   exifFacetFilter = null,
   onChangeExifFacetFilter,
+  fileTypeFilter = { kind: 'all' },
+  onChangeFileTypeFilter,
   onClearAllFilters,
   activeBank,
   onCycleBank,
@@ -171,6 +184,13 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
   includeSubfolders = true,
   onToggleIncludeSubfolders,
   offlineSourceIds,
+  unseenSourceIds,
+  pendingNewSubfolders = [],
+  onAcceptAllNewSubfolders,
+  onChooseNewSubfolders,
+  onIgnoreNewSubfolders,
+  onCreateTagsFromFolders,
+  onDropPhotosToFolder,
   onAddFolderSource,
   onAddFilesSource,
   onResyncAllSources,
@@ -200,7 +220,11 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
   const [copyMenuOpen, setCopyMenuOpen] = useState(false);
   const [ratingsExpanded, setRatingsExpanded] = useState(true);
   const [exifExpanded, setExifExpanded] = useState(false);
+  const [fileTypeExpanded, setFileTypeExpanded] = useState(true);
+  const [rawExtsExpanded, setRawExtsExpanded] = useState(true);
   const [activeExifTab, setActiveExifTab] = useState<ExifFacetKey>('camera');
+
+  const fileTypeCounts = useMemo(() => computeFileTypeCounts(photos.filter((p) => !p.rejected)), [photos]);
 
   const addTagInputRef = useRef<HTMLInputElement>(null);
   const draggedPhotoCount = getActiveDraggedPhotoIds().length;
@@ -507,6 +531,13 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
               includeSubfolders={includeSubfolders}
               onToggleIncludeSubfolders={() => onToggleIncludeSubfolders?.()}
               offlineSourceIds={offlineSourceIds}
+              unseenSourceIds={unseenSourceIds}
+              pendingNewSubfolders={pendingNewSubfolders}
+              onAcceptAllNewSubfolders={onAcceptAllNewSubfolders}
+              onChooseNewSubfolders={onChooseNewSubfolders}
+              onIgnoreNewSubfolders={onIgnoreNewSubfolders}
+              onCreateTagsFromFolders={onCreateTagsFromFolders}
+              onDropPhotosToFolder={onDropPhotosToFolder}
               onAddFolderSource={onAddFolderSource}
               onAddFilesSource={onAddFilesSource}
               onResyncAllSources={onResyncAllSources}
@@ -700,6 +731,141 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
         onDragDelta={onResizeQuickViews}
         onReset={onResetQuickViewsHeight}
       />
+
+      {/* Standalone Collapsible File Type Group (All Files / JPEG / expandable RAW extensions) */}
+      {onChangeFileTypeFilter && (
+        <div
+          data-testid="quick-views-file-type"
+          className="px-3 py-2 border-b border-neutral-800/70 shrink-0"
+        >
+          <button
+            type="button"
+            onClick={() => setFileTypeExpanded((e) => !e)}
+            aria-expanded={fileTypeExpanded}
+            className="w-full flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-neutral-500 hover:text-neutral-200 cursor-pointer st-seg-btn"
+          >
+            <span className="flex items-center gap-1.5 min-w-0">
+              <ChevronRight
+                data-open={fileTypeExpanded ? 'true' : 'false'}
+                className="w-3 h-3 shrink-0 st-chevron"
+              />
+              <Layers className="w-3 h-3 text-neutral-400 shrink-0" />
+              <span className="truncate">File Type</span>
+            </span>
+            {fileTypeFilter.kind !== 'all' && (
+              <span className="w-1.5 h-1.5 rounded-full bg-[var(--st-accent)] shrink-0" />
+            )}
+          </button>
+
+          <div className="st-collapse" data-open={fileTypeExpanded ? 'true' : 'false'}>
+            <div className="st-collapse-inner">
+              <div className="pt-1.5 space-y-0.5">
+                <button
+                  type="button"
+                  data-testid="file-type-filter-all"
+                  onClick={() => onChangeFileTypeFilter({ kind: 'all' })}
+                  className={`w-full flex items-center justify-between px-2 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                    fileTypeFilter.kind === 'all'
+                      ? 'bg-neutral-800/90 text-white border border-neutral-700/80'
+                      : 'text-neutral-400 hover:bg-neutral-800/60 hover:text-neutral-100 border border-transparent'
+                  }`}
+                >
+                  <span className="truncate">All Files</span>
+                  <span className="font-mono text-[11px] tabular-nums">{fileTypeCounts.all}</span>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="file-type-filter-jpeg"
+                  onClick={() =>
+                    onChangeFileTypeFilter(
+                      fileTypeFilter.kind === 'jpeg' ? { kind: 'all' } : { kind: 'jpeg' }
+                    )
+                  }
+                  className={`w-full flex items-center justify-between px-2 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                    fileTypeFilter.kind === 'jpeg'
+                      ? 'bg-white/15 text-white border border-white/40'
+                      : 'text-neutral-400 hover:bg-neutral-800/60 hover:text-neutral-100 border border-transparent'
+                  }`}
+                >
+                  <span className="truncate">JPEG</span>
+                  <span className="font-mono text-[11px] tabular-nums">{fileTypeCounts.jpeg}</span>
+                </button>
+
+                <div className="space-y-0.5">
+                  <div
+                    className={`flex items-center rounded-md border transition-colors ${
+                      fileTypeFilter.kind === 'raw' && !fileTypeFilter.ext
+                        ? 'bg-white/15 text-white border-white/40'
+                        : 'text-neutral-400 hover:bg-neutral-800/60 hover:text-neutral-100 border-transparent'
+                    }`}
+                  >
+                    {fileTypeCounts.rawByExt.length > 0 && (
+                      <button
+                        type="button"
+                        aria-label={rawExtsExpanded ? 'Collapse RAW formats' : 'Expand RAW formats'}
+                        onClick={() => setRawExtsExpanded((v) => !v)}
+                        className="pl-1.5 pr-0.5 py-1 text-neutral-500 hover:text-neutral-200 cursor-pointer"
+                      >
+                        <ChevronRight
+                          data-open={rawExtsExpanded ? 'true' : 'false'}
+                          className="w-3 h-3 st-chevron"
+                        />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="file-type-filter-raw"
+                      onClick={() =>
+                        onChangeFileTypeFilter(
+                          fileTypeFilter.kind === 'raw' && !fileTypeFilter.ext
+                            ? { kind: 'all' }
+                            : { kind: 'raw' }
+                        )
+                      }
+                      className={`flex-1 min-w-0 flex items-center justify-between py-1 pr-2 text-xs font-medium cursor-pointer ${
+                        fileTypeCounts.rawByExt.length > 0 ? 'pl-0.5' : 'pl-2'
+                      }`}
+                    >
+                      <span className="truncate">RAW</span>
+                      <span className="font-mono text-[11px] tabular-nums">{fileTypeCounts.rawTotal}</span>
+                    </button>
+                  </div>
+
+                  {rawExtsExpanded && fileTypeCounts.rawByExt.length > 0 && (
+                    <div className="pl-4 space-y-0.5">
+                      {fileTypeCounts.rawByExt.map(({ ext, count }) => {
+                        const isExtActive =
+                          fileTypeFilter.kind === 'raw' && fileTypeFilter.ext === ext;
+                        return (
+                          <button
+                            key={ext}
+                            type="button"
+                            data-testid={`file-type-filter-raw-${ext}`}
+                            onClick={() =>
+                              onChangeFileTypeFilter(
+                                isExtActive ? { kind: 'all' } : { kind: 'raw', ext }
+                              )
+                            }
+                            className={`w-full flex items-center justify-between px-2 py-0.5 rounded text-[11px] font-mono transition-colors cursor-pointer ${
+                              isExtActive
+                                ? 'bg-[var(--st-accent)]/20 text-[var(--st-accent-text)] border border-[var(--st-accent)]/50 font-semibold'
+                                : 'text-neutral-400 hover:bg-neutral-800/50 hover:text-neutral-200 border border-transparent'
+                            }`}
+                          >
+                            <span className="truncate">.{ext}</span>
+                            <span className="tabular-nums">{count}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Standalone Collapsible Ratings Group (compact horizontal 1★–5★ + Unrated row) */}
       {onChangeRatingFilter && (

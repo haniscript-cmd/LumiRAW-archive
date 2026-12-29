@@ -6,7 +6,7 @@ import {
   RatingFilter,
 } from '../types/studio';
 
-const EMPTY_VALUE_SET = new Set(['', '—', '-', 'unknown', 'n/a', 'none']);
+const EMPTY_VALUE_SET = new Set(['', '—', '-', 'unknown', 'n/a', 'none', 'jpeg', 'jpg']);
 
 function cleanText(raw?: string): string {
   const s = (raw || '').trim();

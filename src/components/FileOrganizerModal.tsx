@@ -37,6 +37,12 @@ interface FileOrganizerModalProps {
   onPickDirectoryHandle: () => Promise<any | null>;
   scopedPhotoIds?: string[] | null;
   onClearScopedPhotoIds?: () => void;
+  onOrganized?: (info: {
+    createdFolderNames: string[];
+    writtenCount: number;
+    removedOriginalsCount: number;
+    targetFolderLabel: string;
+  }) => void;
   embedded?: boolean;
 }
 
@@ -91,6 +97,7 @@ const FileOrganizerModalImpl: React.FC<FileOrganizerModalProps> = ({
   onPickDirectoryHandle,
   scopedPhotoIds,
   onClearScopedPhotoIds,
+  onOrganized,
   embedded = false,
 }) => {
   const [enableFolderTransfer, setEnableFolderTransfer] = useState<boolean>(true);
@@ -374,6 +381,7 @@ const FileOrganizerModalImpl: React.FC<FileOrganizerModalProps> = ({
     setIsRunning(true);
     const startTime = performance.now();
     let bytesDone = 0;
+    const createdFolderNamesSet = new Set<string>();
     let writtenCount = 0;
     let failedCount = 0;
     let removedOriginalsCount = 0;
@@ -439,6 +447,7 @@ const FileOrganizerModalImpl: React.FC<FileOrganizerModalProps> = ({
                   create: true,
                 })
               : workingDirHandle;
+            if (out.folderName) createdFolderNamesSet.add(out.folderName);
 
             const isSameDirAsSource = await isSameDirectoryHandle(
               targetDir,
@@ -516,6 +525,14 @@ const FileOrganizerModalImpl: React.FC<FileOrganizerModalProps> = ({
         setTransferError(
           `${failedCount} file(s) could not be written (${writtenCount} written). ${lastErrorReason}`
         );
+      }
+      if (onOrganized && (writtenCount > 0 || createdFolderNamesSet.size > 0)) {
+        onOrganized({
+          createdFolderNames: Array.from(createdFolderNamesSet),
+          writtenCount,
+          removedOriginalsCount,
+          targetFolderLabel,
+        });
       }
     } finally {
       setIsRunning(false);

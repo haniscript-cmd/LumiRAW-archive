@@ -54,6 +54,7 @@ contextBridge.exposeInMainWorld('lumiNative', Object.freeze({
     stat: (targetPath) => ipcRenderer.invoke('fs:stat', targetPath),
     listDir: (dirPath) => ipcRenderer.invoke('fs:listDir', dirPath),
     readFile: (filePath) => ipcRenderer.invoke('fs:readFile', filePath),
+    readFileHead: (filePath, maxBytes) => ipcRenderer.invoke('fs:readFileHead', filePath, maxBytes),
     writeFile: (filePath, data) => ipcRenderer.invoke('fs:writeFile', filePath, data),
     copyFile: (srcPath, destPath) => ipcRenderer.invoke('fs:copyFile', srcPath, destPath),
     moveFile: (srcPath, destPath) => ipcRenderer.invoke('fs:moveFile', srcPath, destPath),

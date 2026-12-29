@@ -206,6 +206,7 @@ export interface ExtractedExifFields {
   aperture?: string;
   shutterSpeed?: string;
   iso?: number;
+  dateTaken?: string;
 }
 
 /**
@@ -333,6 +334,9 @@ export function readBinaryExifSummary(bytes: Uint8Array): ExtractedExifFields {
           modelStr = readAscii(count <= 4 ? inlineOffset : valOrOff, count) || modelStr;
         } else if (tag === 0xa434 && type === 2 && count > 0) {
           out.lens = readAscii(count <= 4 ? inlineOffset : valOrOff, count) || out.lens;
+        } else if (tag === 0x9003 && type === 2 && count > 0) {
+          const dt = readAscii(count <= 4 ? inlineOffset : valOrOff, count);
+          if (dt) out.dateTaken = dt;
         } else if (tag === 0x829a && (type === 5 || type === 10)) {
           const absRat = tiffStart + valOrOff;
           if (absRat + 8 <= len) {
@@ -360,7 +364,16 @@ export function readBinaryExifSummary(bytes: Uint8Array): ExtractedExifFields {
             out.focalLength = `${Math.round(fl)}mm`;
           }
         } else if (tag === 0x8827 || tag === 0x8832) {
-          const isoVal = type === 3 ? readU16(inlineOffset) : valOrOff;
+          let isoVal = 0;
+          if (type === 3) {
+            if (count > 2 && tiffStart + valOrOff + 2 <= len) {
+              isoVal = readU16(tiffStart + valOrOff);
+            } else {
+              isoVal = readU16(inlineOffset);
+            }
+          } else {
+            isoVal = valOrOff;
+          }
           if (isoVal >= 25 && isoVal <= 409600) {
             out.iso = isoVal;
           }
@@ -386,7 +399,14 @@ export function readBinaryExifSummary(bytes: Uint8Array): ExtractedExifFields {
   }
 
   if (modelStr) {
-    out.camera = modelStr;
+    if (
+      makeStr &&
+      !modelStr.toLowerCase().startsWith(makeStr.toLowerCase().split(/\s+/)[0] || '')
+    ) {
+      out.camera = `${makeStr} ${modelStr}`.trim();
+    } else {
+      out.camera = modelStr;
+    }
   } else if (makeStr) {
     out.camera = makeStr;
   }

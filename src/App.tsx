@@ -56,6 +56,7 @@ import {
   CustomThemeDefinition,
   DiscoveredSubfolder,
   ExifFacetFilter,
+  FileTypeFilter,
   FilterMode,
   FormatFilter,
   GridDisplayMode,
@@ -99,7 +100,21 @@ import {
   normalizeExternalEditors,
 } from './utils/externalEditors';
 import { ExternalEditorId } from './types/studio';
-import { ExtractedExifFields, NefWorkerPool } from './utils/nefExtractor';
+import {
+  ExtractedExifFields,
+  NefWorkerPool,
+  readBinaryExifSummary,
+} from './utils/nefExtractor';
+import {
+  computeMissingFolderTagNames,
+  computeUnseenSubfolders,
+  formatHoverExifReadout,
+  joinTargetFilePath,
+  matchesFileTypeFilter,
+  normalizeRelativeSubfolderKey,
+  readJpegDimensionsFromBytes,
+  updatePhotoPathsAfterTransfer,
+} from './utils/releasePolish';
 import {
   DEFAULT_CATEGORIES,
   generateSampleStudioAssets,
@@ -260,6 +275,7 @@ export default function App() {
     },
   ]);
   const [activeProjectId, setActiveProjectId] = useState<string>('proj_default_1');
+  const [photosOwnerProjectId, setPhotosOwnerProjectId] = useState<string>('proj_default_1');
   const [editingProjectId, setEditingProjectId] = useState<string | null>(null);
   const [editingProjectName, setEditingProjectName] = useState<string>('');
 
@@ -271,6 +287,17 @@ export default function App() {
   const [includeSubfolders, setIncludeSubfolders] = useState<boolean>(true);
   const [sidebarTopTab, setSidebarTopTab] = useState<'catalog' | 'folders'>('catalog');
   const [offlineSourceIds, setOfflineSourceIds] = useState<Set<string>>(() => new Set());
+  const [unseenSourceIds, setUnseenSourceIds] = useState<Set<string>>(() => new Set());
+  const [rejectedSubfolders, setRejectedSubfolders] = useState<string[]>([]);
+  const [pendingNewSubfolders, setPendingNewSubfolders] = useState<Array<{
+    parentSource: ProjectSource;
+    relativePath: string;
+    name: string;
+    diskPath?: string;
+    nativeEntries?: Array<{ name: string; size: number; lastModified: number; diskPath: string }>;
+  }>>([]);
+  const [fileTypeFilter, setFileTypeFilter] = useState<FileTypeFilter>({ kind: 'all' });
+  const [hoveredPhotoId, setHoveredPhotoId] = useState<string | null>(null);
   const [defaultProjectsDirFallback, setDefaultProjectsDirFallback] = useState<string>('');
   const [categories, setCategories] = useState<Category[]>(getInitialCategories);
   const [photos, setPhotos] = useState<PhotoAsset[]>([]);
@@ -734,9 +761,11 @@ export default function App() {
               normalizedProjects.find((p) => p.id === restored.activeProjectId) ||
               normalizedProjects[0];
             setActiveProjectId(targetProj.id);
+            setPhotosOwnerProjectId(targetProj.id);
             setFolderName(targetProj.folderName);
             setDirHandle(targetProj.dirHandle || restored.dirHandle || null);
             setProjectSources(targetProj.sources || []);
+            setRejectedSubfolders(targetProj.rejectedSubfolders || []);
             setCategories(Array.isArray(targetProj.categories) ? targetProj.categories : []);
             setPhotos(targetProj.photos);
             setContactSheetCrops(targetProj.contactSheetCrops || {});
@@ -830,10 +859,12 @@ export default function App() {
     [projectSources, photos]
   );
 
-  // Keep active project synchronized inside `projects` array (without churning on focusedPhotoId arrow navigation)
+  // Keep active project synchronized inside `projects` array ONLY when `photos` belongs to `activeProjectId`
+  // (prevents Project B's tab/sidebar from briefly flashing Project A's photo count on tab switch)
   const syncedProjects = useMemo(() => {
+    const isOwnerSynced = photosOwnerProjectId === activeProjectId;
     return projects.map((proj) =>
-      proj.id === activeProjectId
+      proj.id === activeProjectId && isOwnerSynced
         ? {
             ...proj,
             folderName,
@@ -847,6 +878,7 @@ export default function App() {
             filterMode,
             selectedCategoryIds,
             excludedCategoryIds,
+            rejectedSubfolders,
             focusedPhotoId: focusedPhotoIdRef.current,
           }
         : proj
@@ -854,6 +886,7 @@ export default function App() {
   }, [
     projects,
     activeProjectId,
+    photosOwnerProjectId,
     folderName,
     dirHandle,
     liveProjectSources,
@@ -865,6 +898,7 @@ export default function App() {
     filterMode,
     selectedCategoryIds,
     excludedCategoryIds,
+    rejectedSubfolders,
   ]);
 
   // Other projects that have tags — ONLY depends on `projects` & `activeProjectId`, never active project edits!
@@ -1023,9 +1057,9 @@ export default function App() {
     [visibleSourcePhotos, liveProjectSources, selectedFolderId, includeSubfolders]
   );
 
-  // Compute visible filtered AND sorted photos (including disabled sources, folder tree, excluded tags, rating & EXIF facets)
+  // Compute visible filtered AND sorted photos (including disabled sources, folder tree, file type, excluded tags, rating & EXIF facets)
   const filteredPhotos = useMemo(() => {
-    const filtered = computeFilteredPhotos(
+    const base = computeFilteredPhotos(
       folderScopedPhotos,
       filterMode,
       selectedCategoryIds,
@@ -1035,12 +1069,17 @@ export default function App() {
       ratingFilter,
       exifFacetFilter
     );
-    return sortPhotosForGrid(filtered, categories, gridSortBy, gridSortDir);
+    const typed =
+      fileTypeFilter.kind === 'all'
+        ? base
+        : base.filter((p) => matchesFileTypeFilter(p, fileTypeFilter));
+    return sortPhotosForGrid(typed, categories, gridSortBy, gridSortDir);
   }, [
     folderScopedPhotos,
     filterMode,
     selectedCategoryIds,
     formatFilter,
+    fileTypeFilter,
     searchQuery,
     excludedCategoryIds,
     ratingFilter,
@@ -1084,6 +1123,18 @@ export default function App() {
         label: exifFacetFilter.value,
         tone: 'sky',
         onRemove: () => setExifFacetFilter(null),
+      });
+    }
+    if (fileTypeFilter.kind !== 'all') {
+      chips.push({
+        id: 'file-type',
+        label:
+          fileTypeFilter.kind === 'jpeg'
+            ? 'JPEG'
+            : fileTypeFilter.ext
+            ? `RAW (.${fileTypeFilter.ext})`
+            : 'RAW',
+        onRemove: () => setFileTypeFilter({ kind: 'all' }),
       });
     }
     for (const cid of selectedCategoryIds) {
@@ -1202,10 +1253,14 @@ export default function App() {
           target.sources
         );
         setProjects(snapshotToStore);
+        setPhotosOwnerProjectId(target.id);
         setFolderName(target.folderName);
         setDirHandle(target.dirHandle || null);
         setProjectSources(ensured.sources);
+        setRejectedSubfolders(target.rejectedSubfolders || []);
+        setPendingNewSubfolders([]);
         setSelectedFolderId(null);
+        setFileTypeFilter({ kind: 'all' });
         setCategories(target.categories);
         setPhotos(ensured.photos);
         setContactSheetCrops(target.contactSheetCrops || {});
@@ -1269,10 +1324,14 @@ export default function App() {
       setActiveProjectId(newId);
       startTransition(() => {
         setProjects(nextList);
+        setPhotosOwnerProjectId(newId);
         setFolderName(newFolderName);
         setDirHandle(null);
         setProjectSources([]);
+        setRejectedSubfolders([]);
+        setPendingNewSubfolders([]);
         setSelectedFolderId(null);
+        setFileTypeFilter({ kind: 'all' });
         setCategories(freshCategories);
         setPhotos([]);
         setContactSheetCrops({});
@@ -1361,7 +1420,9 @@ export default function App() {
   );
 
   const handleOpenProjectFile = useCallback(async () => {
-    const res = await openProjectFromElectronDialog();
+    const defaultDir =
+      (studioSettings.defaultProjectsDir || '').trim() || defaultProjectsDirFallback || undefined;
+    const res = await openProjectFromElectronDialog(defaultDir);
     if (res.cancelled) return;
     if (!res.ok || !res.data) {
       if (res.error) notifyStatus(res.error);
@@ -1388,6 +1449,7 @@ export default function App() {
       slideOverrides: pf.slideOverrides || {},
       selectedCategoryIds: [],
       excludedCategoryIds: pf.project.excludedCategoryIds || [],
+      rejectedSubfolders: pf.project.rejectedSubfolders || [],
       filterMode: pf.project.filterMode || 'all',
       viewMode: 'split',
       thumbnailSize: pf.project.thumbnailSize,
@@ -1397,8 +1459,29 @@ export default function App() {
     };
     setProjects((prev) => [...prev, hydrated]);
     setActiveProjectId(hydrated.id);
+    setPhotosOwnerProjectId(hydrated.id);
+    setFolderName(hydrated.folderName);
+    setDirHandle(null);
+    setProjectSources(hydrated.sources || []);
+    setRejectedSubfolders(hydrated.rejectedSubfolders || []);
+    setPendingNewSubfolders([]);
+    setSelectedFolderId(null);
+    setFileTypeFilter({ kind: 'all' });
+    setCategories(hydrated.categories);
+    setPhotos([]);
+    setContactSheetCrops(hydrated.contactSheetCrops);
+    setSlideOverrides(hydrated.slideOverrides || {});
+    setSelectedCategoryIds([]);
+    setExcludedCategoryIds(hydrated.excludedCategoryIds);
+    setFocusedPhotoId(null);
+    setSelectedPhotoIds(new Set());
     notifyStatus(`Opened project "${hydrated.name}".`);
-  }, [syncedProjects, notifyStatus]);
+  }, [
+    syncedProjects,
+    notifyStatus,
+    studioSettings.defaultProjectsDir,
+    defaultProjectsDirFallback,
+  ]);
 
   const projectsRef = useRef(projects);
   projectsRef.current = projects;
@@ -1455,9 +1538,12 @@ export default function App() {
             nextActive.photos,
             nextActive.sources
           );
+          setPhotosOwnerProjectId(nextActive.id);
           setFolderName(nextActive.folderName);
           setDirHandle(nextActive.dirHandle || null);
           setProjectSources(ensured.sources);
+          setRejectedSubfolders(nextActive.rejectedSubfolders || []);
+          setPendingNewSubfolders([]);
           setCategories(nextActive.categories);
           setPhotos(ensured.photos);
           setContactSheetCrops(nextActive.contactSheetCrops || {});
@@ -2217,6 +2303,12 @@ export default function App() {
           return;
         }
       }
+      // Save active .lumiraw project immediately: Ctrl/Cmd + S
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && letter === 'S') {
+        e.preventDefault();
+        void handleSaveProjectToDisk(activeProjectId);
+        return;
+      }
       // Focus Global Search: Ctrl/Cmd + K
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && letter === 'K') {
         e.preventDefault();
@@ -2265,6 +2357,10 @@ export default function App() {
         if (loupeFullscreen) {
           e.preventDefault();
           setLoupeFullscreen(false);
+          const native = getLumiNative();
+          if (native) {
+            void native.window.setFullscreen(false).catch(() => {});
+          }
           return;
         }
         const hasOverlayOpen =
@@ -2642,17 +2738,11 @@ export default function App() {
           }
           return;
         }
-        // Frameless Fullscreen Photo Viewer: Shift+F (leaves plain F as Auto-Advance)
+        // Unified OS-Level Fullscreen Photo Viewer: Shift+F (same handler as F11 & context menu)
         if (letter === 'F' && e.shiftKey) {
           e.preventDefault();
-          if (focusedPhotoId || filteredPhotos.length > 0) {
-            setLoupeFullscreen((prev) => {
-              const next = !prev;
-              if (next && viewMode === 'grid') {
-                setViewMode('loupe');
-              }
-              return next;
-            });
+          if (focusedPhotoId || filteredPhotos.length > 0 || loupeFullscreen) {
+            handleToggleLoupeFullscreen();
           }
           return;
         }
@@ -3028,7 +3118,42 @@ export default function App() {
         }
 
         if (asset.format === 'JPG' && instantUpdates.has(asset.id)) {
-          finishOne();
+          const instantUrl = instantUpdates.get(asset.id)!;
+          void queue.enqueue({
+            id: asset.id,
+            run: async (signal) => {
+              if (signal.aborted) return;
+              try {
+                let headBytes: Uint8Array | null = null;
+                if (native?.fs?.readFileHead && diskPath) {
+                  const buf = await native.fs.readFileHead(diskPath, 262144);
+                  headBytes = new Uint8Array(buf);
+                } else if (asset.jpgFile || asset.nefFile) {
+                  const f = asset.jpgFile || asset.nefFile!;
+                  const buf = await f.slice(0, 262144).arrayBuffer();
+                  headBytes = new Uint8Array(buf);
+                }
+                if (signal.aborted) return;
+                if (headBytes && headBytes.byteLength > 16) {
+                  const parsedExif = readBinaryExifSummary(headBytes);
+                  const dims = readJpegDimensionsFromBytes(headBytes);
+                  pendingUpdates.set(asset.id, {
+                    thumbUrl: instantUrl,
+                    fullUrl: instantUrl,
+                    extractedByteLength: headBytes.byteLength,
+                    dimensions: dims ? `${dims.width} × ${dims.height}` : '',
+                    width: dims?.width,
+                    height: dims?.height,
+                    orientationDegrees: 0,
+                    exif: parsedExif,
+                  });
+                }
+                finishOne();
+              } catch {
+                finishOne();
+              }
+            },
+          });
           continue;
         }
 
@@ -3323,7 +3448,7 @@ export default function App() {
   );
 
   // Loading Method 1: Native File System Access API (`window.showDirectoryPicker`)
-  const handlePickNativeDirectory = useCallback(async (): Promise<any | null> => {
+  const handlePickNativeDirectory = useCallback(async (defaultPath?: string): Promise<any | null> => {
     const win = window as any;
     const intent = pendingImportIntentRef.current;
     pendingImportIntentRef.current = { mode: 'auto' };
@@ -3331,7 +3456,12 @@ export default function App() {
     // Electron native directory dialog with real on-disk paths & subfolder tree detection
     const native = getLumiNative();
     if (native?.fs?.pickDirectory && native?.fs?.scanDirectory) {
-      const pickedDir = await native.fs.pickDirectory();
+      const explicitDefault = typeof defaultPath === 'string' && defaultPath.trim() ? defaultPath.trim() : undefined;
+      const lastKnownFolderDir =
+        explicitDefault ||
+        [...projectSources].reverse().find((s) => s.kind === 'folder' && s.diskPath)?.diskPath ||
+        (studioSettings.defaultProjectsDir?.trim() || undefined);
+      const pickedDir = await native.fs.pickDirectory(lastKnownFolderDir);
       if (!pickedDir) return null;
       try {
         const scanned = await native.fs.scanDirectory(pickedDir, true);
@@ -3495,6 +3625,13 @@ export default function App() {
 
       const selectedSet = new Set(selectedPaths);
       const chosenSubs = prompt.subfolders.filter((s) => selectedSet.has(s.relativePath));
+      const uncheckedSubs = prompt.subfolders
+        .filter((s) => !selectedSet.has(s.relativePath))
+        .map((s) => normalizeRelativeSubfolderKey(s.relativePath))
+        .filter(Boolean);
+      if (uncheckedSubs.length > 0) {
+        setRejectedSubfolders((prev) => Array.from(new Set([...prev, ...uncheckedSubs])));
+      }
 
       const parentId = `src_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const parentMatch =
@@ -3808,7 +3945,7 @@ export default function App() {
       }
 
       pendingImportIntentRef.current = { mode: 'resync', resyncSourceId: sourceId };
-      handlePickNativeDirectory();
+      handlePickNativeDirectory(resolvedDiskPath || undefined);
     },
     [projectSources, ingestRawFileEntries, handlePickNativeDirectory, notifyStatus]
   );
@@ -3819,10 +3956,66 @@ export default function App() {
       notifyStatus('No folder sources to resync.');
       return;
     }
+    const native = getLumiNative();
+    const discoveredNew: Array<{
+      parentSource: ProjectSource;
+      relativePath: string;
+      name: string;
+      diskPath?: string;
+      nativeEntries?: Array<{ name: string; size: number; lastModified: number; diskPath: string }>;
+    }> = [];
+
     for (const src of folderSources) {
       await handleResyncProjectSource(src.id);
+
+      // Smart Resync: detect newly added subfolders under root Electron sources not previously rejected
+      if (!src.parentSourceId && src.diskPath && native?.fs?.scanDirectory) {
+        try {
+          const allEntries = await native.fs.scanDirectory(src.diskPath, true);
+          const grouped = new Map<
+            string,
+            Array<{ name: string; size: number; lastModified: number; diskPath: string }>
+          >();
+          for (const entry of allEntries || []) {
+            const relNorm = (entry.relativePath || '').replace(/\\/g, '/');
+            const slashIdx = relNorm.lastIndexOf('/');
+            if (slashIdx <= 0) continue;
+            const folderRel = relNorm.slice(0, slashIdx);
+            const list = grouped.get(folderRel) || [];
+            list.push({
+              name: entry.name,
+              size: entry.size,
+              lastModified: entry.lastModified,
+              diskPath: entry.path,
+            });
+            grouped.set(folderRel, list);
+          }
+          const unseenRels = computeUnseenSubfolders(
+            Array.from(grouped.keys()),
+            projectSources,
+            rejectedSubfolders
+          );
+          for (const rel of unseenRels) {
+            const folderNamePart = rel.split('/').pop() || rel;
+            discoveredNew.push({
+              parentSource: src,
+              relativePath: rel,
+              name: folderNamePart,
+              diskPath: joinTargetFilePath(src.diskPath, rel),
+              nativeEntries: grouped.get(rel) || [],
+            });
+          }
+        } catch {
+          // Ignore unreadable root folder during subfolder discovery
+        }
+      }
     }
-  }, [projectSources, handleResyncProjectSource, notifyStatus]);
+
+    if (discoveredNew.length > 0) {
+      setPendingNewSubfolders(discoveredNew);
+      notifyStatus(`Found ${discoveredNew.length} new subfolder(s).`);
+    }
+  }, [projectSources, rejectedSubfolders, handleResyncProjectSource, notifyStatus]);
 
   const handleRelocateProjectSource = useCallback(
     async (sourceId: string) => {
@@ -4086,9 +4279,272 @@ export default function App() {
     setExcludedCategoryIds([]);
     setRatingFilter(null);
     setExifFacetFilter(null);
+    setFileTypeFilter({ kind: 'all' });
     setFormatFilter('ALL');
     setSearchQuery('');
   }, []);
+
+  const handleSelectFolderWithClearUnseen = useCallback((sourceId: string | null) => {
+    setSelectedFolderId(sourceId);
+    if (sourceId) {
+      setUnseenSourceIds((prev) => {
+        if (!prev.has(sourceId)) return prev;
+        const next = new Set(prev);
+        next.delete(sourceId);
+        return next;
+      });
+    }
+  }, []);
+
+  const handleCreateTagFromFolder = useCallback(
+    (source: ProjectSource) => {
+      const name = (source.name || '').trim();
+      if (!name) return;
+      const exists = categoriesRef.current.some(
+        (c) => c.name.trim().toLowerCase() === name.toLowerCase()
+      );
+      if (exists) {
+        notifyStatus(`Tag "${name}" already exists.`);
+        return;
+      }
+      const palette = ['#A3E635', '#38BDF8', '#F59E0B', '#F472B6', '#34D399', '#A78BFA'];
+      const color = palette[categoriesRef.current.length % palette.length];
+      const now = Date.now();
+      const newCat: Category = {
+        id: `cat_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        name,
+        color,
+        createdAt: now,
+      };
+      setCategories((prev) => [...prev, newCat]);
+      notifyStatus(`Created tag "${name}" from folder.`);
+    },
+    [notifyStatus]
+  );
+
+  const handleCreateTagsFromFolders = useCallback(() => {
+    const missing = computeMissingFolderTagNames(projectSources, categoriesRef.current);
+    if (missing.length === 0) {
+      notifyStatus('All detected folder names already have matching tags.');
+      return;
+    }
+    const palette = ['#A3E635', '#38BDF8', '#F59E0B', '#F472B6', '#34D399', '#A78BFA'];
+    const startIdx = categoriesRef.current.length;
+    const now = Date.now();
+    const newCats: Category[] = missing.map((name, i) => ({
+      id: `cat_${now}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+      name,
+      color: palette[(startIdx + i) % palette.length],
+      createdAt: now + i,
+    }));
+    setCategories((prev) => [...prev, ...newCats]);
+    notifyStatus(`Created ${newCats.length} tag${newCats.length === 1 ? '' : 's'} from folders.`);
+  }, [projectSources, notifyStatus]);
+
+  const handleTransferPhotosToFolder = useCallback(
+    async (photoIds: string[], targetSourceId: string, mode: 'move' | 'copy') => {
+      const targetSource = projectSources.find((s) => s.id === targetSourceId && s.kind === 'folder');
+      if (!targetSource) return;
+      const targetPhotos = photos.filter((p) => photoIds.includes(p.id));
+      if (targetPhotos.length === 0) return;
+
+      const native = getLumiNative();
+      if (native?.fs && targetSource.diskPath) {
+        let succeeded = 0;
+        let failed = 0;
+        const updatedMap = new Map<string, PhotoAsset>();
+        for (const p of targetPhotos) {
+          const newPaths: { filePath?: string; nefPath?: string; jpgPath?: string } = {};
+          const transfers: Array<{ key: 'filePath' | 'nefPath' | 'jpgPath'; src: string; name: string }> = [];
+          if (p.nefPath) {
+            transfers.push({ key: 'nefPath', src: p.nefPath, name: p.nefFilename || p.displayFilename });
+          }
+          if (p.jpgPath) {
+            transfers.push({ key: 'jpgPath', src: p.jpgPath, name: p.jpgFilename || p.displayFilename });
+          }
+          if (transfers.length === 0 && p.filePath) {
+            transfers.push({ key: 'filePath', src: p.filePath, name: p.displayFilename });
+          }
+          if (transfers.length === 0) {
+            failed++;
+            continue;
+          }
+          try {
+            for (const tr of transfers) {
+              const dest = joinTargetFilePath(targetSource.diskPath, tr.name);
+              if (dest.toLowerCase() === tr.src.toLowerCase()) continue;
+              if (mode === 'move') {
+                await native.fs.moveFile(tr.src, dest);
+              } else {
+                await native.fs.copyFile(tr.src, dest);
+              }
+              newPaths[tr.key] = dest;
+            }
+            if (newPaths.nefPath) newPaths.filePath = newPaths.nefPath;
+            else if (newPaths.jpgPath) newPaths.filePath = newPaths.jpgPath;
+            if (mode === 'move') {
+              updatedMap.set(p.id, updatePhotoPathsAfterTransfer(p, targetSource, newPaths));
+            }
+            succeeded++;
+          } catch {
+            failed++;
+          }
+        }
+        if (updatedMap.size > 0) {
+          setPhotos((prev) => prev.map((p) => updatedMap.get(p.id) || p));
+        }
+        notifyStatus(
+          `${mode === 'move' ? 'Moved' : 'Copied'} ${succeeded} photo${succeeded === 1 ? '' : 's'} to "${targetSource.name}"${failed > 0 ? ` (${failed} failed)` : ''}.`
+        );
+      } else {
+        // Web preview fallback: update virtual folder association for Move, notify for Copy
+        if (mode === 'move') {
+          setPhotos((prev) =>
+            prev.map((p) =>
+              photoIds.includes(p.id)
+                ? { ...p, sourceId: targetSource.id, sourceLabel: targetSource.name }
+                : p
+            )
+          );
+          notifyStatus(
+            `Moved ${targetPhotos.length} photo${targetPhotos.length === 1 ? '' : 's'} to "${targetSource.name}" (catalog updated; disk move requires desktop app).`
+          );
+        } else {
+          notifyStatus(
+            `Disk copy to "${targetSource.name}" requires the compiled desktop app.`
+          );
+        }
+      }
+    },
+    [projectSources, photos, notifyStatus]
+  );
+
+  const handleAcceptAllNewSubfolders = useCallback(async () => {
+    if (pendingNewSubfolders.length === 0) return;
+    const batch = pendingNewSubfolders;
+    setPendingNewSubfolders([]);
+    const now = Date.now();
+    const addedSources: ProjectSource[] = [];
+    const incomingPhotos: PhotoAsset[] = [];
+    const newIds: string[] = [];
+
+    for (let i = 0; i < batch.length; i++) {
+      const sub = batch[i];
+      const subId = `src_${now}_${i}_${Math.random().toString(36).slice(2, 6)}`;
+      const assets = pairFilesIntoAssets(sub.nativeEntries || []).map((a) => ({
+        ...a,
+        id: `${subId}::${a.id}`,
+        sourceId: subId,
+        sourceLabel: sub.name,
+      }));
+      addedSources.push(
+        createProjectSource({
+          id: subId,
+          name: sub.name,
+          kind: 'folder',
+          dirHandle: null,
+          photoCount: assets.length,
+          parentSourceId: sub.parentSource.id,
+          relativePath: sub.relativePath,
+          diskPath: sub.diskPath,
+        })
+      );
+      newIds.push(subId);
+      incomingPhotos.push(...assets);
+    }
+
+    setProjectSources((prev) => [...prev, ...addedSources]);
+    setUnseenSourceIds((prev) => {
+      const next = new Set(prev);
+      for (const id of newIds) next.add(id);
+      return next;
+    });
+    if (incomingPhotos.length > 0) {
+      setPhotos((prev) => deduplicatePhotos([...prev, ...incomingPhotos]).photos);
+      runPreviewExtractionPool(incomingPhotos, null);
+    }
+    notifyStatus(`Added ${addedSources.length} new subfolder${addedSources.length === 1 ? '' : 's'}.`);
+  }, [pendingNewSubfolders, notifyStatus, runPreviewExtractionPool]);
+
+  const handleChooseNewSubfolders = useCallback(() => {
+    if (pendingNewSubfolders.length === 0) return;
+    const firstParent = pendingNewSubfolders[0].parentSource;
+    const subs: DiscoveredSubfolder[] = pendingNewSubfolders.map((s) => ({
+      relativePath: s.relativePath,
+      name: s.name,
+      depth: s.relativePath.split('/').length,
+      photoCount: (s.nativeEntries || []).length,
+      diskPath: s.diskPath,
+      nativeEntries: s.nativeEntries,
+    }));
+    setPendingNewSubfolders([]);
+    setSubfolderPrompt({
+      rootFolderName: firstParent.name,
+      rootEntries: [],
+      rootDirHandle: firstParent.dirHandle || null,
+      rootDiskPath: firstParent.diskPath,
+      subfolders: subs,
+      intent: { mode: 'append' },
+    });
+  }, [pendingNewSubfolders]);
+
+  const handleIgnoreNewSubfolders = useCallback(() => {
+    if (pendingNewSubfolders.length === 0) return;
+    const keys = pendingNewSubfolders.map((s) => normalizeRelativeSubfolderKey(s.relativePath)).filter(Boolean);
+    setRejectedSubfolders((prev) => Array.from(new Set([...prev, ...keys])));
+    setPendingNewSubfolders([]);
+    notifyStatus(`Ignored ${keys.length} subfolder${keys.length === 1 ? '' : 's'}.`);
+  }, [pendingNewSubfolders, notifyStatus]);
+
+  const handleOrganizerCompleted = useCallback(
+    async (info: {
+      createdFolderNames: string[];
+      writtenCount: number;
+      removedOriginalsCount: number;
+      targetFolderLabel: string;
+    }) => {
+      if (info.createdFolderNames.length === 0) return;
+      const rootFolder = projectSources.find((s) => s.kind === 'folder' && !s.parentSourceId);
+      const now = Date.now();
+      const addedSources: ProjectSource[] = [];
+      const newIds: string[] = [];
+      const existingNames = new Set(
+        projectSources.map((s) => s.name.trim().toLowerCase())
+      );
+      info.createdFolderNames.forEach((folderNameCreated, i) => {
+        if (existingNames.has(folderNameCreated.trim().toLowerCase())) return;
+        const sid = `src_org_${now}_${i}_${Math.random().toString(36).slice(2, 6)}`;
+        addedSources.push(
+          createProjectSource({
+            id: sid,
+            name: folderNameCreated,
+            kind: 'folder',
+            dirHandle: null,
+            photoCount: 0,
+            parentSourceId: rootFolder?.id,
+            relativePath: folderNameCreated,
+            diskPath: rootFolder?.diskPath
+              ? joinTargetFilePath(rootFolder.diskPath, folderNameCreated)
+              : undefined,
+          })
+        );
+        newIds.push(sid);
+      });
+      if (addedSources.length > 0) {
+        setProjectSources((prev) => [...prev, ...addedSources]);
+        setUnseenSourceIds((prev) => {
+          const next = new Set(prev);
+          for (const id of newIds) next.add(id);
+          return next;
+        });
+      }
+      // Also trigger silent resync in Electron to catch newly organized photos inside project roots
+      if (rootFolder?.diskPath) {
+        await handleResyncAllSources();
+      }
+    },
+    [projectSources, handleResyncAllSources]
+  );
   const handleCycleBank = useCallback(() => {
     const totalBanks = Math.max(1, Math.ceil(categoriesRef.current.length / 10));
     setActiveBank((b) => (b + 1) % totalBanks);
@@ -4767,6 +5223,46 @@ export default function App() {
             void handleRevealPhotoInExplorer(clickedPhoto);
           },
         },
+        ...(projectSources.filter((s) => s.kind === 'folder').length > 0
+          ? [
+              {
+                id: 'move-to-project-folder',
+                label: 'Move to Project Folder…',
+                icon: <FolderOpen className="w-3.5 h-3.5 text-neutral-300" />,
+                submenu: projectSources
+                  .filter((s) => s.kind === 'folder')
+                  .map((src) => ({
+                    id: `move-to-${src.id}`,
+                    label: src.name,
+                    onSelect: () => {
+                      void handleTransferPhotosToFolder(
+                        effectivePhotos.map((p) => p.id),
+                        src.id,
+                        'move'
+                      );
+                    },
+                  })),
+              },
+              {
+                id: 'copy-to-project-folder',
+                label: 'Copy to Project Folder…',
+                icon: <Copy className="w-3.5 h-3.5 text-neutral-300" />,
+                submenu: projectSources
+                  .filter((s) => s.kind === 'folder')
+                  .map((src) => ({
+                    id: `copy-to-${src.id}`,
+                    label: src.name,
+                    onSelect: () => {
+                      void handleTransferPhotosToFolder(
+                        effectivePhotos.map((p) => p.id),
+                        src.id,
+                        'copy'
+                      );
+                    },
+                  })),
+              },
+            ]
+          : []),
         ...(loupeActions && loupeActions.canToggleEdited
           ? [
               {
@@ -4864,6 +5360,8 @@ export default function App() {
       handleDeletePhotosFromCatalog,
       handleLaunchInExternalEditor,
       handleRevealPhotoInExplorer,
+      projectSources,
+      handleTransferPhotosToFolder,
       recordCategoryUsage,
     ]
   );
@@ -4893,6 +5391,12 @@ export default function App() {
               void handleResyncProjectSource(source.id);
             },
           },
+          {
+            id: 'folder-create-tag',
+            label: 'Create Tag from Folder',
+            icon: <Tag className="w-3.5 h-3.5 text-neutral-300" />,
+            onSelect: () => handleCreateTagFromFolder(source),
+          },
           { id: 'sep-folder', type: 'separator' },
           {
             id: 'folder-remove-project',
@@ -4907,6 +5411,7 @@ export default function App() {
     [
       handleOpenFolderSourceInExplorer,
       handleResyncProjectSource,
+      handleCreateTagFromFolder,
       handleRemoveProjectSource,
     ]
   );
@@ -5461,72 +5966,14 @@ export default function App() {
       data-testid="grid-top-toolbar"
       className="@container h-10 px-2.5 bg-[#141518] border-b border-neutral-800/80 flex items-center justify-between gap-2 overflow-hidden shrink-0 select-none"
     >
-      {/* Left: View Mode Switcher (G, L, S) + Rotation Controls (Q / E) */}
+      {/* Left: View Mode Switcher (G, L, S) */}
       <div className="flex items-center gap-1.5 shrink-0">
         {viewModeSwitcher}
-
-        <div
-          role="group"
-          aria-label="Photo Orientation Controls"
-          className="flex items-center bg-[#0F1012] p-0.5 rounded-lg border border-neutral-800/80 shrink-0"
-        >
-          <button
-            type="button"
-            data-testid="toolbar-rotate-ccw"
-            onClick={() => handleRotatePhotos(-90)}
-            title="Rotate 90° Counter-Clockwise (Shortcut: Q)"
-            className="px-1.5 py-0.5 rounded-md text-[11px] font-mono text-neutral-400 hover:text-white hover:bg-[#1B1D21] flex items-center gap-0.5 transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <RotateCcw className="w-3 h-3" />
-            <span>Q</span>
-          </button>
-          <button
-            type="button"
-            data-testid="toolbar-rotate-cw"
-            onClick={() => handleRotatePhotos(90)}
-            title="Rotate 90° Clockwise (Shortcut: E)"
-            className="px-1.5 py-0.5 rounded-md text-[11px] font-mono text-neutral-400 hover:text-white hover:bg-[#1B1D21] flex items-center gap-0.5 transition-colors whitespace-nowrap cursor-pointer"
-          >
-            <RotateCw className="w-3 h-3" />
-            <span>E</span>
-          </button>
-        </div>
       </div>
 
-      {/* Right: Format Pairing Filter (responsive pills / compact select) + Filename Search + conditional Undo */}
+      {/* Right: Filename Search + conditional Undo */}
       <div className="flex items-center gap-1.5 min-w-0">
-        {/* Full segmented pills when pane is wide enough */}
-        <div className="hidden @[560px]:flex items-center bg-[#0F1012] p-0.5 rounded-lg border border-neutral-800/80 shrink-0">
-          {(['ALL', 'RAW+JPG', 'RAW', 'JPG'] as FormatFilter[]).map((fmt) => (
-            <button
-              key={fmt}
-              type="button"
-              onClick={() => setFormatFilter(fmt)}
-              className={`px-1.5 py-0.5 rounded-md text-[10px] font-mono transition-colors whitespace-nowrap cursor-pointer ${
-                formatFilter === fmt || (fmt === 'RAW' && formatFilter === 'NEF')
-                  ? 'bg-[#1B1D21] text-white font-semibold'
-                  : 'text-neutral-500 hover:text-neutral-200'
-              }`}
-            >
-              {fmt}
-            </button>
-          ))}
-        </div>
-
-        {/* Compact dropdown when Split pane is narrow (< 560px) */}
-        <select
-          aria-label="Filter by photo format"
-          value={formatFilter === 'NEF' ? 'RAW' : formatFilter}
-          onChange={(e) => setFormatFilter(e.target.value as FormatFilter)}
-          className="flex @[560px]:hidden h-6.5 px-1.5 rounded-md bg-[#0F1012] border border-neutral-800/80 text-[10px] font-mono text-neutral-200 focus:outline-none focus:border-amber-500 cursor-pointer shrink-0"
-        >
-          <option value="ALL">ALL</option>
-          <option value="RAW+JPG">RAW+JPG</option>
-          <option value="RAW">RAW</option>
-          <option value="JPG">JPG</option>
-        </select>
-
-        <div className="relative flex-1 min-w-[84px] max-w-[140px]">
+        <div className="relative flex-1 min-w-[84px] max-w-[160px]">
           <Search className="w-3 h-3 text-neutral-500 absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             type="text"
@@ -5950,11 +6397,6 @@ export default function App() {
           ref={projectTabsWheelRef}
           className="relative z-10 flex items-end gap-1 h-full overflow-x-auto min-w-0 flex-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
-          <span className="text-[10px] font-mono uppercase tracking-wider text-neutral-500 mr-1.5 mb-2 flex items-center gap-1 shrink-0">
-            <FolderPlus className="w-3 h-3 text-amber-400" />
-            Projects
-          </span>
-
           {syncedProjects.map((proj, idx) => {
             const isActive = proj.id === activeProjectId;
             const isEditing = editingProjectId === proj.id;
@@ -6175,6 +6617,8 @@ export default function App() {
             onChangeRatingFilter={setRatingFilter}
             exifFacetFilter={exifFacetFilter}
             onChangeExifFacetFilter={setExifFacetFilter}
+            fileTypeFilter={fileTypeFilter}
+            onChangeFileTypeFilter={setFileTypeFilter}
             onClearAllFilters={handleClearAllFilters}
             activeBank={activeBank}
             onCycleBank={handleCycleBank}
@@ -6198,10 +6642,17 @@ export default function App() {
             onSidebarEmptyContextMenu={openSidebarEmptyContextMenu}
             sources={liveProjectSources}
             selectedFolderId={selectedFolderId}
-            onSelectFolder={setSelectedFolderId}
+            onSelectFolder={handleSelectFolderWithClearUnseen}
             includeSubfolders={includeSubfolders}
             onToggleIncludeSubfolders={() => setIncludeSubfolders((v) => !v)}
             offlineSourceIds={offlineSourceIds}
+            unseenSourceIds={unseenSourceIds}
+            pendingNewSubfolders={pendingNewSubfolders.map((s) => s.relativePath)}
+            onAcceptAllNewSubfolders={() => void handleAcceptAllNewSubfolders()}
+            onChooseNewSubfolders={handleChooseNewSubfolders}
+            onIgnoreNewSubfolders={handleIgnoreNewSubfolders}
+            onCreateTagsFromFolders={handleCreateTagsFromFolders}
+            onDropPhotosToFolder={(ids, srcId, mode) => void handleTransferPhotosToFolder(ids, srcId, mode)}
             onAddFolderSource={handleAddFolderSource}
             onAddFilesSource={handleAddFilesSource}
             onResyncAllSources={() => void handleResyncAllSources()}
@@ -6261,6 +6712,7 @@ export default function App() {
                 showHoverMetadataInJustified={studioSettings.showHoverMetadataInJustified}
                 onPhotoDimensionsLoaded={handlePhotoDimensionsLoaded}
                 onVisiblePhotoIdsChange={handleVisiblePhotoIdsChange}
+                onHoverPhotoChange={setHoveredPhotoId}
                 onAddSourceFolder={handleAddFolderSource}
               />
             </div>
@@ -6293,6 +6745,7 @@ export default function App() {
               onSetRating={handleSetRatingOnPhoto}
               onTriggerQuickTagHud={handleTriggerQuickTagHud}
               onPhotoContextMenu={openPhotoContextMenu}
+              onHoverPhotoChange={setHoveredPhotoId}
               topBarLeftSlot={loupeTopLeftSlot}
             />
           )}
@@ -6329,6 +6782,7 @@ export default function App() {
                 );
                 notifyStatus('Picked photo.');
               }}
+              onHoverPhotoChange={setHoveredPhotoId}
               topBarLeftSlot={loupeTopLeftSlot}
             />
           )}
@@ -6379,6 +6833,7 @@ export default function App() {
                   showHoverMetadataInJustified={studioSettings.showHoverMetadataInJustified}
                   onPhotoDimensionsLoaded={handlePhotoDimensionsLoaded}
                   onVisiblePhotoIdsChange={handleVisiblePhotoIdsChange}
+                  onHoverPhotoChange={setHoveredPhotoId}
                   onAddSourceFolder={handleAddFolderSource}
                 />
               </div>
@@ -6421,6 +6876,7 @@ export default function App() {
                   onSetRating={handleSetRatingOnPhoto}
                   onTriggerQuickTagHud={handleTriggerQuickTagHud}
                   onPhotoContextMenu={openPhotoContextMenu}
+                  onHoverPhotoChange={setHoveredPhotoId}
                 />
               </div>
             </div>
@@ -6524,6 +6980,7 @@ export default function App() {
             onClose={handleCloseContactSheet}
             photos={photos}
             categories={categories}
+            sources={liveProjectSources}
             selectedCategoryIds={selectedCategoryIds}
             dirHandle={dirHandle}
             lastExportDirHandle={lastExportDirHandle}
@@ -6574,6 +7031,7 @@ export default function App() {
             onPickDirectoryHandle={handlePickNativeDirectory}
             scopedPhotoIds={organizerScopedPhotoIds}
             onClearScopedPhotoIds={() => setOrganizerScopedPhotoIds(null)}
+            onOrganized={(info) => void handleOrganizerCompleted(info)}
           />
         )}
 
@@ -6595,6 +7053,43 @@ export default function App() {
           />
         )}
       </main>
+
+      {/* Unified Flush Bottom Status Bar: Live Hover EXIF (0/1 selected) or Clean Selection Count (2+ selected) */}
+      <footer
+        data-testid="unified-bottom-status-bar"
+        className="h-7 px-3 bg-[#0F1012] border-t border-neutral-800/80 flex items-center justify-between gap-3 shrink-0 select-none text-[11px] text-neutral-400"
+      >
+        {selectedPhotoIds.size >= 2 ? (
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              data-testid="status-bar-selection-count"
+              className="font-mono text-[11px] text-neutral-300 tabular-nums"
+            >
+              {selectedPhotoIds.size} photos selected
+            </span>
+            <button
+              type="button"
+              data-testid="status-bar-clear-selection"
+              onClick={() => {
+                userClearedSelectionRef.current = true;
+                setSelectedPhotoIds(new Set());
+              }}
+              className="text-[11px] text-neutral-500 hover:text-neutral-200 underline underline-offset-2 cursor-pointer"
+            >
+              Clear
+            </button>
+          </div>
+        ) : (
+          <span
+            data-testid="status-bar-exif-readout"
+            className="font-mono text-[11px] text-neutral-400 truncate tabular-nums"
+          >
+            {hoveredPhotoId
+              ? formatHoverExifReadout(photos.find((p) => p.id === hoveredPhotoId))
+              : ''}
+          </span>
+        )}
+      </footer>
 
       {/* Floating Rapid Hold-to-Tag HUD Overlay (Alt hold, Usage/Recency Ranked, Live Prefix Search, Alt+Shift Freeze) */}
       <HoldToTagHud

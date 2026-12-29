@@ -30,6 +30,7 @@ import {
   GridPreset,
   GridPresetId,
   PhotoAsset,
+  ProjectSource,
   WatermarkPosition,
 } from '../types/studio';
 import {
@@ -129,6 +130,7 @@ interface ContactSheetModalProps {
   onClose: () => void;
   photos: PhotoAsset[];
   categories: Category[];
+  sources?: ProjectSource[];
   selectedCategoryIds: string[];
   dirHandle: any | null;
   cellCrops: Record<string, ContactSheetCellCrop>;
@@ -317,6 +319,7 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
   onClose,
   photos,
   categories,
+  sources = [],
   selectedCategoryIds,
   dirHandle,
   cellCrops,
@@ -409,6 +412,8 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
   const [smartGridEnabled, setSmartGridEnabled] = useState(false);
   const [smartGridMaxPerSlide, setSmartGridMaxPerSlide] = useState<number>(9);
   const [localCategoryFilter, setLocalCategoryFilter] = useState<string[]>([]);
+  const [scopeMode, setScopeMode] = useState<'category' | 'folder'>('category');
+  const [localFolderFilter, setLocalFolderFilter] = useState<string[]>([]);
   const [includeAllCatalogSheet, setIncludeAllCatalogSheet] = useState(false);
   const [activePageIndex, setActivePageIndex] = useState(0);
   const [selectedCellIndex, setSelectedCellIndex] = useState<number | null>(0);
@@ -698,6 +703,38 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
         }));
       }
     }
+    if (scopeMode === 'folder') {
+      const folderSources = sources.filter((s) => s.kind === 'folder');
+      const targetSources =
+        localFolderFilter.length > 0
+          ? folderSources.filter((s) => localFolderFilter.includes(s.id))
+          : folderSources;
+      const folderPages: ContactSheetPage[] = [];
+      for (const src of targetSources) {
+        const folderPhotos = photos.filter((p) => !p.rejected && p.sourceId === src.id);
+        if (folderPhotos.length === 0) continue;
+        const builtFolder = buildContactSheetPages(
+          folderPhotos,
+          [],
+          [],
+          globalGridPreset,
+          true,
+          opts
+        );
+        const safeName = src.name.replace(/[^\w\-]+/g, '_').replace(/^_+|_+$/g, '') || 'Folder';
+        builtFolder.forEach((pg, i) => {
+          folderPages.push({
+            ...pg,
+            categoryId: `folder:${src.id}`,
+            categoryName: src.name,
+            categoryColor: '#94BA46',
+            slideKey: `folder_${src.id}_sheet_${i + 1}`,
+            outputFilename: `${safeName}_Sheet_${String(i + 1).padStart(2, '0')}.jpg`,
+          });
+        });
+      }
+      if (folderPages.length > 0) return folderPages;
+    }
     const built = buildContactSheetPages(
       photos,
       categories,
@@ -714,6 +751,9 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
     open,
     photos,
     categories,
+    sources,
+    scopeMode,
+    localFolderFilter,
     localCategoryFilter,
     globalGridPreset,
     globalAspectPreset,
@@ -2134,8 +2174,42 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
           <aside className="w-full lg:w-[278px] xl:w-[294px] shrink-0 bg-[#141518] border-b lg:border-b-0 lg:border-r border-neutral-800/80 p-2 space-y-1.5 overflow-y-auto">
             {/* Category / Person Scope */}
             <div className="p-1.5 rounded-lg bg-[#0F1012] border border-neutral-800/80 space-y-1">
-              <div className="text-[10.5px] font-semibold text-neutral-200 px-0.5">
-                Category / Person Scope
+              <div className="flex items-center justify-between gap-1 px-0.5">
+                <span className="text-[10.5px] font-semibold text-neutral-200">
+                  Category / Person Scope
+                </span>
+                <div className="inline-flex items-center rounded bg-[#141518] border border-neutral-800 p-0.5">
+                  <button
+                    type="button"
+                    data-testid="contact-sheet-scope-category-btn"
+                    onClick={() => {
+                      setScopeMode('category');
+                      setActivePageIndex(0);
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[9.5px] font-medium cursor-pointer transition-colors ${
+                      scopeMode === 'category'
+                        ? 'bg-neutral-800 text-white'
+                        : 'text-neutral-500 hover:text-neutral-300'
+                    }`}
+                  >
+                    By Tag
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="contact-sheet-scope-folder-btn"
+                    onClick={() => {
+                      setScopeMode('folder');
+                      setActivePageIndex(0);
+                    }}
+                    className={`px-1.5 py-0.5 rounded text-[9.5px] font-medium cursor-pointer transition-colors ${
+                      scopeMode === 'folder'
+                        ? 'bg-neutral-800 text-white'
+                        : 'text-neutral-500 hover:text-neutral-300'
+                    }`}
+                  >
+                    By Folder
+                  </button>
+                </div>
               </div>
 
               {isScopedSelection && (
@@ -2163,6 +2237,67 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
                 </div>
               )}
 
+              {scopeMode === 'folder' ? (
+                <div className="flex flex-wrap gap-1" data-testid="contact-sheet-folder-scope-list">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isScopedSelection && onClearScopedPhotoIds) {
+                        onClearScopedPhotoIds();
+                      }
+                      setLocalFolderFilter([]);
+                      setActivePageIndex(0);
+                    }}
+                    className={`px-2 py-1 rounded-md text-[10.5px] font-medium border flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      !isScopedSelection && localFolderFilter.length === 0
+                        ? 'bg-[#1B1D21] text-white border-amber-400/50'
+                        : 'bg-transparent text-neutral-400 border-neutral-800 hover:text-neutral-200 hover:border-neutral-700'
+                    }`}
+                  >
+                    <span>
+                      All Folders ({sources.filter((s) => s.kind === 'folder').length})
+                    </span>
+                  </button>
+                  {sources.filter((s) => s.kind === 'folder').length === 0 ? (
+                    <span className="text-[10px] text-neutral-500 px-1 py-0.5">
+                      No project folders detected
+                    </span>
+                  ) : (
+                    sources
+                      .filter((s) => s.kind === 'folder')
+                      .map((src) => {
+                        const count = photos.filter(
+                          (p) => !p.rejected && p.sourceId === src.id
+                        ).length;
+                        const active = localFolderFilter.includes(src.id);
+                        return (
+                          <button
+                            key={src.id}
+                            type="button"
+                            onClick={() => {
+                              setLocalFolderFilter((prev) =>
+                                prev.includes(src.id)
+                                  ? prev.filter((id) => id !== src.id)
+                                  : [...prev, src.id]
+                              );
+                              setActivePageIndex(0);
+                            }}
+                            className={`px-2 py-1 rounded-md text-[10.5px] font-medium border flex items-center gap-1 transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-[#1B1D21] text-white border-amber-400/60'
+                                : 'bg-transparent text-neutral-400 border-neutral-800 hover:text-neutral-200 hover:border-neutral-700'
+                            }`}
+                          >
+                            <span>{src.name}</span>
+                            <span className="text-[10px] text-neutral-500 tabular-nums">
+                              ({count})
+                            </span>
+                          </button>
+                        );
+                      })
+                  )}
+                </div>
+              ) : (
               <div className="flex flex-wrap gap-1">
                 <button
                   type="button"
@@ -2212,6 +2347,7 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
                   );
                 })}
               </div>
+              )}
             </div>
 
             {/* Canvas Aspect Ratio */}

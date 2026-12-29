@@ -65,6 +65,9 @@ export function serializeLumiRawProject(project: StudioProject): LumiRawProjectF
         : {}),
       filterMode: project.filterMode,
       excludedCategoryIds: [...(project.excludedCategoryIds || [])],
+      ...(project.rejectedSubfolders && project.rejectedSubfolders.length > 0
+        ? { rejectedSubfolders: [...project.rejectedSubfolders] }
+        : {}),
     },
     sources: (project.sources || []).map((s) => ({
       id: s.id,
@@ -112,6 +115,7 @@ export function parseLumiRawProject(raw: unknown): LumiRawProjectFile | null {
       ...(typeof p.thumbnailSize === 'number' ? { thumbnailSize: p.thumbnailSize } : {}),
       filterMode: p.filterMode || 'all',
       excludedCategoryIds: Array.isArray(p.excludedCategoryIds) ? p.excludedCategoryIds : [],
+      ...(Array.isArray(p.rejectedSubfolders) ? { rejectedSubfolders: p.rejectedSubfolders } : {}),
     },
     sources: Array.isArray(obj.sources) ? obj.sources : [],
     categories: Array.isArray(obj.categories) ? obj.categories : [],

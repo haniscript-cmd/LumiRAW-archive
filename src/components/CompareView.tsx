@@ -45,6 +45,7 @@ interface CompareViewProps {
   onSetRating: (photoId: string, rating: number) => void;
   onToggleReject: (photoId: string) => void;
   onPickKeep: (photoId: string) => void;
+  onHoverPhotoChange?: (photoId: string | null) => void;
   topBarLeftSlot?: React.ReactNode;
 }
 
@@ -62,6 +63,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
   onSetRating,
   onToggleReject,
   onPickKeep,
+  onHoverPhotoChange,
   topBarLeftSlot,
 }) => {
   const [slotCount, setSlotCount] = useState<CompareSlotCount>(2);
@@ -649,7 +651,11 @@ export const CompareView: React.FC<CompareViewProps> = ({
         data-testid={`compare-pane-${slotIdx === 0 ? 'left' : slotIdx === 1 ? 'right' : slotIdx}`}
         data-active={isActive ? 'true' : 'false'}
         onClick={() => setActiveSlotIdx(slotIdx)}
-        onMouseEnter={() => setHoveredSlotIdx(slotIdx)}
+        onMouseEnter={() => {
+          setHoveredSlotIdx(slotIdx);
+          onHoverPhotoChange?.(photo?.id || null);
+        }}
+        onMouseLeave={() => onHoverPhotoChange?.(null)}
         onDragOver={(e) => {
           if (e.dataTransfer.types.includes('application/x-lumiraw-photo-id')) {
             e.preventDefault();
@@ -1086,6 +1092,8 @@ export const CompareView: React.FC<CompareViewProps> = ({
                   e.dataTransfer.effectAllowed = 'copy';
                 }}
                 onClick={() => setSlotPhotoId(activeSlotIdx, p.id)}
+                onMouseEnter={() => onHoverPhotoChange?.(p.id)}
+                onMouseLeave={() => onHoverPhotoChange?.(null)}
                 title={`${p.displayFilename} — click to load into Slot ${activeSlotIdx + 1}, or drag onto any slot`}
                 className={`relative h-full aspect-[4/3] rounded overflow-hidden shrink-0 border-2 st-seg-btn cursor-pointer ${
                   isInActiveSlot

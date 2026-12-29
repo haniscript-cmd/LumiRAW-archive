@@ -10,12 +10,19 @@ import {
   Layers,
   Plus,
   RefreshCw,
+  Tags,
 } from 'lucide-react';
 import { PhotoAsset, ProjectSource } from '../types/studio';
 import {
   computeFolderTreeCounts,
   orderSourcesHierarchically,
 } from '../utils/projectSources';
+import {
+  clearActiveDraggedPhotoIds,
+  decodeDraggedPhotoIds,
+  getActiveDraggedPhotoIds,
+  hasPhotoDragPayload,
+} from '../utils/gridSelectionAndDrag';
 
 interface FolderTreePanelProps {
   sources: ProjectSource[];
@@ -25,6 +32,13 @@ interface FolderTreePanelProps {
   includeSubfolders: boolean;
   onToggleIncludeSubfolders: () => void;
   offlineSourceIds?: Set<string>;
+  unseenSourceIds?: Set<string>;
+  pendingNewSubfolders?: string[];
+  onAcceptAllNewSubfolders?: () => void;
+  onChooseNewSubfolders?: () => void;
+  onIgnoreNewSubfolders?: () => void;
+  onCreateTagsFromFolders?: () => void;
+  onDropPhotosToFolder?: (photoIds: string[], targetSourceId: string, mode: 'move' | 'copy') => void;
   onAddFolderSource?: () => void;
   onAddFilesSource?: () => void;
   onResyncAllSources?: () => void;
@@ -40,6 +54,13 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
   includeSubfolders,
   onToggleIncludeSubfolders,
   offlineSourceIds,
+  unseenSourceIds,
+  pendingNewSubfolders = [],
+  onAcceptAllNewSubfolders,
+  onChooseNewSubfolders,
+  onIgnoreNewSubfolders,
+  onCreateTagsFromFolders,
+  onDropPhotosToFolder,
   onAddFolderSource,
   onAddFilesSource,
   onResyncAllSources,
@@ -48,6 +69,7 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
 }) => {
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
+  const [dropState, setDropState] = useState<{ sourceId: string; mode: 'move' | 'copy' } | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -159,6 +181,21 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
             </div>
           )}
 
+          {/* Tag from Folders */}
+          {onCreateTagsFromFolders && (
+            <button
+              type="button"
+              data-testid="folder-tree-tag-from-folders-btn"
+              onClick={onCreateTagsFromFolders}
+              disabled={sources.filter((s) => s.kind === 'folder').length === 0}
+              aria-label="Create tags from detected folders"
+              title="Tag from Folders (batch-create tags matching folder names)"
+              className="w-6 h-6 rounded-md flex items-center justify-center text-neutral-400 hover:text-white hover:bg-[#1B1D21] disabled:opacity-35 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            >
+              <Tags className="w-3 h-3" />
+            </button>
+          )}
+
           {/* Resync All */}
           <button
             type="button"
@@ -194,6 +231,50 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
           </button>
         </div>
       </div>
+
+      {/* Inline Smart Resync Prompt Bar for Newly Discovered Subfolders */}
+      {pendingNewSubfolders.length > 0 && (
+        <div
+          data-testid="folder-tree-new-subfolders-bar"
+          className="px-2.5 py-1.5 bg-[#141518] border-b border-neutral-800/80 flex flex-col gap-1 shrink-0"
+        >
+          <span className="text-[10.5px] font-medium text-neutral-200 truncate">
+            {pendingNewSubfolders.length} new subfolder{pendingNewSubfolders.length === 1 ? '' : 's'} found
+          </span>
+          <div className="flex items-center gap-1">
+            {onAcceptAllNewSubfolders && (
+              <button
+                type="button"
+                data-testid="folder-tree-new-subfolders-add-all"
+                onClick={onAcceptAllNewSubfolders}
+                className="px-2 py-0.5 rounded bg-[var(--st-accent)]/20 hover:bg-[var(--st-accent)]/30 border border-[var(--st-accent)]/45 text-[10px] font-semibold text-[var(--st-accent-text)] cursor-pointer"
+              >
+                Add All
+              </button>
+            )}
+            {onChooseNewSubfolders && (
+              <button
+                type="button"
+                data-testid="folder-tree-new-subfolders-choose"
+                onClick={onChooseNewSubfolders}
+                className="px-2 py-0.5 rounded bg-neutral-800 hover:bg-neutral-700 border border-neutral-700 text-[10px] font-medium text-neutral-200 cursor-pointer"
+              >
+                Choose…
+              </button>
+            )}
+            {onIgnoreNewSubfolders && (
+              <button
+                type="button"
+                data-testid="folder-tree-new-subfolders-ignore"
+                onClick={onIgnoreNewSubfolders}
+                className="px-1.5 py-0.5 rounded text-[10px] font-medium text-neutral-400 hover:text-neutral-200 cursor-pointer ml-auto"
+              >
+                Ignore
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Scrollable Folder Tree List */}
       <div className="flex-1 min-h-0 overflow-y-auto px-2 py-1.5 space-y-0.5">
@@ -247,6 +328,9 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
               const isSelected = selectedFolderId === source.id;
               const isCollapsed = collapsedIds.has(source.id);
               const isOffline = Boolean(offlineSourceIds?.has(source.id));
+              const isUnseen = Boolean(unseenSourceIds?.has(source.id));
+              const activeDrop = dropState?.sourceId === source.id ? dropState : null;
+              const draggedCount = activeDrop ? getActiveDraggedPhotoIds().length : 0;
               const displayCount = includeSubfolders
                 ? counts.total[source.id] ?? 0
                 : counts.direct[source.id] ?? 0;
@@ -255,6 +339,7 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
                 <div
                   key={source.id}
                   data-testid={`folder-tree-row-${source.id}`}
+                  data-drop-active={activeDrop ? 'true' : undefined}
                   onContextMenu={(e) => {
                     if (onFolderContextMenu) {
                       e.preventDefault();
@@ -262,11 +347,45 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
                       onFolderContextMenu(e, source);
                     }
                   }}
+                  onDragOver={(e) => {
+                    if (!onDropPhotosToFolder || source.kind !== 'folder') return;
+                    if (!hasPhotoDragPayload(e.dataTransfer)) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const mode: 'move' | 'copy' = e.ctrlKey || e.metaKey ? 'copy' : 'move';
+                    e.dataTransfer.dropEffect = mode;
+                    if (!dropState || dropState.sourceId !== source.id || dropState.mode !== mode) {
+                      setDropState({ sourceId: source.id, mode });
+                    }
+                  }}
+                  onDragLeave={(e) => {
+                    const next = e.relatedTarget as Node | null;
+                    if (!next || !e.currentTarget.contains(next)) {
+                      setDropState((prev) => (prev?.sourceId === source.id ? null : prev));
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!onDropPhotosToFolder || source.kind !== 'folder') return;
+                    if (!hasPhotoDragPayload(e.dataTransfer)) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const mode: 'move' | 'copy' = e.ctrlKey || e.metaKey ? 'copy' : 'move';
+                    const ids = decodeDraggedPhotoIds(e.dataTransfer);
+                    setDropState(null);
+                    clearActiveDraggedPhotoIds();
+                    if (ids.length > 0) {
+                      onDropPhotosToFolder(ids, source.id, mode);
+                    }
+                  }}
                   style={depth > 0 ? { paddingLeft: `${Math.min(depth, 5) * 12 + 4}px` } : undefined}
                   className={`group relative flex items-center gap-1 pr-1.5 py-1 rounded-lg border transition-colors ${
                     depth === 0 ? 'pl-1' : ''
                   } ${
-                    isSelected
+                    activeDrop
+                      ? activeDrop.mode === 'copy'
+                        ? 'bg-sky-500/15 border-sky-400/70 text-white'
+                        : 'bg-[var(--st-accent)]/15 border-[var(--st-accent)]/70 text-white'
+                      : isSelected
                       ? 'bg-[var(--st-accent)]/12 border-[var(--st-accent)]/45 text-white'
                       : 'border-transparent text-neutral-300 hover:bg-neutral-800/50 hover:text-white'
                   } ${!source.enabled ? 'opacity-50' : ''}`}
@@ -320,6 +439,13 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
                       <Folder className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
                     )}
                     <span className="truncate">{source.name}</span>
+                    {isUnseen && (
+                      <span
+                        data-testid={`folder-unseen-dot-${source.id}`}
+                        title="Newly created or discovered folder"
+                        className="w-1.5 h-1.5 rounded-full bg-[var(--st-accent)] shrink-0"
+                      />
+                    )}
                     {isOffline && (
                       <span
                         data-testid={`folder-offline-dot-${source.id}`}
@@ -329,8 +455,13 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
                     )}
                   </button>
 
-                  {/* Relocate inline action when offline, otherwise right-aligned count */}
-                  {isOffline && onRelocateSource ? (
+                  {/* Drop mode badge, Relocate inline action when offline, or right-aligned count */}
+                  {activeDrop ? (
+                    <span className="font-mono text-[9.5px] font-semibold px-1 py-0.5 rounded bg-black/50 text-white shrink-0">
+                      {activeDrop.mode === 'copy' ? 'Copy' : 'Move'}
+                      {draggedCount > 0 ? ` ${draggedCount}` : ''}
+                    </span>
+                  ) : isOffline && onRelocateSource ? (
                     <button
                       type="button"
                       data-testid={`folder-relocate-btn-${source.id}`}
