@@ -209,6 +209,7 @@ import {
 import {
   buildLumiMediaUrl,
   getLumiNative,
+  isElectronEnvironment,
   LumiUpdateStatus,
   resolvePhotoDiskPath,
 } from './utils/nativeBridge';
@@ -6196,13 +6197,21 @@ export default function App() {
       clearInternalDragActive(cooldownMs);
     };
     const onPointerOrDrag = () => clearDragOverlay(350);
+    const onPointerCancel = () => {
+      setIsDraggingOver(false);
+      setNavDropTarget(null);
+      if (!isElectronEnvironment()) {
+        clearActiveDraggedPhotoIds(350);
+        clearInternalDragActive(350);
+      }
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') clearDragOverlay(0);
     };
     window.addEventListener('dragend', onPointerOrDrag, true);
     window.addEventListener('drop', onPointerOrDrag, true);
     window.addEventListener('pointerup', onPointerOrDrag, true);
-    window.addEventListener('pointercancel', onPointerOrDrag, true);
+    window.addEventListener('pointercancel', onPointerCancel, true);
     window.addEventListener('blur', onPointerOrDrag);
     window.addEventListener('mousedown', onPointerOrDrag, true);
     window.addEventListener('keydown', onKeyDown, true);
@@ -6210,7 +6219,7 @@ export default function App() {
       window.removeEventListener('dragend', onPointerOrDrag, true);
       window.removeEventListener('drop', onPointerOrDrag, true);
       window.removeEventListener('pointerup', onPointerOrDrag, true);
-      window.removeEventListener('pointercancel', onPointerOrDrag, true);
+      window.removeEventListener('pointercancel', onPointerCancel, true);
       window.removeEventListener('blur', onPointerOrDrag);
       window.removeEventListener('mousedown', onPointerOrDrag, true);
       window.removeEventListener('keydown', onKeyDown, true);

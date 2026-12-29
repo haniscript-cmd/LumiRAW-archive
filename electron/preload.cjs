@@ -78,6 +78,7 @@ contextBridge.exposeInMainWorld('lumiNative', Object.freeze({
   }),
   raw: Object.freeze({
     extractThumb: (filePath) => ipcRenderer.invoke('raw:extractThumb', filePath),
+    getFullResPreview: (filePath) => ipcRenderer.invoke('raw:getFullResPreview', filePath),
   }),
   cache: Object.freeze({
     getSizeBytes: () => ipcRenderer.invoke('cache:getSizeBytes'),

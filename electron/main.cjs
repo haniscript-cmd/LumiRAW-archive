@@ -13,7 +13,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const { spawn } = require('child_process');
-const { extractRawThumbnailFromDisk } = require('./rawThumbExtractor.cjs');
+const { extractRawThumbnailFromDisk, extractRawFullResFromDisk } = require('./rawThumbExtractor.cjs');
 
 const GITHUB_UPDATE_OWNER = 'haniscript-cmd';
 const GITHUB_UPDATE_REPO = 'LumiRAW';
@@ -192,7 +192,8 @@ function registerLumiMediaProtocol() {
       const parsed = new URL(request.url);
       let rawPath = parsed.searchParams.get('path') || '';
       const isThumbRoute = parsed.pathname === '/thumb' || parsed.pathname === 'thumb';
-      if (!rawPath && parsed.pathname && parsed.pathname !== '/' && parsed.pathname !== '/media' && !isThumbRoute) {
+      const isFullResRoute = parsed.pathname === '/fullres' || parsed.pathname === 'fullres';
+      if (!rawPath && parsed.pathname && parsed.pathname !== '/' && parsed.pathname !== '/media' && !isThumbRoute && !isFullResRoute) {
         rawPath = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
       }
       if (!isNonEmptyString(rawPath)) {
@@ -201,6 +202,27 @@ function registerLumiMediaProtocol() {
       }
       const resolved = assertSafeAbsolutePath(rawPath, 'media path');
       const ext = path.extname(resolved).toLowerCase();
+
+      if (isFullResRoute && ALLOWED_RAW_EXTENSIONS.has(ext)) {
+        const res = await extractRawFullResFromDisk(resolved);
+        if (!res.ok || !res.jpegBuffer) {
+          writeMainLog('warn', 'raw', `lumi-media fullres failed [${ext.slice(1).toUpperCase()}] ${path.basename(resolved)}`, res.error || 'No displayable embedded JPEG');
+          return new Response(res.error || 'No embedded full-res JPEG preview', { status: 404 });
+        }
+        writeMainLog('info', 'preview', `Served full-res RAW preview [${ext.slice(1).toUpperCase()}] ${path.basename(resolved)} (${res.width || 0}x${res.height || 0}, ${Math.round(res.jpegBuffer.byteLength / 1024)} KB)`);
+        return new Response(res.jpegBuffer, {
+          status: 200,
+          headers: {
+            'Content-Type': 'image/jpeg',
+            'Content-Length': String(res.jpegBuffer.byteLength),
+            'Cache-Control': 'private, max-age=180',
+            'X-Lumi-Width': String(res.width || 0),
+            'X-Lumi-Height': String(res.height || 0),
+            'X-Lumi-Orientation': String(res.orientationDegrees || 0),
+            'X-Lumi-Source': String(res.source || 'embedded-largest'),
+          },
+        });
+      }
 
       if (isThumbRoute && ALLOWED_RAW_EXTENSIONS.has(ext)) {
         const res = await extractRawThumbnailFromDisk(resolved);
@@ -892,11 +914,15 @@ ipcMain.handle('fs:deleteFile', async (_event, rawPath) => {
 // ---------------------------------------------------------------------------
 ipcMain.on('drag:startNativeDrag', (event, filePaths) => {
   if (!Array.isArray(filePaths)) return;
-  const validFiles = filePaths
-    .slice(0, 64)
-    .filter((p) => isNonEmptyString(p))
-    .map((p) => path.resolve(p.trim()))
-    .filter((p) => fs.existsSync(p));
+  const validFiles = Array.from(
+    new Set(
+      filePaths
+        .slice(0, 256)
+        .filter((p) => isNonEmptyString(p))
+        .map((p) => path.resolve(p.trim()))
+        .filter((p) => fs.existsSync(p))
+    )
+  );
   if (validFiles.length === 0) {
     writeMainLog('warn', 'drag', 'startNativeDrag called with 0 existing disk paths');
     return;
@@ -1168,6 +1194,80 @@ ipcMain.handle('raw:extractThumb', async (_event, filePath) => {
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
     writeMainLog('error', 'raw', `raw:extractThumb failed for ${filePath}`, msg);
+    return { ok: false, error: msg };
+  }
+});
+
+// On-demand TRUE full-resolution preview endpoint for Loupe, Fullscreen, Split, and Compare.
+// - Raster (JPEG / PNG / WebP / etc.): serves untouched original bytes (zero downscaling/recompression).
+// - RAW (NEF / CR2 / CR3 / ARW / DNG / RAF / ORF / RW2 / etc.): extracts the single largest byte-size
+//   displayable embedded JPEG (SOF0/SOF2, skipping SOF3 lossless raw sensor streams).
+ipcMain.handle('raw:getFullResPreview', async (_event, filePath) => {
+  try {
+    if (!isNonEmptyString(filePath)) {
+      return { ok: false, error: 'Missing file path' };
+    }
+    const resolved = assertSafeAbsolutePath(filePath, 'full-res preview path');
+    const ext = path.extname(resolved).toLowerCase();
+
+    const rasterMime = ALLOWED_MEDIA_MIME_TYPES[ext];
+    if (rasterMime) {
+      const stat = await fs.promises.stat(resolved);
+      if (!stat.isFile()) {
+        return { ok: false, error: 'Path is not a regular file' };
+      }
+      const data = await fs.promises.readFile(resolved);
+      return {
+        ok: true,
+        jpegBytes: new Uint8Array(data),
+        mimeType: rasterMime,
+        width: 0,
+        height: 0,
+        orientation: 1,
+        orientationDegrees: 0,
+        fileSize: stat.size,
+        source: 'original-file',
+      };
+    }
+
+    if (!ALLOWED_RAW_EXTENSIONS.has(ext)) {
+      return { ok: false, error: `Unsupported extension for full-res preview: ${ext}` };
+    }
+
+    const res = await extractRawFullResFromDisk(resolved);
+    const fmt = res.format || ext.slice(1).toUpperCase();
+    if (!res.ok || !res.jpegBuffer) {
+      writeMainLog('warn', 'raw', `No full-res embedded JPEG [${fmt}] ${path.basename(resolved)}`, res.error || 'source=none');
+      return {
+        ok: false,
+        source: 'none',
+        error: res.error || 'No displayable full-res embedded JPEG found',
+        fileSize: res.fileSize,
+        exif: res.exif || {},
+      };
+    }
+
+    writeMainLog(
+      'info',
+      'preview',
+      `raw:getFullResPreview [${fmt}] ${path.basename(resolved)} -> ${res.width || 0}x${res.height || 0} (${Math.round(res.jpegBuffer.byteLength / 1024)} KB)`
+    );
+
+    return {
+      ok: true,
+      jpegBytes: new Uint8Array(res.jpegBuffer),
+      mimeType: 'image/jpeg',
+      width: res.width || 0,
+      height: res.height || 0,
+      orientation: res.orientation || 1,
+      orientationDegrees: res.orientationDegrees || 0,
+      fileSize: res.fileSize || 0,
+      source: res.source || 'embedded-largest',
+      exif: res.exif || {},
+    };
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    writeMainLog('error', 'raw', `raw:getFullResPreview failed for ${filePath}`, msg);
     return { ok: false, error: msg };
   }
 });

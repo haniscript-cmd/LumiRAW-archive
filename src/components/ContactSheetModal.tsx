@@ -2786,7 +2786,7 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
 
               <div className="st-collapse" data-open={watermark.enabled ? 'true' : 'false'}>
                 <div className="st-collapse-inner">
-                  <div className="pt-2.5 space-y-2">
+                  <div className="pt-2.5 pb-2 space-y-2.5">
                     {/* Watermark Text */}
                     <div className="space-y-1">
                       <label
@@ -2882,7 +2882,7 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
                     </div>
 
                     {/* Opacity & Size Scale Sliders */}
-                    <div className="grid grid-cols-2 gap-2.5 pt-0.5">
+                    <div className="grid grid-cols-2 gap-2.5 pt-0.5 pb-0.5">
                       <div className="space-y-1">
                         <div className="flex items-center justify-between text-[10px]">
                           <span className="text-neutral-400">Opacity</span>
@@ -2904,7 +2904,7 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
                               opacity: Number(e.target.value),
                             }))
                           }
-                          className="w-full h-1.5 accent-amber-500 cursor-pointer block"
+                          className="w-full h-4 accent-amber-500 cursor-pointer block m-0"
                         />
                       </div>
 
@@ -2929,7 +2929,7 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
                               sizeScale: Number(e.target.value),
                             }))
                           }
-                          className="w-full h-1.5 accent-amber-500 cursor-pointer block"
+                          className="w-full h-4 accent-amber-500 cursor-pointer block m-0"
                         />
                       </div>
                     </div>

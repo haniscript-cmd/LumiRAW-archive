@@ -27,6 +27,7 @@ const require = createRequire(import.meta.url);
 const {
   createSemaphore,
   extractRawThumbnailFromDisk,
+  extractRawFullResFromDisk,
   inspectJpegStream,
   parseJpegDimensions,
 } = require('../../electron/rawThumbExtractor.cjs');
@@ -299,6 +300,41 @@ test('jpeg-scan fallback skips SOF3 and extracts progressive SOF2 preview', asyn
     assert.equal(res.source, 'jpeg-scan');
     assert.equal(res.width, 1280);
     assert.equal(res.height, 853);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('extractRawFullResFromDisk ignores smaller early 640px preview and picks largest embedded JPEG', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lumiraw-fullres-test-'));
+  const filePath = path.join(tmpDir, 'FULLRES_SCAN.NEF');
+  try {
+    const smallPreview = makeSyntheticJpeg(1024, 683, 18000, 0xc0);
+    const sof3Lossless = makeSyntheticJpeg(6000, 4000, 120000, 0xc3);
+    const largestPreview = makeSyntheticJpeg(6000, 4000, 90000, 0xc2);
+    fs.writeFileSync(
+      filePath,
+      Buffer.concat([
+        Buffer.alloc(2048, 0x00),
+        smallPreview,
+        Buffer.alloc(1024, 0x11),
+        sof3Lossless,
+        Buffer.alloc(1024, 0x22),
+        largestPreview,
+      ])
+    );
+
+    // Thumb mode may return early at 1024x683
+    const thumbRes = await extractRawThumbnailFromDisk(filePath, { skipSemaphore: true });
+    assert.equal(thumbRes.ok, true);
+
+    // Full-res mode MUST scan past small preview, skip SOF3, and pick the largest SOF2 6000x4000 stream
+    const fullRes = await extractRawFullResFromDisk(filePath, { skipSemaphore: true });
+    assert.equal(fullRes.ok, true);
+    assert.equal(fullRes.source, 'embedded-largest');
+    assert.equal(fullRes.width, 6000);
+    assert.equal(fullRes.height, 4000);
+    assert.equal(fullRes.jpegBuffer.byteLength, largestPreview.byteLength);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -1302,12 +1302,21 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
       // Native HTML5 onDragStart handles synchronous OS drag handoff in Electron
     }, []);
 
+    const nativeDragInFlightRef = useRef(false);
+
     useEffect(() => {
       const dispatchHover = (detail: { targetType: string; targetId: string; count: number } | null) => {
         window.dispatchEvent(new CustomEvent('lumiraw:internal-drag-hover', { detail }));
       };
 
-      const cancelAnyDrag = () => {
+      const cancelAnyDrag = (ev?: Event) => {
+        // When Electron starts a native Windows OLE drag, Chromium fires pointercancel
+        // as OS pointer capture takes over — keep activeDraggedPhotoIds intact so
+        // in-app drops onto Folders / People & Tags and import overlay guards still work.
+        if (ev?.type === 'pointercancel' && nativeDragInFlightRef.current) {
+          return;
+        }
+        nativeDragInFlightRef.current = false;
         pointerDragRef.current = null;
         setPointerDragPill(null);
         dispatchHover(null);
@@ -1316,7 +1325,7 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
       };
 
       const onKeyDown = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') cancelAnyDrag();
+        if (e.key === 'Escape') cancelAnyDrag(e);
       };
 
       window.addEventListener('pointerup', cancelAnyDrag);
@@ -1345,23 +1354,38 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
 
       markInternalDragActive(idsToDrag);
       setActiveDraggedPhotoIds(idsToDrag);
-      e.dataTransfer.effectAllowed = 'copyMove';
-      e.dataTransfer.setData(PHOTO_DRAG_MIME, encodeDraggedPhotoIds(idsToDrag));
       const draggedPhotos = photosRef.current.filter((p) => idsToDrag.includes(p.id));
 
-      // In Electron, hand off synchronously to Windows OLE drag inside onDragStart
+      // In Electron, hand off exclusively to native OS OLE drag BEFORE calling any
+      // dataTransfer.setData / setDragImage methods (otherwise Windows/Telegram can
+      // receive HTML5 filename text and show the in-app "N photos" badge).
       if (isElectronEnvironment()) {
-        const diskPaths = draggedPhotos
-          .map((p) => resolvePhotoDiskPath(p, 'jpg') || resolvePhotoDiskPath(p, 'any'))
-          .filter((p): p is string => Boolean(p));
+        e.preventDefault();
+        e.stopPropagation();
+        const diskPaths = Array.from(
+          new Set(
+            draggedPhotos
+              .map((p) => resolvePhotoDiskPath(p, 'jpg') || resolvePhotoDiskPath(p, 'any'))
+              .filter((p): p is string => Boolean(p))
+          )
+        );
         if (diskPaths.length > 0) {
-          e.preventDefault();
-          logInfo('drag', `Synchronous native OS drag started (${diskPaths.length} file(s))`);
-          tryStartElectronNativeDrag(diskPaths);
-          return;
+          const started = tryStartElectronNativeDrag(diskPaths);
+          nativeDragInFlightRef.current = started;
+          if (started) {
+            logInfo('drag', `Synchronous native OS drag started (${diskPaths.length} file(s))`);
+          } else {
+            logInfo('drag', `Native OS drag bridge returned false for ${diskPaths.length} file(s)`);
+          }
+        } else {
+          nativeDragInFlightRef.current = false;
+          logInfo('drag', `Native OS drag skipped: 0 disk paths resolved for ${draggedPhotos.length} photo(s)`);
         }
+        return;
       }
 
+      e.dataTransfer.effectAllowed = 'copyMove';
+      e.dataTransfer.setData(PHOTO_DRAG_MIME, encodeDraggedPhotoIds(idsToDrag));
       populateExternalDragData(e.dataTransfer, draggedPhotos);
 
       const cs = getComputedStyle(document.documentElement);
@@ -1396,6 +1420,7 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
     }, []);
 
     const handlePhotoDragEnd = useCallback(() => {
+      nativeDragInFlightRef.current = false;
       clearActiveDraggedPhotoIds(350);
     }, []);
 

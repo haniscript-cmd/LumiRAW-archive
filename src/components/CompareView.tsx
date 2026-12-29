@@ -32,6 +32,7 @@ import {
   getCachedTrueFullResPreview,
   resolveTrueFullResPreview,
 } from '../utils/rawPreviewCache';
+import { logInfo } from '../utils/debugLogger';
 import { useHorizontalWheelScroll } from '../utils/useHorizontalWheelScroll';
 
 interface CompareViewProps {
@@ -214,20 +215,25 @@ export const CompareView: React.FC<CompareViewProps> = ({
     );
   }, [leftPhoto?.id, rightPhoto?.id]);
 
-  // True 100% native-resolution RAW preview loader for zoomed / Hold Z slots
-  const anyZoomed = isZHeld || transforms.slice(0, slotCount).some((t) => t.zoom > 1.05);
+  const lastLoggedCompareRef = useRef<Record<string, string>>({});
+
+  // Two-tier instant swap in Compare mode: show thumbnail immediately while fetching
+  // true full-resolution previews for active slot photos in the background.
   useEffect(() => {
-    if (!anyZoomed) return;
-    const rawTargets = slotPhotos.filter(
+    const targets = slotPhotos.filter(
       (p): p is PhotoAsset =>
         Boolean(p) &&
         !p!.isSample &&
-        (p!.format === 'RAW' || p!.format === 'NEF' || p!.format === 'RAW+JPG')
+        (p!.format === 'RAW' ||
+          p!.format === 'NEF' ||
+          p!.format === 'RAW+JPG' ||
+          Boolean(p!.jpgPath || p!.filePath))
     );
-    if (rawTargets.length === 0) return;
+    if (targets.length === 0) return;
 
     let cancelled = false;
-    for (const p of rawTargets) {
+    const abortController = new AbortController();
+    for (const p of targets) {
       const cached = getCachedTrueFullResPreview(p);
       if (cached) {
         setTrueFullResUrls((prev) =>
@@ -235,7 +241,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
         );
         continue;
       }
-      void resolveTrueFullResPreview(p).then((entry) => {
+      void resolveTrueFullResPreview(p, abortController.signal).then((entry) => {
         if (cancelled || !entry) return;
         setTrueFullResUrls((prev) =>
           prev[p.id] === entry.objectUrl ? prev : { ...prev, [p.id]: entry.objectUrl }
@@ -244,8 +250,9 @@ export const CompareView: React.FC<CompareViewProps> = ({
     }
     return () => {
       cancelled = true;
+      abortController.abort();
     };
-  }, [anyZoomed, slotPhotos]);
+  }, [slotPhotos]);
 
   // Track Ctrl key, Fit All (0), arrow stepping, and Hold Z 100% sharpness check
   useEffect(() => {
@@ -432,9 +439,9 @@ export const CompareView: React.FC<CompareViewProps> = ({
     dragStateRef.current = null;
   };
 
-  const getSlotImageSrc = (photo: PhotoAsset | null, tf: ComparePaneTransform): string => {
+  const getSlotImageSrc = (photo: PhotoAsset | null, _tf: ComparePaneTransform): string => {
     if (!photo) return '';
-    if ((isZHeld || tf.zoom > 1.05) && trueFullResUrls[photo.id]) {
+    if (trueFullResUrls[photo.id]) {
       return trueFullResUrls[photo.id];
     }
     return photo.fullResUrl || photo.thumbnailUrl || '';
@@ -714,9 +721,26 @@ export const CompareView: React.FC<CompareViewProps> = ({
             <img
               src={src}
               alt={photo.displayFilename}
+              decoding={tf.zoom > 1.01 || isZHeld ? 'sync' : 'async'}
               draggable={false}
+              onLoad={(e) => {
+                const img = e.currentTarget;
+                if (img.naturalWidth > 0 && img.naturalHeight > 0 && trueFullResUrls[photo.id]) {
+                  if (lastLoggedCompareRef.current[photo.id] !== img.currentSrc) {
+                    lastLoggedCompareRef.current[photo.id] = img.currentSrc;
+                    logInfo(
+                      'preview',
+                      `Compare decoded ${photo.displayFilename}: ${img.naturalWidth}×${img.naturalHeight}`,
+                      { photoId: photo.id, slot: slotIdx + 1 }
+                    );
+                  }
+                }
+              }}
               style={{
-                transform: `translate3d(${tf.pan.x}px, ${tf.pan.y}px, 0) scale(${tf.zoom}) rotate(${rot}deg)`,
+                transform:
+                  tf.pan.x === 0 && tf.pan.y === 0 && tf.zoom === 1 && rot === 0
+                    ? undefined
+                    : `translate(${Math.round(tf.pan.x)}px, ${Math.round(tf.pan.y)}px) scale(${tf.zoom}) rotate(${rot}deg)`,
                 transformOrigin: 'center center',
               }}
               className="max-w-full max-h-full w-auto h-auto object-contain select-none pointer-events-none"
@@ -782,9 +806,13 @@ export const CompareView: React.FC<CompareViewProps> = ({
             <img
               src={srcB}
               alt={photoB.displayFilename}
+              decoding={tfB.zoom > 1.01 || isZHeld ? 'sync' : 'async'}
               draggable={false}
               style={{
-                transform: `translate3d(${tfB.pan.x}px, ${tfB.pan.y}px, 0) scale(${tfB.zoom}) rotate(${rotB}deg)`,
+                transform:
+                  tfB.pan.x === 0 && tfB.pan.y === 0 && tfB.zoom === 1 && rotB === 0
+                    ? undefined
+                    : `translate(${Math.round(tfB.pan.x)}px, ${Math.round(tfB.pan.y)}px) scale(${tfB.zoom}) rotate(${rotB}deg)`,
                 transformOrigin: 'center center',
               }}
               className="absolute inset-0 m-auto max-w-full max-h-full w-auto h-auto object-contain select-none pointer-events-none"
@@ -804,9 +832,13 @@ export const CompareView: React.FC<CompareViewProps> = ({
               <img
                 src={srcA}
                 alt={photoA.displayFilename}
+                decoding={tfA.zoom > 1.01 || isZHeld ? 'sync' : 'async'}
                 draggable={false}
                 style={{
-                  transform: `translate3d(${tfA.pan.x}px, ${tfA.pan.y}px, 0) scale(${tfA.zoom}) rotate(${rotA}deg)`,
+                  transform:
+                    tfA.pan.x === 0 && tfA.pan.y === 0 && tfA.zoom === 1 && rotA === 0
+                      ? undefined
+                      : `translate(${Math.round(tfA.pan.x)}px, ${Math.round(tfA.pan.y)}px) scale(${tfA.zoom}) rotate(${rotA}deg)`,
                   transformOrigin: 'center center',
                 }}
                 className="max-w-full max-h-full w-auto h-auto object-contain select-none pointer-events-none"

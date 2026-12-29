@@ -69,6 +69,9 @@ export function hasPhotoDragPayload(dataTransfer: DataTransfer | null | undefine
 }
 
 export function decodeDraggedPhotoIds(dataTransfer: DataTransfer | null | undefined): string[] {
+  if (activeDraggedPhotoIdsCache.length > 0) {
+    return [...activeDraggedPhotoIdsCache];
+  }
   if (dataTransfer) {
     const raw = dataTransfer.getData(PHOTO_DRAG_MIME);
     if (raw) {
@@ -81,11 +84,11 @@ export function decodeDraggedPhotoIds(dataTransfer: DataTransfer | null | undefi
           }
         }
       } catch {
-        // Ignore malformed drag payload and fall back to cache
+        // Ignore malformed drag payload
       }
     }
   }
-  return activeDraggedPhotoIdsCache.length > 0 ? [...activeDraggedPhotoIdsCache] : [];
+  return [];
 }
 
 export interface MarqueeRect {

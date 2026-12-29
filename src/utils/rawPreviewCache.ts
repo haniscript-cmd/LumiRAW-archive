@@ -10,6 +10,8 @@ import { logDebug, logError, logInfo, logWarn } from './debugLogger';
 
 export type FullResPreviewSource =
   | 'embedded-full'
+  | 'embedded-largest'
+  | 'original-file'
   | 'paired-jpeg'
   | 'libraw-wasm'
   | 'direct-image'
@@ -129,7 +131,95 @@ export class BoundedFullResCache<T> {
   }
 }
 
-const DEFAULT_CACHE_LIMIT = 8;
+// Keep only the last 4 full-res previews in memory (strictly bounded 3-5 LRU)
+// and revoke old Blob URLs immediately on eviction to protect RAM.
+const DEFAULT_CACHE_LIMIT = 4;
+
+export interface CrispImageSizingResult {
+  width?: number;
+  height?: number;
+  maxWidth?: 'none';
+  maxHeight?: 'none';
+  cssScale: number;
+  usesExplicitSize: boolean;
+}
+
+/**
+ * Pure sizing math that prevents Chromium blurry GPU-texture upscaling when zooming above 1x.
+ * Instead of scaling a small fit-sized raster layer with CSS `scale(zoom)`, computes exact
+ * layout dimensions (`fitW * zoom` x `fitH * zoom`) with `cssScale = 1` so Chromium always
+ * samples directly from the full native-resolution image bitmap.
+ */
+export function computeCrispImageSizing(params: {
+  zoom: number;
+  fitMode: 'fit' | 'fill' | 'actual';
+  natW: number;
+  natH: number;
+  viewW: number;
+  viewH: number;
+  isRot90: boolean;
+  dpr: number;
+}): CrispImageSizingResult {
+  const { zoom, fitMode, natW, natH, viewW, viewH, isRot90 } = params;
+  const dpr = params.dpr > 0 ? params.dpr : 1;
+
+  if (fitMode === 'actual' && natW > 0 && natH > 0) {
+    return {
+      width: Math.max(1, Math.round((natW * zoom) / dpr)),
+      height: Math.max(1, Math.round((natH * zoom) / dpr)),
+      maxWidth: 'none',
+      maxHeight: 'none',
+      cssScale: 1,
+      usesExplicitSize: true,
+    };
+  }
+
+  if (fitMode === 'fill' && viewW > 0 && viewH > 0) {
+    if (natW > 0 && natH > 0) {
+      const dispNatW = isRot90 ? natH : natW;
+      const dispNatH = isRot90 ? natW : natH;
+      const coverScale = Math.max(viewW / dispNatW, viewH / dispNatH);
+      return {
+        width: Math.max(1, Math.ceil(natW * coverScale * zoom)),
+        height: Math.max(1, Math.ceil(natH * coverScale * zoom)),
+        maxWidth: 'none',
+        maxHeight: 'none',
+        cssScale: 1,
+        usesExplicitSize: true,
+      };
+    }
+    return {
+      width: Math.max(1, Math.ceil((isRot90 ? viewH : viewW) * zoom)),
+      height: Math.max(1, Math.ceil((isRot90 ? viewW : viewH) * zoom)),
+      maxWidth: 'none',
+      maxHeight: 'none',
+      cssScale: 1,
+      usesExplicitSize: true,
+    };
+  }
+
+  // Fit mode zoomed above 1x: size explicitly so Chromium never upscales a cached 1x texture
+  if (fitMode === 'fit' && zoom > 1.005 && natW > 0 && natH > 0 && viewW > 0 && viewH > 0) {
+    const dispNatW = isRot90 ? natH : natW;
+    const dispNatH = isRot90 ? natW : natH;
+    const fitScale = Math.min(viewW / dispNatW, viewH / dispNatH);
+    if (Number.isFinite(fitScale) && fitScale > 0) {
+      return {
+        width: Math.max(1, Math.round(natW * fitScale * zoom)),
+        height: Math.max(1, Math.round(natH * fitScale * zoom)),
+        maxWidth: 'none',
+        maxHeight: 'none',
+        cssScale: 1,
+        usesExplicitSize: true,
+      };
+    }
+  }
+
+  return {
+    cssScale: zoom * (fitMode === 'fit' && isRot90 ? 0.72 : 1),
+    usesExplicitSize: false,
+  };
+}
 
 function disposeEntry(entry: FullResPreviewEntry): void {
   try {
@@ -220,30 +310,32 @@ export async function resolveTrueFullResPreview(
 
   const job = (async (): Promise<FullResPreviewEntry | null> => {
     const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const finishLog = (source: FullResPreviewSource, width: number, height: number) => {
+    const finishLog = (source: FullResPreviewSource, width: number, height: number, bytes?: number) => {
       const elapsed = Math.round(
         (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt
       );
-      logInfo('preview', `Resolved ${photo.displayFilename} via ${source} (${elapsed}ms)`, {
+      const dimsLabel = width > 0 && height > 0 ? `${width}x${height}` : 'native';
+      const kbLabel = bytes && bytes > 0 ? `, ${Math.round(bytes / 1024)} KB` : '';
+      logInfo('preview', `Full-res ${photo.displayFilename} [${dimsLabel}${kbLabel}] via ${source} (${elapsed}ms)`, {
         photoId: photo.id,
         width,
         height,
+        source,
       });
     };
 
     try {
-      // 1) Pure JPEG / sample photo — prefer lumi-media:// in Electron, otherwise direct URL
+      // 1) Pure JPEG / PNG / WebP / sample photo — serve original untouched file directly via lumi-media://
       const isRawFormat =
         photo.format === 'RAW' || photo.format === 'NEF' || photo.format === 'RAW+JPG';
       if (!isRawFormat || photo.isSample) {
         const mediaUrl = !photo.isSample ? buildLumiMediaUrl(photo.jpgPath || photo.filePath) : '';
-        const directUrl = photo.fullResUrl || mediaUrl || photo.thumbnailUrl;
+        const directUrl = mediaUrl || photo.fullResUrl || photo.thumbnailUrl;
         if (!directUrl) {
           logWarn('preview', `No direct preview URL available for ${photo.displayFilename}`);
           return null;
         }
-        const source: FullResPreviewSource =
-          !photo.fullResUrl && mediaUrl ? 'lumi-media' : 'direct-image';
+        const source: FullResPreviewSource = mediaUrl ? 'original-file' : 'direct-image';
         const entry: FullResPreviewEntry = {
           photoId: photo.id,
           objectUrl: directUrl,
@@ -261,6 +353,71 @@ export async function resolveTrueFullResPreview(
       // 2) Resolve paired camera JPEG (Blob or lumi-media:// URL in Electron)
       const pairedDiskPath = photo.jpgPath || '';
       const pairedMediaUrl = buildLumiMediaUrl(pairedDiskPath);
+      const rawDiskPath = photo.nefPath || photo.filePath || '';
+
+      // 2b) Electron Fast Path: call raw:getFullResPreview IPC directly so we extract ONLY
+      //     the single largest displayable embedded JPEG in main process (never transferring
+      //     40-60 MB RAW files across IPC into Renderer RAM!).
+      const native = getLumiNative();
+      if (native?.raw?.getFullResPreview && rawDiskPath) {
+        try {
+          const ipcRes = await withTimeout(
+            native.raw.getFullResPreview(rawDiskPath),
+            PREVIEW_RESOLVE_TIMEOUT_MS,
+            `raw:getFullResPreview(${photo.displayFilename})`
+          );
+          if (signal?.aborted) return null;
+          if (ipcRes && ipcRes.ok && ipcRes.jpegBytes && ipcRes.jpegBytes.byteLength > 0) {
+            const bytes =
+              ipcRes.jpegBytes instanceof Uint8Array
+                ? ipcRes.jpegBytes
+                : new Uint8Array(ipcRes.jpegBytes);
+            const embDims =
+              ipcRes.width && ipcRes.height && ipcRes.width > 0 && ipcRes.height > 0
+                ? { width: ipcRes.width, height: ipcRes.height }
+                : readJpegDimensions(bytes);
+            const embLong = embDims ? Math.max(embDims.width, embDims.height) : 0;
+
+            // If this is a RAW+JPG pair and the embedded preview is clearly smaller than a
+            // full-res paired camera JPEG, serve the untouched original paired JPEG directly.
+            if (pairedMediaUrl && embLong > 0 && embLong < 2800) {
+              const entry: FullResPreviewEntry = {
+                photoId: photo.id,
+                objectUrl: pairedMediaUrl,
+                ownsObjectUrl: false,
+                bitmap: null,
+                width: 0,
+                height: 0,
+                source: 'original-file',
+              };
+              fullResCache.set(key, entry);
+              finishLog('original-file', 0, 0);
+              return entry;
+            }
+
+            const copy = new Uint8Array(bytes.byteLength);
+            copy.set(bytes);
+            const blob = new Blob([copy], { type: ipcRes.mimeType || 'image/jpeg' });
+            const objectUrl = URL.createObjectURL(blob);
+            const entry: FullResPreviewEntry = {
+              photoId: photo.id,
+              objectUrl,
+              ownsObjectUrl: true,
+              bitmap: null,
+              width: embDims?.width || 0,
+              height: embDims?.height || 0,
+              source:
+                ipcRes.source === 'original-file' ? 'original-file' : 'embedded-largest',
+            };
+            fullResCache.set(key, entry);
+            finishLog(entry.source, entry.width, entry.height, copy.byteLength);
+            return entry;
+          }
+        } catch (ipcErr) {
+          logWarn('raw', `raw:getFullResPreview failed for ${photo.displayFilename}`, ipcErr);
+        }
+      }
+
       let pairedJpegBlob: Blob | null = photo.jpgFile || null;
       if (!pairedJpegBlob && photo.jpgHandle && typeof photo.jpgHandle.getFile === 'function') {
         try {
@@ -274,7 +431,7 @@ export async function resolveTrueFullResPreview(
         }
       }
 
-      // 3) Resolve RAW bytes (nefFile -> nefHandle -> Electron fs.readFile)
+      // 3) Resolve RAW bytes (nefFile -> nefHandle -> Electron fs.readFile fallback)
       let rawBytes: Uint8Array | null = null;
       let rawFile: File | null = photo.nefFile || null;
       if (!rawFile && photo.nefHandle && typeof photo.nefHandle.getFile === 'function') {

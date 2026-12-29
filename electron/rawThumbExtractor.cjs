@@ -17,8 +17,10 @@ const DEFAULT_MAX_CONCURRENCY = 4;
 const HEADER_READ_BYTES = 512 * 1024; // 512 KB covers TIFF IFDs, SubIFDs, MakerNote preview pointers
 const FALLBACK_SCAN_CHUNK_BYTES = 256 * 1024;
 const FALLBACK_SCAN_MAX_BYTES = 16 * 1024 * 1024; // Scan at least 12-16 MB in bounded chunks
+const FALLBACK_FULLRES_SCAN_MAX_BYTES = 64 * 1024 * 1024; // Generous scan limit when locating full-sensor embedded JPEG
 const MIN_THUMB_JPEG_BYTES = 4 * 1024;
-const MAX_THUMB_JPEG_BYTES = 20 * 1024 * 1024; // Allow multi-MB full-res embedded JPEGs (30-61MP bodies)
+const MAX_THUMB_JPEG_BYTES = 20 * 1024 * 1024; // Allow multi-MB embedded JPEGs (30-61MP bodies)
+const MAX_FULLRES_JPEG_BYTES = 40 * 1024 * 1024; // Allow very large full-sensor embedded JPEGs in full-res mode
 const CANON_CR3_META_UUID = '85c0b687820f11e08111f4ce462b6a48';
 
 function createSemaphore(limit = DEFAULT_MAX_CONCURRENCY) {
@@ -61,6 +63,7 @@ function createSemaphore(limit = DEFAULT_MAX_CONCURRENCY) {
 }
 
 const rawThumbSemaphore = createSemaphore(DEFAULT_MAX_CONCURRENCY);
+const rawFullResSemaphore = createSemaphore(2);
 
 function orientationToDegrees(orientation) {
   switch (orientation) {
@@ -296,7 +299,8 @@ function parseTiffBufferExifOnly(buf) {
  * - JPEG preview offset (uint32 BE) at 0x54 (84)
  * - JPEG preview length (uint32 BE) at 0x58 (88)
  */
-async function extractRafPreview(fh, fileSize) {
+async function extractRafPreview(fh, fileSize, options = {}) {
+  const maxJpegBytes = options.maxJpegBytes || MAX_THUMB_JPEG_BYTES;
   if (fileSize < 128) return null;
   const headerBuf = Buffer.allocUnsafe(Math.min(fileSize, 160));
   const { bytesRead } = await fh.read(headerBuf, 0, headerBuf.length, 0);
@@ -309,7 +313,7 @@ async function extractRafPreview(fh, fileSize) {
   if (
     jpegOffset < 92 ||
     jpegLength < MIN_THUMB_JPEG_BYTES ||
-    jpegLength > MAX_THUMB_JPEG_BYTES ||
+    jpegLength > maxJpegBytes ||
     jpegOffset + jpegLength > fileSize
   ) {
     return null;
@@ -339,7 +343,9 @@ async function extractRafPreview(fh, fileSize) {
  * Walks top-level boxes -> moov -> uuid (Canon metadata UUID) -> PRVW / THMB boxes (and CMT1/CMT2 EXIF).
  * Never reads the large mdat sensor payload.
  */
-async function extractCr3Preview(fh, fileSize) {
+async function extractCr3Preview(fh, fileSize, options = {}) {
+  const preferLargest = options.preferLargest === true;
+  const maxJpegBytes = options.maxJpegBytes || MAX_THUMB_JPEG_BYTES;
   if (fileSize < 32) return null;
   const ftypProbe = Buffer.allocUnsafe(16);
   const fr = await fh.read(ftypProbe, 0, 16, 0);
@@ -374,7 +380,7 @@ async function extractCr3Preview(fh, fileSize) {
   const previewCandidates = []; // { offset, length, priority }
 
   async function readPreviewBox(box, priorityBase) {
-    if (box.payloadLen < MIN_THUMB_JPEG_BYTES || box.payloadLen > MAX_THUMB_JPEG_BYTES + 64) return;
+    if (box.payloadLen < MIN_THUMB_JPEG_BYTES || box.payloadLen > maxJpegBytes + 64) return;
     // Locate FF D8 FF within first 64 bytes of PRVW/THMB box payload (skips box version/dims header)
     const probeLen = Math.min(64, box.payloadLen);
     const probe = Buffer.allocUnsafe(probeLen);
@@ -384,7 +390,7 @@ async function extractCr3Preview(fh, fileSize) {
     if (soiRel === -1) return;
     const absOff = box.payloadStart + soiRel;
     const jpegLen = box.payloadLen - soiRel;
-    if (jpegLen < MIN_THUMB_JPEG_BYTES || jpegLen > MAX_THUMB_JPEG_BYTES) return;
+    if (jpegLen < MIN_THUMB_JPEG_BYTES || jpegLen > maxJpegBytes) return;
     previewCandidates.push({ offset: absOff, length: jpegLen, priority: priorityBase });
   }
 
@@ -434,6 +440,7 @@ async function extractCr3Preview(fh, fileSize) {
   await walkBoxes(0, fileSize, 0);
 
   previewCandidates.sort((a, b) => {
+    if (preferLargest && b.length !== a.length) return b.length - a.length;
     if (b.priority !== a.priority) return b.priority - a.priority;
     return b.length - a.length;
   });
@@ -475,7 +482,9 @@ async function extractCr3Preview(fh, fileSize) {
  * Follows full IFD0 -> IFD1 -> IFD2 -> IFD3 chains + SubIFDs + Nikon MakerNote preview IFD.
  * Rejects Lossless JPEG (SOF3) sensor streams used by Canon .CR2 IFD3.
  */
-async function parseTiffRawInfo(fh, fileSize) {
+async function parseTiffRawInfo(fh, fileSize, options = {}) {
+  const preferLargest = options.preferLargest === true;
+  const maxJpegBytes = options.maxJpegBytes || MAX_THUMB_JPEG_BYTES;
   const initialLen = Math.min(fileSize, HEADER_READ_BYTES);
   const headerBuf = Buffer.allocUnsafe(initialLen);
   const { bytesRead } = await fh.read(headerBuf, 0, initialLen, 0);
@@ -584,7 +593,7 @@ async function parseTiffRawInfo(fh, fileSize) {
       } else if (tag === 0x0112) {
         const o = inlineShort();
         if (o >= 1 && o <= 8 && orientation === 1) orientation = o;
-      } else if (tag === 0x002e && count > MIN_THUMB_JPEG_BYTES && count <= MAX_THUMB_JPEG_BYTES) {
+      } else if (tag === 0x002e && count > MIN_THUMB_JPEG_BYTES && count <= maxJpegBytes) {
         // Panasonic .RW2 JpgFromRaw embedded JPEG
         rw2JpgOffset = inlineVal();
         rw2JpgLength = count;
@@ -694,7 +703,7 @@ async function parseTiffRawInfo(fh, fileSize) {
     }
 
     // 1. Standard JPEGInterchangeFormat (0x0201 / 0x0202) — NEF, CR2 IFD1, ARW, DNG, ORF
-    if (jpegOffset > 0 && jpegLength >= MIN_THUMB_JPEG_BYTES && jpegLength <= MAX_THUMB_JPEG_BYTES) {
+    if (jpegOffset > 0 && jpegLength >= MIN_THUMB_JPEG_BYTES && jpegLength <= maxJpegBytes) {
       const absOff = jpegOffset + baseOffset;
       if (absOff + jpegLength <= fileSize) {
         const priority = jpegLength >= 40 * 1024 ? 3 : 2;
@@ -703,7 +712,7 @@ async function parseTiffRawInfo(fh, fileSize) {
     }
 
     // 2. Panasonic .RW2 JpgFromRaw (0x002E)
-    if (rw2JpgOffset > 0 && rw2JpgLength >= MIN_THUMB_JPEG_BYTES && rw2JpgLength <= MAX_THUMB_JPEG_BYTES) {
+    if (rw2JpgOffset > 0 && rw2JpgLength >= MIN_THUMB_JPEG_BYTES && rw2JpgLength <= maxJpegBytes) {
       const absOff = rw2JpgOffset + baseOffset;
       if (absOff + rw2JpgLength <= fileSize) {
         candidates.push({ offset: absOff, length: rw2JpgLength, priority: 3 });
@@ -714,7 +723,7 @@ async function parseTiffRawInfo(fh, fileSize) {
     // Include compression 6 (old-style JPEG), 7 (modern JPEG), or 0 (omitted/default on some preview IFDs).
     // Every candidate is strictly validated below with inspectJpegStream (rejecting SOF3 raw sensor strips).
     if (compression === 6 || compression === 7 || compression === 0) {
-      if (stripOffset > 0 && stripByteCount >= MIN_THUMB_JPEG_BYTES && stripByteCount <= MAX_THUMB_JPEG_BYTES) {
+      if (stripOffset > 0 && stripByteCount >= MIN_THUMB_JPEG_BYTES && stripByteCount <= maxJpegBytes) {
         const absOff = stripOffset + baseOffset;
         if (absOff + stripByteCount <= fileSize) {
           const priority = newSubfileType === 1 || stripByteCount >= 40 * 1024 ? 3 : 2;
@@ -726,7 +735,7 @@ async function parseTiffRawInfo(fh, fileSize) {
         for (let k = 1; k < stripArrayOffsets.length; k++) {
           const sOff = stripArrayOffsets[k] + baseOffset;
           const sLen = stripArrayCounts[k];
-          if (sOff > 0 && sLen >= MIN_THUMB_JPEG_BYTES && sLen <= MAX_THUMB_JPEG_BYTES && sOff + sLen <= fileSize) {
+          if (sOff > 0 && sLen >= MIN_THUMB_JPEG_BYTES && sLen <= maxJpegBytes && sOff + sLen <= fileSize) {
             candidates.push({ offset: sOff, length: sLen, priority: 2 });
           }
         }
@@ -791,7 +800,10 @@ async function parseTiffRawInfo(fh, fileSize) {
   await scanIfd(firstIfd, 0, 0, false);
 
   // Pick the best displayable JPEG candidate (SOF0 / SOF2 only; skip SOF3 raw sensor streams!)
+  // In full-res mode (preferLargest), strictly pick the largest byte-size displayable JPEG
+  // so reduced preview IFDs never beat full-sensor embedded JPEGs.
   candidates.sort((a, b) => {
+    if (preferLargest && b.length !== a.length) return b.length - a.length;
     if (b.priority !== a.priority) return b.priority - a.priority;
     return b.length - a.length;
   });
@@ -863,8 +875,8 @@ async function parseTiffRawInfo(fh, fileSize) {
  * Finds the matching EOI (FF D9) offset for a JPEG starting at `absStart` by streaming
  * chunks up to `MAX_THUMB_JPEG_BYTES` (never capping at 3 MB).
  */
-async function findJpegEoiFromDisk(fh, absStart, fileSize) {
-  const maxLen = Math.min(MAX_THUMB_JPEG_BYTES, fileSize - absStart);
+async function findJpegEoiFromDisk(fh, absStart, fileSize, maxJpegBytes = MAX_THUMB_JPEG_BYTES) {
+  const maxLen = Math.min(maxJpegBytes, fileSize - absStart);
   const chunkSize = 256 * 1024;
   let relPos = 0;
   let prevByte = 0;
@@ -897,8 +909,11 @@ async function findJpegEoiFromDisk(fh, absStart, fileSize) {
  * TIFF IFDs, CR3 boxes, or RAF headers. Scans at least 16 MB in 256 KB chunks.
  * Strictly validates SOF0 (0xC0) / SOF2 (0xC2) and skips Lossless SOF3 (0xC3).
  */
-async function scanEmbeddedJpegFallback(fh, fileSize) {
-  const maxBytes = Math.min(fileSize, FALLBACK_SCAN_MAX_BYTES);
+async function scanEmbeddedJpegFallback(fh, fileSize, options = {}) {
+  const preferLargest = options.preferLargest === true;
+  const maxJpegBytes = options.maxJpegBytes || MAX_THUMB_JPEG_BYTES;
+  const scanLimit = preferLargest ? FALLBACK_FULLRES_SCAN_MAX_BYTES : FALLBACK_SCAN_MAX_BYTES;
+  const maxBytes = Math.min(fileSize, scanLimit);
   let pos = 0;
   let best = null;
   let prevTail = Buffer.alloc(0);
@@ -938,8 +953,8 @@ async function scanEmbeddedJpegFallback(fh, fileSize) {
         const sr = await fh.read(sofProbe, 0, sofProbeLen, absStart);
         const sofInfo = inspectJpegStream(sofProbe.subarray(0, sr.bytesRead));
         if (sofInfo && sofInfo.isDisplayable && sofInfo.width >= 320 && sofInfo.height >= 240) {
-          const jpegLen = await findJpegEoiFromDisk(fh, absStart, fileSize);
-          if (jpegLen >= MIN_THUMB_JPEG_BYTES && jpegLen <= MAX_THUMB_JPEG_BYTES) {
+          const jpegLen = await findJpegEoiFromDisk(fh, absStart, fileSize, maxJpegBytes);
+          if (jpegLen >= MIN_THUMB_JPEG_BYTES && jpegLen <= maxJpegBytes) {
             const candidate = Buffer.allocUnsafe(jpegLen);
             const jr = await fh.read(candidate, 0, jpegLen, absStart);
             if (jr.bytesRead >= MIN_THUMB_JPEG_BYTES) {
@@ -953,9 +968,9 @@ async function scanEmbeddedJpegFallback(fh, fileSize) {
                   orientation: app1.orientation || 1,
                   orientationDegrees: orientationToDegrees(app1.orientation || 1),
                   exif: app1.exif || {},
-                  source: 'jpeg-scan',
+                  source: preferLargest ? 'embedded-largest-scan' : 'jpeg-scan',
                 };
-                if (sofInfo.width >= 640 || sofInfo.height >= 640) {
+                if (!preferLargest && (sofInfo.width >= 640 || sofInfo.height >= 640)) {
                   return best;
                 }
               }
@@ -984,6 +999,8 @@ async function scanEmbeddedJpegFallback(fh, fileSize) {
  */
 async function extractRawThumbnailFromDisk(filePath, options = {}) {
   const skipSemaphore = options.skipSemaphore === true;
+  const preferLargest = options.preferLargest === true;
+  const maxJpegBytes = preferLargest ? MAX_FULLRES_JPEG_BYTES : MAX_THUMB_JPEG_BYTES;
   const format = path.extname(filePath || '').replace(/^\./, '').toUpperCase() || 'RAW';
 
   const exec = async () => {
@@ -1001,10 +1018,11 @@ async function extractRawThumbnailFromDisk(filePath, options = {}) {
       const magicAscii = magicSlice.toString('ascii', 0, Math.min(16, magicSlice.length));
 
       let containerRes = null;
+      const parseOpts = { preferLargest, maxJpegBytes };
 
       // 1. Fujifilm .RAF direct header parser
       if (magicAscii.startsWith('FUJIFILM')) {
-        containerRes = await extractRafPreview(fh, stat.size);
+        containerRes = await extractRafPreview(fh, stat.size, parseOpts);
       }
       // 2. Canon .CR3 ISO Base Media / MP4 box parser
       else if (
@@ -1012,14 +1030,26 @@ async function extractRawThumbnailFromDisk(filePath, options = {}) {
         magicAscii.slice(4, 8) === 'ftyp' &&
         (magicAscii.slice(8, 12).toLowerCase() === 'crx ' || magicAscii.slice(8, 12).toLowerCase() === 'cr3 ')
       ) {
-        containerRes = await extractCr3Preview(fh, stat.size);
+        containerRes = await extractCr3Preview(fh, stat.size, parseOpts);
       }
       // 3. TIFF-based RAW containers (NEF, CR2, ARW, DNG, ORF, RW2, PEF, SRW)
       else if (magicAscii.startsWith('II') || magicAscii.startsWith('MM')) {
-        containerRes = await parseTiffRawInfo(fh, stat.size);
+        containerRes = await parseTiffRawInfo(fh, stat.size, parseOpts);
       }
 
-      if (containerRes && containerRes.jpegBuffer) {
+      // Fast return for thumbnail mode when any valid container preview was found.
+      // In full-res mode (preferLargest), if the container pointer only yielded a small preview
+      // (< 2000px long edge or < 400KB), also scan the file for a larger embedded JPEG!
+      const containerLongEdge = containerRes
+        ? Math.max(containerRes.width || 0, containerRes.height || 0)
+        : 0;
+      const containerSeemsFullRes =
+        containerRes &&
+        containerRes.jpegBuffer &&
+        (!preferLargest ||
+          (containerLongEdge >= 2000 && containerRes.jpegBuffer.length >= 400 * 1024));
+
+      if (containerSeemsFullRes) {
         return {
           ok: true,
           format,
@@ -1030,13 +1060,19 @@ async function extractRawThumbnailFromDisk(filePath, options = {}) {
           orientationDegrees: containerRes.orientationDegrees,
           exif: containerRes.exif,
           fileSize: stat.size,
-          source: containerRes.source,
+          source: preferLargest ? 'embedded-largest' : containerRes.source,
         };
       }
 
       // 4. Bounded fallback scan for displayable SOF0/SOF2 embedded JPEG
-      const fallback = await scanEmbeddedJpegFallback(fh, stat.size);
-      if (fallback && fallback.jpegBuffer) {
+      const fallback = await scanEmbeddedJpegFallback(fh, stat.size, parseOpts);
+      if (
+        fallback &&
+        fallback.jpegBuffer &&
+        (!containerRes ||
+          !containerRes.jpegBuffer ||
+          fallback.jpegBuffer.length > containerRes.jpegBuffer.length)
+      ) {
         return {
           ok: true,
           format,
@@ -1053,7 +1089,22 @@ async function extractRawThumbnailFromDisk(filePath, options = {}) {
               : fallback.orientationDegrees || 0,
           exif: Object.assign({}, fallback.exif || {}, (containerRes && containerRes.exif) || {}),
           fileSize: stat.size,
-          source: fallback.source,
+          source: preferLargest ? 'embedded-largest' : fallback.source,
+        };
+      }
+
+      if (containerRes && containerRes.jpegBuffer) {
+        return {
+          ok: true,
+          format,
+          jpegBuffer: containerRes.jpegBuffer,
+          width: containerRes.width,
+          height: containerRes.height,
+          orientation: containerRes.orientation,
+          orientationDegrees: containerRes.orientationDegrees,
+          exif: containerRes.exif,
+          fileSize: stat.size,
+          source: preferLargest ? 'embedded-largest' : containerRes.source,
         };
       }
 
@@ -1083,12 +1134,31 @@ async function extractRawThumbnailFromDisk(filePath, options = {}) {
   return rawThumbSemaphore.run(exec);
 }
 
+/**
+ * Extract the single LARGEST byte-size displayable embedded JPEG (SOF0/SOF2, skipping SOF3)
+ * for active Loupe, Fullscreen, Split, and Compare viewing. Uses a dedicated high-priority
+ * semaphore so it never waits behind grid thumbnail extraction queues.
+ */
+async function extractRawFullResFromDisk(filePath, options = {}) {
+  const skipSemaphore = options.skipSemaphore === true;
+  const runFn = () =>
+    extractRawThumbnailFromDisk(filePath, {
+      ...options,
+      preferLargest: true,
+      skipSemaphore: true,
+    });
+  if (skipSemaphore) return runFn();
+  return rawFullResSemaphore.run(runFn);
+}
+
 module.exports = {
   DEFAULT_MAX_CONCURRENCY,
   MAX_THUMB_JPEG_BYTES,
+  MAX_FULLRES_JPEG_BYTES,
   FALLBACK_SCAN_MAX_BYTES,
   createSemaphore,
   extractRawThumbnailFromDisk,
+  extractRawFullResFromDisk,
   inspectJpegStream,
   parseJpegDimensions,
   orientationToDegrees,

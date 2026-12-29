@@ -28,10 +28,11 @@ import {
   tryStartElectronNativeDrag,
 } from '../utils/nativeBridge';
 import {
+  computeCrispImageSizing,
   getCachedTrueFullResPreview,
   resolveTrueFullResPreview,
 } from '../utils/rawPreviewCache';
-import { logWarn } from '../utils/debugLogger';
+import { logInfo, logWarn } from '../utils/debugLogger';
 import { ResizeHandle } from './ResizeHandle';
 import { TagAvatar } from './TagAvatar';
 
@@ -131,6 +132,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
     onHoverPhotoChange,
     topBarLeftSlot,
   }) => {
+    const lastLoggedFullResRef = useRef<string>('');
     const viewportRef = useRef<HTMLDivElement>(null);
     const filmstripScrollRef = useHorizontalWheelScroll<HTMLDivElement>();
     const quickTagScrollRef = useHorizontalWheelScroll<HTMLDivElement>();
@@ -278,19 +280,17 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         return;
       }
       const missingDirectUrl = !photo.thumbnailUrl && !photo.fullResUrl;
-      const needsTrueFullRes =
-        missingDirectUrl || fitMode === 'actual' || zoom > 1.05 || isFullscreen || isZHeld;
-      if (!needsTrueFullRes) {
-        setIsDecodingTrueFullRes(false);
-        return;
-      }
       const isRaw =
         photo.format === 'RAW' || photo.format === 'NEF' || photo.format === 'RAW+JPG';
-      if (!isRaw && !missingDirectUrl) {
+      // Two-tier instant swap: keep thumbnail visible at 0ms while ALWAYS fetching
+      // the true full-resolution preview in the background for the active photo in
+      // Loupe, Split, and Fullscreen (never waiting until zoom > 1.05).
+      const hasDiskPath = Boolean(photo.nefPath || photo.jpgPath || photo.filePath);
+      if (photo.isSample && !missingDirectUrl) {
         setIsDecodingTrueFullRes(false);
         return;
       }
-      if (photo.isSample && !missingDirectUrl) {
+      if (!isRaw && !missingDirectUrl && !hasDiskPath) {
         setIsDecodingTrueFullRes(false);
         return;
       }
@@ -365,10 +365,9 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       photo?.id,
       photo?.thumbnailUrl,
       photo?.fullResUrl,
-      fitMode,
-      zoom > 1.05,
-      isFullscreen,
-      isZHeld,
+      photo?.filePath,
+      photo?.nefPath,
+      photo?.jpgPath,
       previewRetryNonce,
     ]);
 
@@ -845,38 +844,54 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
     const actualDims = naturalSize || fallbackDims;
 
     const getImageStyle = (extra?: { filter?: string; cropTransform?: string }): React.CSSProperties => {
-      const baseTransform = `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${
-        zoom * (fitMode === 'fit' && isRot90 ? 0.72 : 1)
-      }) rotate(${rot}deg)`;
-      const combinedTransform = extra?.cropTransform
-        ? `${baseTransform} ${extra.cropTransform}`
-        : baseTransform;
+      // Reserve subtle stage padding inside non-fullscreen Loupe when fitting at 1x
+      const pad = isFullscreen || fitMode === 'fill' ? 0 : 24;
+      const availW = Math.max(0, viewportSize.w - pad);
+      const availH = Math.max(0, viewportSize.h - pad);
+
+      const sizing = computeCrispImageSizing({
+        zoom,
+        fitMode,
+        natW: actualDims?.w || 0,
+        natH: actualDims?.h || 0,
+        viewW: availW,
+        viewH: availH,
+        isRot90,
+        dpr,
+      });
+
+      const tx = Math.round(pan.x);
+      const ty = Math.round(pan.y);
+      const useTransformScale = !sizing.usesExplicitSize && sizing.cssScale !== 1;
+      const isIdentityTransform = tx === 0 && ty === 0 && !useTransformScale && rot === 0 && !extra?.cropTransform;
+
+      const transformParts: string[] = [];
+      if (tx !== 0 || ty !== 0) {
+        transformParts.push(isDragging ? `translate3d(${tx}px, ${ty}px, 0)` : `translate(${tx}px, ${ty}px)`);
+      }
+      if (useTransformScale) {
+        transformParts.push(`scale(${sizing.cssScale})`);
+      }
+      if (rot !== 0) {
+        transformParts.push(`rotate(${rot}deg)`);
+      }
+      if (extra?.cropTransform) {
+        transformParts.push(extra.cropTransform);
+      }
 
       const style: React.CSSProperties = {
-        transform: combinedTransform,
+        transform: isIdentityTransform ? undefined : transformParts.join(' '),
         transformOrigin: 'center center',
-        transition: isDragging || (zoom === 1 && fitMode === 'fit') ? 'none' : 'transform 65ms ease-out',
+        transition:
+          isDragging || sizing.usesExplicitSize || (zoom === 1 && fitMode === 'fit')
+            ? 'none'
+            : 'transform 65ms ease-out',
         ...(extra?.filter ? { filter: extra.filter } : {}),
       };
 
-      if (fitMode === 'actual' && actualDims) {
-        style.width = `${Math.round(actualDims.w / dpr)}px`;
-        style.height = `${Math.round(actualDims.h / dpr)}px`;
-        style.maxWidth = 'none';
-        style.maxHeight = 'none';
-      } else if (fitMode === 'fill' && viewportSize.w > 0 && viewportSize.h > 0) {
-        if (actualDims && actualDims.w > 0 && actualDims.h > 0) {
-          const dispNatW = isRot90 ? actualDims.h : actualDims.w;
-          const dispNatH = isRot90 ? actualDims.w : actualDims.h;
-          const coverScale = Math.max(viewportSize.w / dispNatW, viewportSize.h / dispNatH);
-          const unrotW = Math.ceil(actualDims.w * coverScale);
-          const unrotH = Math.ceil(actualDims.h * coverScale);
-          style.width = `${unrotW}px`;
-          style.height = `${unrotH}px`;
-        } else {
-          style.width = `${Math.ceil(isRot90 ? viewportSize.h : viewportSize.w)}px`;
-          style.height = `${Math.ceil(isRot90 ? viewportSize.w : viewportSize.h)}px`;
-        }
+      if (sizing.usesExplicitSize && sizing.width && sizing.height) {
+        style.width = `${sizing.width}px`;
+        style.height = `${sizing.height}px`;
         style.maxWidth = 'none';
         style.maxHeight = 'none';
       }
@@ -884,12 +899,15 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       return style;
     };
 
-    const imageClassName =
-      fitMode === 'fill'
-        ? 'max-w-none max-h-none shrink-0 pointer-events-none select-none'
-        : fitMode === 'actual'
-          ? 'object-none max-w-none max-h-none shrink-0 pointer-events-none select-none'
-          : 'max-w-full max-h-full w-auto h-auto object-contain pointer-events-none select-none rounded-xs';
+    const isCrispZoomActive = isFullscreen || zoom > 1.005 || fitMode === 'actual' || isZHeld;
+    const isExplicitZoomSized =
+      (fitMode === 'actual' && Boolean(actualDims)) ||
+      fitMode === 'fill' ||
+      (fitMode === 'fit' && zoom > 1.005 && Boolean(actualDims) && viewportSize.w > 0 && viewportSize.h > 0);
+
+    const imageClassName = isExplicitZoomSized
+      ? 'max-w-none max-h-none shrink-0 pointer-events-none select-none'
+      : 'max-w-full max-h-full w-auto h-auto object-contain pointer-events-none select-none rounded-xs';
 
     const fitBadgeLabel = isDecodingTrueFullRes
       ? 'Decoding 100% RAW…'
@@ -1296,12 +1314,21 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
                     src={editedSrc}
                     alt={`${photo.displayFilename} (Edited)`}
                     referrerPolicy="no-referrer"
-                    decoding="async"
+                    decoding={isCrispZoomActive ? 'sync' : 'async'}
                     draggable={false}
                     onLoad={(e) => {
                       const img = e.currentTarget;
                       if (img.naturalWidth > 0 && img.naturalHeight > 0) {
                         setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
+                        const logKey = `${photo.id}|${img.currentSrc}`;
+                        if (lastLoggedFullResRef.current !== logKey) {
+                          lastLoggedFullResRef.current = logKey;
+                          logInfo(
+                            'preview',
+                            `Loupe decoded ${photo.displayFilename}: ${img.naturalWidth}×${img.naturalHeight}`,
+                            { photoId: photo.id, source: trueFullResState?.source || 'direct' }
+                          );
+                        }
                       }
                     }}
                     style={getImageStyle({
@@ -1321,7 +1348,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
                     src={originalSrc}
                     alt={`${photo.displayFilename} (Original)`}
                     referrerPolicy="no-referrer"
-                    decoding="async"
+                    decoding={isCrispZoomActive ? 'sync' : 'async'}
                     draggable={false}
                     onError={() => handlePreviewImgError(originalSrc)}
                     style={getImageStyle({
@@ -1388,12 +1415,21 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
                   src={activeEdited ? editedSrc : originalSrc}
                   alt={photo.displayFilename}
                   referrerPolicy="no-referrer"
-                  decoding="async"
+                  decoding={isCrispZoomActive ? 'sync' : 'async'}
                   draggable={false}
                   onLoad={(e) => {
                     const img = e.currentTarget;
                     if (img.naturalWidth > 0 && img.naturalHeight > 0) {
                       setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
+                      const logKey = `${photo.id}|${img.currentSrc}`;
+                      if (lastLoggedFullResRef.current !== logKey) {
+                        lastLoggedFullResRef.current = logKey;
+                        logInfo(
+                          'preview',
+                          `Loupe decoded ${photo.displayFilename}: ${img.naturalWidth}×${img.naturalHeight}`,
+                          { photoId: photo.id, source: trueFullResState?.source || 'direct' }
+                        );
+                      }
                     }
                   }}
                   onError={() => handlePreviewImgError(activeEdited ? editedSrc : originalSrc)}

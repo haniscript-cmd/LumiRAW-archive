@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   getLumiNative,
   isElectronEnvironment,
+  resolvePhotoDiskPath,
   tryStartElectronNativeDrag,
 } from './nativeBridge';
 import {
@@ -53,4 +54,22 @@ test('contactSheetFullResCache starts empty and clears safely', () => {
     basename: 'DSC_0001',
   } as PhotoAsset;
   assert.equal(getCachedFullResTile(fakePhoto), null);
+});
+
+test('resolvePhotoDiskPath falls back to editedPath when primary paths are empty', () => {
+  assert.equal(
+    resolvePhotoDiskPath({ editedPath: 'C:\\Edits\\photo_edit.jpg' }, 'jpg'),
+    'C:\\Edits\\photo_edit.jpg'
+  );
+  assert.equal(
+    resolvePhotoDiskPath({ editedPath: 'C:\\Edits\\photo_edit.jpg' }, 'any'),
+    'C:\\Edits\\photo_edit.jpg'
+  );
+  assert.equal(
+    resolvePhotoDiskPath(
+      { jpgPath: 'C:\\Photos\\p.jpg', editedPath: 'C:\\Edits\\p_edit.jpg' },
+      'jpg'
+    ),
+    'C:\\Photos\\p.jpg'
+  );
 });

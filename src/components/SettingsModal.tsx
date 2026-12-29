@@ -116,6 +116,20 @@ const GITHUB_REPO_URL = 'https://github.com/haniscript-cmd/LumiRAW';
 const GITHUB_ISSUES_URL = 'https://github.com/haniscript-cmd/LumiRAW/issues';
 const TELEGRAM_URL = 'https://t.me/Haniasef';
 
+const CURATED_DARK_THEME_IDS = [
+  'dark-lime',
+  'neutral-dark',
+  'dark-orange',
+  'dark-blue',
+] as const;
+
+const CURATED_LIGHT_THEME_IDS = [
+  'light-ice-blue',
+  'light-orange',
+  'light-gray',
+  'light-green',
+] as const;
+
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   if (bytes < 1024) return `${bytes} B`;
@@ -740,8 +754,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!open) return null;
 
-  const lightPresets = PRESET_THEMES.filter((t) => t.mode === 'light');
-  const darkPresets = PRESET_THEMES.filter((t) => t.mode === 'dark');
+  const lightPresets = CURATED_LIGHT_THEME_IDS.map((id) =>
+    PRESET_THEMES.find((t) => t.id === id)
+  ).filter((t): t is NonNullable<typeof t> => Boolean(t));
+  const darkPresets = CURATED_DARK_THEME_IDS.map((id) =>
+    PRESET_THEMES.find((t) => t.id === id)
+  ).filter((t): t is NonNullable<typeof t> => Boolean(t));
 
   const handleSaveCustom = () => {
     const trimmed = customName.trim() || `Custom ${customThemes.length + 1}`;
@@ -800,17 +818,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         className="w-full max-w-4xl h-[min(84vh,780px)] bg-[#141518] border border-neutral-800/80 rounded-2xl flex flex-col overflow-hidden st-modal-enter"
       >
         {/* Header */}
-        <div className="px-5 py-3.5 bg-[#0F1012] border-b border-neutral-800/80 flex items-center justify-between gap-4 shrink-0">
+        <div className="px-5 py-3 bg-[#0F1012] border-b border-neutral-800/80 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-[#1B1D21] border border-neutral-700/80 flex items-center justify-center">
-              <Settings className="w-4 h-4 text-amber-400" />
+            <div className="w-7 h-7 rounded-lg bg-[#1B1D21] border border-neutral-700/80 flex items-center justify-center shrink-0">
+              <Settings className="w-3.5 h-3.5 text-amber-400" />
             </div>
-            <div>
-              <h2 className="text-sm font-semibold text-white">Studio Settings</h2>
-              <p className="text-[11px] text-neutral-400">
-                Projects, appearance, viewer defaults, external editors, cache, diagnostics, and app info
-              </p>
-            </div>
+            <h2 className="text-sm font-semibold text-white tracking-tight">Studio Settings</h2>
           </div>
           <button
             type="button"
@@ -1000,11 +1013,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
             {/* 2. Appearance */}
             {activeTab === 'appearance' && (
-              <div data-testid="settings-panel-appearance" className="space-y-6">
-                <section className="rounded-xl bg-[#0F1012] border border-neutral-800/80 px-4 py-1">
+              <div data-testid="settings-panel-appearance" className="space-y-5">
+                <section className="rounded-xl bg-[#0F1012] border border-neutral-800/80 px-4 py-0.5">
                   <ToggleRow
-                    label="Enable smooth UI animations"
-                    description="Sliding tab indicators, smooth panel collapse, and subtle modal/menu entrances. Turn off to disable all transitions instantly."
+                    label="UI Animations & Transitions"
+                    description="Smooth sliding indicators, panel collapses, and menu transitions."
                     checked={settings.enableUiAnimations !== false}
                     onChange={(v) => onUpdateSettings({ enableUiAnimations: v })}
                     testId="settings-toggle-ui-animations"
@@ -1012,312 +1025,141 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   />
                 </section>
 
-                {/* Dark Themes */}
+                {/* Dark Themes (Balanced 4-column row) */}
                 <section className="space-y-2.5">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <h3 className="text-xs font-semibold text-neutral-100 flex items-center gap-1.5">
                       <Moon className="w-3.5 h-3.5 text-amber-400" />
                       <span>Dark Themes</span>
-                      <span className="text-[11px] tabular-nums text-neutral-500">
-                        ({darkPresets.length})
+                      <span className="text-[11px] font-normal tabular-nums text-neutral-500">
+                        {darkPresets.length}
                       </span>
                     </h3>
-                  </div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                    {darkPresets.map((preset) => {
-                      const active = settings.themeId === preset.id;
-                      const copied = copiedThemeId === preset.id;
-                      return (
-                        <div
-                          key={preset.id}
-                          data-testid={`theme-card-${preset.id}`}
-                          className={`group p-3 rounded-xl border text-left transition-colors flex flex-col gap-2 ${
-                            active
-                              ? 'border-amber-500/60 bg-amber-500/10'
-                              : 'border-neutral-800/80 bg-[#0F1012] hover:border-neutral-700'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <button
-                              type="button"
-                              onClick={() => onUpdateSettings({ themeId: preset.id })}
-                              aria-label={`Apply theme ${preset.name}`}
-                              className="flex items-center gap-1.5 cursor-pointer"
-                            >
-                              <span
-                                className="w-5 h-5 rounded-md border border-neutral-600"
-                                style={{ backgroundColor: preset.primaryHex }}
-                              />
-                              <span
-                                className="w-5 h-5 rounded-md border border-neutral-600"
-                                style={{ backgroundColor: preset.secondaryHex }}
-                              />
-                            </button>
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                data-testid={`copy-theme-${preset.id}`}
-                                title={`Copy hex codes:\n${normalizeHex(preset.primaryHex)}\n${normalizeHex(preset.secondaryHex)}`}
-                                aria-label={`Copy colors for ${preset.name}`}
-                                onClick={() =>
-                                  handleCopyThemeColors(preset.id, preset.primaryHex, preset.secondaryHex)
-                                }
-                                className={`p-1 rounded-md transition-colors cursor-pointer ${
-                                  copied
-                                    ? 'text-emerald-400 bg-emerald-500/15'
-                                    : 'text-neutral-400 hover:text-neutral-100 hover:bg-neutral-800'
-                                }`}
-                              >
-                                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                              </button>
-                              <button
-                                type="button"
-                                data-testid={`edit-theme-${preset.id}`}
-                                title="Edit as a new Custom Theme"
-                                aria-label={`Edit ${preset.name} as custom theme`}
-                                onClick={() =>
-                                  handleEditThemeAsCustom(preset.name, preset.primaryHex, preset.secondaryHex)
-                                }
-                                className="p-1 rounded-md text-neutral-400 hover:text-amber-300 hover:bg-neutral-800 transition-colors cursor-pointer"
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                              </button>
-                              {active && (
-                                <span
-                                  aria-label="Active theme"
-                                  className="w-5 h-5 rounded-full bg-amber-500 text-neutral-950 flex items-center justify-center ml-0.5"
-                                >
-                                  <Check className="w-3 h-3 stroke-[3]" />
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => onUpdateSettings({ themeId: preset.id })}
-                            className="text-left cursor-pointer"
-                          >
-                            <div className="text-xs font-semibold text-neutral-100">{preset.name}</div>
-                            <div className="text-[10px] text-neutral-400 leading-snug mt-0.5 line-clamp-2">
-                              {preset.description}
-                            </div>
-                            <div className="text-[10px] tabular-nums text-neutral-500 mt-1">
-                              {normalizeHex(preset.primaryHex)} · {normalizeHex(preset.secondaryHex)}
-                            </div>
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-
-                {/* Light Themes */}
-                <section className="space-y-2.5">
-                  <h3 className="text-xs font-semibold text-neutral-100 flex items-center gap-1.5">
-                    <Sun className="w-3.5 h-3.5 text-amber-400" />
-                    <span>Light Themes</span>
-                    <span className="text-[11px] tabular-nums text-neutral-500">
-                      ({lightPresets.length})
-                    </span>
-                  </h3>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
-                    {lightPresets.map((preset) => {
-                      const active = settings.themeId === preset.id;
-                      const copied = copiedThemeId === preset.id;
-                      return (
-                        <div
-                          key={preset.id}
-                          data-testid={`theme-card-${preset.id}`}
-                          className={`group p-3 rounded-xl border text-left transition-colors flex flex-col gap-2 ${
-                            active
-                              ? 'border-amber-500/60 bg-amber-500/10'
-                              : 'border-neutral-800/80 bg-[#0F1012] hover:border-neutral-700'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => onUpdateSettings({ themeId: preset.id })}
-                              aria-label={`Apply theme ${preset.name}`}
-                              className="flex items-center gap-1.5 cursor-pointer"
-                            >
-                              <span
-                                className="w-5 h-5 rounded-md border border-neutral-500/60"
-                                style={{ backgroundColor: preset.primaryHex }}
-                              />
-                              <span
-                                className="w-5 h-5 rounded-md border border-neutral-500/60"
-                                style={{ backgroundColor: preset.secondaryHex }}
-                              />
-                            </button>
-                            <div className="flex items-center gap-0.5 shrink-0">
-                              <button
-                                type="button"
-                                data-testid={`copy-theme-${preset.id}`}
-                                title={`Copy hex codes:\n${normalizeHex(preset.primaryHex)}\n${normalizeHex(preset.secondaryHex)}`}
-                                aria-label={`Copy colors for ${preset.name}`}
-                                onClick={() =>
-                                  handleCopyThemeColors(preset.id, preset.primaryHex, preset.secondaryHex)
-                                }
-                                className={`p-1 rounded-md transition-colors cursor-pointer ${
-                                  copied
-                                    ? 'text-emerald-400 bg-emerald-500/15'
-                                    : 'text-neutral-400 hover:text-neutral-100 hover:bg-neutral-800'
-                                }`}
-                              >
-                                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                              </button>
-                              <button
-                                type="button"
-                                data-testid={`edit-theme-${preset.id}`}
-                                title="Edit as a new Custom Theme"
-                                aria-label={`Edit ${preset.name} as custom theme`}
-                                onClick={() =>
-                                  handleEditThemeAsCustom(preset.name, preset.primaryHex, preset.secondaryHex)
-                                }
-                                className="p-1 rounded-md text-neutral-400 hover:text-amber-300 hover:bg-neutral-800 transition-colors cursor-pointer"
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                              </button>
-                              {active && (
-                                <span
-                                  aria-label="Active theme"
-                                  className="w-4.5 h-4.5 rounded-full bg-amber-500 text-neutral-950 flex items-center justify-center ml-0.5"
-                                >
-                                  <Check className="w-2.5 h-2.5 stroke-[3]" />
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => onUpdateSettings({ themeId: preset.id })}
-                            className="text-left cursor-pointer"
-                          >
-                            <div className="text-xs font-semibold text-neutral-100">{preset.name}</div>
-                            <div className="text-[10px] text-neutral-400 leading-snug mt-0.5 line-clamp-2">
-                              {preset.description}
-                            </div>
-                            <div className="text-[10px] tabular-nums text-neutral-500 mt-1">
-                              {normalizeHex(preset.primaryHex)} · {normalizeHex(preset.secondaryHex)}
-                            </div>
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-
-                {/* Custom Themes List & Builder */}
-                <section className="space-y-3 pt-3 border-t border-neutral-800/80">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <h3 className="text-xs font-semibold text-neutral-100">
-                        Custom Themes (Color Wheel + HSL)
-                      </h3>
-                      <p className="text-[11px] text-neutral-500">
-                        Pick a Primary surface color and Secondary accent color — Dark/Light mode and all shade hues are derived automatically.
-                      </p>
-                    </div>
                     <button
                       type="button"
                       data-testid="open-custom-theme-builder-btn"
                       onClick={() => setBuilderOpen((b) => !b)}
-                      className="h-8 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 text-xs font-semibold inline-flex items-center gap-1.5 shrink-0 cursor-pointer"
+                      className={`h-7 px-2.5 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
+                        builderOpen
+                          ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
+                          : 'bg-[#1B1D21] hover:bg-neutral-800 border-neutral-700/80 text-neutral-200 hover:text-white'
+                      }`}
                     >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>{builderOpen ? 'Hide Builder' : 'Add Custom Theme'}</span>
+                      <Plus className="w-3 h-3" />
+                      <span>{builderOpen ? 'Hide Builder' : 'Custom Theme'}</span>
                     </button>
                   </div>
+                  <div
+                    data-testid="dark-themes-grid"
+                    className="grid grid-cols-2 sm:grid-cols-4 gap-2.5"
+                  >
+                    {darkPresets.map((preset) => (
+                      <MinimalThemeCard
+                        key={preset.id}
+                        id={preset.id}
+                        name={preset.name}
+                        primaryHex={preset.primaryHex}
+                        secondaryHex={preset.secondaryHex}
+                        mode="dark"
+                        active={settings.themeId === preset.id}
+                        copied={copiedThemeId === preset.id}
+                        testId={`theme-card-${preset.id}`}
+                        onApply={() => onUpdateSettings({ themeId: preset.id })}
+                        onCopy={() =>
+                          handleCopyThemeColors(preset.id, preset.primaryHex, preset.secondaryHex)
+                        }
+                        onEdit={() =>
+                          handleEditThemeAsCustom(preset.name, preset.primaryHex, preset.secondaryHex)
+                        }
+                      />
+                    ))}
+                  </div>
+                </section>
 
-                  {customThemes.length > 0 && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                      {customThemes.map((ct) => {
-                        const active = settings.themeId === ct.id;
-                        const copied = copiedThemeId === ct.id;
-                        const detected = detectThemeModeFromPrimary(ct.primaryHex);
-                        return (
-                          <div
-                            key={ct.id}
-                            data-testid={`custom-theme-card-${ct.id}`}
-                            className={`p-3 rounded-xl border flex flex-col gap-2 ${
-                              active
-                                ? 'border-amber-500/60 bg-amber-500/10'
-                                : 'border-neutral-800/80 bg-[#0F1012] hover:border-neutral-700'
-                            }`}
+                {/* Light Themes (Balanced 4-column row) */}
+                <section className="space-y-2.5">
+                  <h3 className="text-xs font-semibold text-neutral-100 flex items-center gap-1.5">
+                    <Sun className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Light Themes</span>
+                    <span className="text-[11px] font-normal tabular-nums text-neutral-500">
+                      {lightPresets.length}
+                    </span>
+                  </h3>
+                  <div
+                    data-testid="light-themes-grid"
+                    className="grid grid-cols-2 sm:grid-cols-4 gap-2.5"
+                  >
+                    {lightPresets.map((preset) => (
+                      <MinimalThemeCard
+                        key={preset.id}
+                        id={preset.id}
+                        name={preset.name}
+                        primaryHex={preset.primaryHex}
+                        secondaryHex={preset.secondaryHex}
+                        mode="light"
+                        active={settings.themeId === preset.id}
+                        copied={copiedThemeId === preset.id}
+                        testId={`theme-card-${preset.id}`}
+                        onApply={() => onUpdateSettings({ themeId: preset.id })}
+                        onCopy={() =>
+                          handleCopyThemeColors(preset.id, preset.primaryHex, preset.secondaryHex)
+                        }
+                        onEdit={() =>
+                          handleEditThemeAsCustom(preset.name, preset.primaryHex, preset.secondaryHex)
+                        }
+                      />
+                    ))}
+                  </div>
+                </section>
+
+                {/* Custom Themes (shown only when custom themes exist or builder is open) */}
+                {(customThemes.length > 0 || builderOpen) && (
+                  <section className="space-y-2.5 pt-3 border-t border-neutral-800/80">
+                    {customThemes.length > 0 && (
+                      <>
+                        <h3 className="text-xs font-semibold text-neutral-100 flex items-center gap-1.5">
+                          <Palette className="w-3.5 h-3.5 text-amber-400" />
+                          <span>Custom Themes</span>
+                          <span className="text-[11px] font-normal tabular-nums text-neutral-500">
+                            {customThemes.length}
+                          </span>
+                        </h3>
+                        <div
+                          data-testid="custom-themes-grid"
+                          className="grid grid-cols-2 sm:grid-cols-4 gap-2.5"
+                        >
+                          {customThemes.map((ct) => (
+                            <MinimalThemeCard
+                              key={ct.id}
+                              id={ct.id}
+                              name={ct.name}
+                              primaryHex={ct.primaryHex}
+                              secondaryHex={ct.secondaryHex}
+                              mode={detectThemeModeFromPrimary(ct.primaryHex)}
+                              active={settings.themeId === ct.id}
+                              copied={copiedThemeId === ct.id}
+                              testId={`custom-theme-card-${ct.id}`}
+                              onApply={() => onUpdateSettings({ themeId: ct.id })}
+                              onCopy={() =>
+                                handleCopyThemeColors(ct.id, ct.primaryHex, ct.secondaryHex)
+                              }
+                              onEdit={() =>
+                                handleEditThemeAsCustom(ct.name, ct.primaryHex, ct.secondaryHex)
+                              }
+                              onDelete={() => onDeleteCustomTheme(ct.id)}
+                            />
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => setBuilderOpen(true)}
+                            className="rounded-xl border border-dashed border-neutral-700/80 hover:border-amber-500/50 hover:bg-[#1B1D21]/40 px-3 py-2.5 flex flex-col items-center justify-center gap-1 text-[11px] font-medium text-neutral-400 hover:text-amber-300 transition-colors cursor-pointer min-h-[68px]"
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <button
-                                type="button"
-                                onClick={() => onUpdateSettings({ themeId: ct.id })}
-                                aria-label={`Apply custom theme ${ct.name}`}
-                                className="flex items-center gap-1.5 shrink-0 cursor-pointer"
-                              >
-                                <span
-                                  className="w-5 h-5 rounded-md border border-neutral-600"
-                                  style={{ backgroundColor: ct.primaryHex }}
-                                />
-                                <span
-                                  className="w-5 h-5 rounded-md border border-neutral-600"
-                                  style={{ backgroundColor: ct.secondaryHex }}
-                                />
-                              </button>
-                              <div className="flex items-center gap-0.5 shrink-0">
-                                <button
-                                  type="button"
-                                  data-testid={`copy-theme-${ct.id}`}
-                                  title={`Copy hex codes:\n${normalizeHex(ct.primaryHex)}\n${normalizeHex(ct.secondaryHex)}`}
-                                  aria-label={`Copy colors for ${ct.name}`}
-                                  onClick={() =>
-                                    handleCopyThemeColors(ct.id, ct.primaryHex, ct.secondaryHex)
-                                  }
-                                  className={`p-1 rounded-md transition-colors cursor-pointer ${
-                                    copied
-                                      ? 'text-emerald-400 bg-emerald-500/15'
-                                      : 'text-neutral-400 hover:text-neutral-100 hover:bg-neutral-800'
-                                  }`}
-                                >
-                                  {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                                </button>
-                                <button
-                                  type="button"
-                                  data-testid={`edit-theme-${ct.id}`}
-                                  title="Duplicate & edit as a new Custom Theme"
-                                  aria-label={`Edit ${ct.name} as new custom theme`}
-                                  onClick={() =>
-                                    handleEditThemeAsCustom(ct.name, ct.primaryHex, ct.secondaryHex)
-                                  }
-                                  className="p-1 rounded-md text-neutral-400 hover:text-amber-300 hover:bg-neutral-800 transition-colors cursor-pointer"
-                                >
-                                  <Pencil className="w-3.5 h-3.5" />
-                                </button>
-                                <button
-                                  type="button"
-                                  aria-label={`Delete custom theme ${ct.name}`}
-                                  onClick={() => onDeleteCustomTheme(ct.id)}
-                                  className="p-1 rounded-md text-neutral-500 hover:text-rose-400 hover:bg-rose-500/15 cursor-pointer"
-                                >
-                                  <Trash2 className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => onUpdateSettings({ themeId: ct.id })}
-                              className="min-w-0 text-left cursor-pointer"
-                            >
-                              <div className="text-xs font-semibold text-neutral-100 truncate">
-                                {ct.name}
-                              </div>
-                              <div className="text-[10px] tabular-nums text-neutral-500 mt-0.5 capitalize">
-                                Auto {detected} · {normalizeHex(ct.primaryHex)} · {normalizeHex(ct.secondaryHex)}
-                              </div>
-                            </button>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>New Theme</span>
+                          </button>
+                        </div>
+                      </>
+                    )}
 
                   {builderOpen && (
                     <div
@@ -1439,7 +1281,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       </div>
                     </div>
                   )}
-                </section>
+                  </section>
+                )}
               </div>
             )}
 
@@ -2241,6 +2084,132 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </button>
           </div>
         </div>
+      </div>
+    </div>
+  );
+};
+
+const MinimalThemeCard: React.FC<{
+  id: string;
+  name: string;
+  primaryHex: string;
+  secondaryHex: string;
+  mode: 'dark' | 'light';
+  active: boolean;
+  copied: boolean;
+  testId: string;
+  onApply: () => void;
+  onCopy: () => void;
+  onEdit: () => void;
+  onDelete?: () => void;
+}> = ({
+  id,
+  name,
+  primaryHex,
+  secondaryHex,
+  mode,
+  active,
+  copied,
+  testId,
+  onApply,
+  onCopy,
+  onEdit,
+  onDelete,
+}) => {
+  const swatchRing =
+    mode === 'light'
+      ? 'shadow-[inset_0_0_0_1px_rgba(0,0,0,0.16)]'
+      : 'shadow-[inset_0_0_0_1px_rgba(255,255,255,0.16)]';
+
+  return (
+    <div
+      data-testid={testId}
+      onClick={onApply}
+      role="button"
+      tabIndex={0}
+      aria-pressed={active}
+      aria-label={`Apply theme ${name}`}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onApply();
+        }
+      }}
+      className={`group relative rounded-xl border px-3 py-2.5 text-left transition-colors flex flex-col gap-2.5 cursor-pointer select-none focus:outline-none focus-visible:ring-1 focus-visible:ring-amber-500/70 ${
+        active
+          ? 'border-amber-500/70 bg-amber-500/10'
+          : 'border-neutral-800/80 bg-[#0F1012] hover:border-neutral-700 hover:bg-[#1B1D21]/40'
+      }`}
+    >
+      <div className="flex items-center justify-between gap-1.5 min-h-[20px]">
+        <div className="flex items-center gap-1 shrink-0">
+          <span
+            className={`w-[18px] h-[18px] rounded-[5px] ${swatchRing}`}
+            style={{ backgroundColor: primaryHex }}
+          />
+          <span
+            className={`w-[18px] h-[18px] rounded-[5px] ${swatchRing}`}
+            style={{ backgroundColor: secondaryHex }}
+          />
+        </div>
+        <div className="flex items-center gap-0.5 shrink-0">
+          <button
+            type="button"
+            data-testid={`copy-theme-${id}`}
+            title={`Copy hex codes:\n${normalizeHex(primaryHex)}\n${normalizeHex(secondaryHex)}`}
+            aria-label={`Copy colors for ${name}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onCopy();
+            }}
+            className={`w-[18px] h-[18px] rounded flex items-center justify-center transition-opacity cursor-pointer ${
+              copied
+                ? 'opacity-100 text-emerald-400 bg-emerald-500/15'
+                : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-neutral-400 hover:text-neutral-100 hover:bg-neutral-800'
+            }`}
+          >
+            {copied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+          </button>
+          <button
+            type="button"
+            data-testid={`edit-theme-${id}`}
+            title={onDelete ? 'Duplicate & edit as a new Custom Theme' : 'Edit as a new Custom Theme'}
+            aria-label={`Edit ${name} as custom theme`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onEdit();
+            }}
+            className="w-[18px] h-[18px] rounded flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-neutral-400 hover:text-amber-300 hover:bg-neutral-800 transition-opacity cursor-pointer"
+          >
+            <Pencil className="w-3 h-3" />
+          </button>
+          {onDelete && (
+            <button
+              type="button"
+              aria-label={`Delete custom theme ${name}`}
+              title="Delete custom theme"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDelete();
+              }}
+              className="w-[18px] h-[18px] rounded flex items-center justify-center opacity-0 group-hover:opacity-100 focus-visible:opacity-100 text-neutral-500 hover:text-rose-400 hover:bg-rose-500/15 transition-opacity cursor-pointer"
+            >
+              <Trash2 className="w-3 h-3" />
+            </button>
+          )}
+          {active && (
+            <span
+              aria-label="Active theme"
+              style={{ color: 'var(--st-accent-contrast)' }}
+              className="w-4 h-4 rounded-full bg-amber-500 flex items-center justify-center ml-0.5 shrink-0"
+            >
+              <Check className="w-2.5 h-2.5 stroke-[3]" />
+            </span>
+          )}
+        </div>
+      </div>
+      <div className="text-[12px] font-medium text-neutral-100 leading-tight whitespace-nowrap truncate">
+        {name}
       </div>
     </div>
   );

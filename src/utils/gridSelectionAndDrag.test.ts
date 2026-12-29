@@ -3,12 +3,17 @@ import test from 'node:test';
 import { PhotoAsset, StudioProject } from '../types/studio';
 import {
   addCategoryToPhotos,
+  clearActiveDraggedPhotoIds,
   computeMarqueeRect,
   copyPhotosIntoTargetProject,
+  decodeDraggedPhotoIds,
   encodeDraggedPhotoIds,
   findIntersectingPhotoIds,
+  hasPhotoDragPayload,
   isMarqueeThresholdMet,
   mergeMarqueeSelection,
+  resetAllDragFlagsForTest,
+  setActiveDraggedPhotoIds,
 } from './gridSelectionAndDrag';
 
 function makePhoto(id: string, overrides: Partial<PhotoAsset> = {}): PhotoAsset {
@@ -138,4 +143,25 @@ test('copyPhotosIntoTargetProject copies photos into a dedicated source with ded
   assert.equal(second.addedCount, 0);
   assert.equal(second.skippedDuplicates, 2);
   assert.equal(second.nextProject.photos.length, 3);
+});
+
+test('hasPhotoDragPayload and decodeDraggedPhotoIds use in-memory cache when dataTransfer has no custom MIME (Electron native drag)', () => {
+  resetAllDragFlagsForTest();
+  const emptyDt = {
+    types: ['Files'],
+    getData: () => '',
+  } as unknown as DataTransfer;
+
+  assert.equal(hasPhotoDragPayload(emptyDt), false);
+  assert.deepEqual(decodeDraggedPhotoIds(emptyDt), []);
+
+  setActiveDraggedPhotoIds(['p1', 'p2', 'p1']);
+  assert.equal(hasPhotoDragPayload(null), true);
+  assert.equal(hasPhotoDragPayload(emptyDt), true);
+  assert.deepEqual(decodeDraggedPhotoIds(emptyDt), ['p1', 'p2']);
+  assert.deepEqual(decodeDraggedPhotoIds(null), ['p1', 'p2']);
+
+  clearActiveDraggedPhotoIds(0);
+  assert.equal(hasPhotoDragPayload(emptyDt), false);
+  assert.deepEqual(decodeDraggedPhotoIds(emptyDt), []);
 });

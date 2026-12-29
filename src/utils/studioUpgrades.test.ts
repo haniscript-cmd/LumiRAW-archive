@@ -6,7 +6,11 @@ import {
   resolveCompareSlotIds,
   sanitizeCompareDisplayMode,
 } from './exifAndRating';
-import { BoundedFullResCache, isEmbeddedPreviewFullRes } from './rawPreviewCache';
+import {
+  BoundedFullResCache,
+  computeCrispImageSizing,
+  isEmbeddedPreviewFullRes,
+} from './rawPreviewCache';
 import { ContactSheetWatermarkConfig, PhotoAsset } from '../types/studio';
 import { pairFilesIntoAssets } from './cullingLogic';
 import { deduplicatePhotos, mergeIncomingSourcePhotos } from './projectSources';
@@ -182,5 +186,54 @@ test('createLogRingBuffer enforces bounded cap of 800 entries and evicts oldest'
   const all = buf.getAll();
   assert.equal(all[0].message, 'entry-25');
   assert.equal(all[all.length - 1].message, `entry-${DEBUG_LOG_MAX_ENTRIES + 24}`);
+});
+
+test('computeCrispImageSizing uses explicit pixel dimensions when zoomed above 1x or in 1:1 actual mode', () => {
+  // Fit 1x: keeps responsive layout with cssScale = 1
+  const fit1x = computeCrispImageSizing({
+    zoom: 1,
+    fitMode: 'fit',
+    natW: 6000,
+    natH: 4000,
+    viewW: 1200,
+    viewH: 800,
+    isRot90: false,
+    dpr: 1,
+  });
+  assert.equal(fit1x.usesExplicitSize, false);
+  assert.equal(fit1x.cssScale, 1);
+
+  // Fit 2.5x: sizes explicitly to 3000x2000 with cssScale = 1 (prevents blurry GPU texture upscaling)
+  const fitZoom = computeCrispImageSizing({
+    zoom: 2.5,
+    fitMode: 'fit',
+    natW: 6000,
+    natH: 4000,
+    viewW: 1200,
+    viewH: 800,
+    isRot90: false,
+    dpr: 1,
+  });
+  assert.equal(fitZoom.usesExplicitSize, true);
+  assert.equal(fitZoom.cssScale, 1);
+  assert.equal(fitZoom.width, 3000);
+  assert.equal(fitZoom.height, 2000);
+  assert.equal(fitZoom.maxWidth, 'none');
+
+  // Actual 1:1 with DPR 2: maps 6000x4000 native pixels to 3000x2000 CSS pixels
+  const actualDpr2 = computeCrispImageSizing({
+    zoom: 1,
+    fitMode: 'actual',
+    natW: 6000,
+    natH: 4000,
+    viewW: 1200,
+    viewH: 800,
+    isRot90: false,
+    dpr: 2,
+  });
+  assert.equal(actualDpr2.usesExplicitSize, true);
+  assert.equal(actualDpr2.cssScale, 1);
+  assert.equal(actualDpr2.width, 3000);
+  assert.equal(actualDpr2.height, 2000);
 });
 

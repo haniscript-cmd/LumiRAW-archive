@@ -88,6 +88,7 @@ export interface LumiNativeLogsApi {
 export interface LumiNativeRawThumbResult {
   ok: boolean;
   jpegBytes?: Uint8Array;
+  mimeType?: string;
   width?: number;
   height?: number;
   orientation?: number;
@@ -157,6 +158,7 @@ export interface LumiNativeBridge {
   editors: LumiNativeEditorsApi;
   raw?: {
     extractThumb: (filePath: string) => Promise<LumiNativeRawThumbResult>;
+    getFullResPreview?: (filePath: string) => Promise<LumiNativeRawThumbResult>;
   };
   cache?: {
     getSizeBytes: () => Promise<number>;
@@ -221,9 +223,10 @@ export function resolvePhotoDiskPath(
   const jpg = (photo.jpgPath || getFileDiskPath(photo.jpgFile) || '').trim();
   const raw = (photo.nefPath || getFileDiskPath(photo.nefFile) || '').trim();
   const main = (photo.filePath || '').trim();
-  if (prefer === 'jpg') return jpg || main || raw;
-  if (prefer === 'raw') return raw || main || jpg;
-  return main || raw || jpg;
+  const edited = (photo.editedPath || getFileDiskPath(photo.editedFile) || '').trim();
+  if (prefer === 'jpg') return jpg || main || raw || edited;
+  if (prefer === 'raw') return raw || main || jpg || edited;
+  return main || raw || jpg || edited;
 }
 
 const LOCAL_RASTER_EXT_RE = /\.(jpe?g|png|webp|gif|bmp|tiff?)$/i;
@@ -247,6 +250,19 @@ export function buildLumiThumbUrl(diskPath: string | undefined | null): string {
   }
   if (LOCAL_RAW_EXT_RE.test(trimmed)) {
     return `lumi-media://local/thumb?path=${encodeURIComponent(trimmed)}`;
+  }
+  return '';
+}
+
+export function buildLumiFullResUrl(diskPath: string | undefined | null): string {
+  if (!diskPath || typeof diskPath !== 'string') return '';
+  const trimmed = diskPath.trim();
+  if (!trimmed || !isElectronEnvironment()) return '';
+  if (LOCAL_RASTER_EXT_RE.test(trimmed)) {
+    return `lumi-media://local/media?path=${encodeURIComponent(trimmed)}`;
+  }
+  if (LOCAL_RAW_EXT_RE.test(trimmed)) {
+    return `lumi-media://local/fullres?path=${encodeURIComponent(trimmed)}`;
   }
   return '';
 }
