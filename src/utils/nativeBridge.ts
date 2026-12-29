@@ -159,6 +159,18 @@ export interface LumiNativeBridge {
   raw?: {
     extractThumb: (filePath: string) => Promise<LumiNativeRawThumbResult>;
     getFullResPreview?: (filePath: string) => Promise<LumiNativeRawThumbResult>;
+    readRawForDecode?: (filePath: string) => Promise<{
+      ok: boolean;
+      rawBytes?: Uint8Array;
+      fileSize?: number;
+      format?: string;
+      error?: string;
+    }>;
+  };
+  dev?: {
+    openDevTools: () => Promise<boolean>;
+    openUserDataFolder: () => Promise<boolean>;
+    reloadWindow: () => Promise<boolean>;
   };
   cache?: {
     getSizeBytes: () => Promise<number>;

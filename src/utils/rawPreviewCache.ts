@@ -25,6 +25,7 @@ export interface FullResPreviewEntry {
   width: number;
   height: number;
   source: FullResPreviewSource;
+  decodeMs?: number;
 }
 
 const PREVIEW_RESOLVE_TIMEOUT_MS = 12000;
@@ -244,7 +245,12 @@ const fullResCache = new BoundedFullResCache<FullResPreviewEntry>(
   DEFAULT_CACHE_LIMIT,
   disposeEntry
 );
+const trueRawCache = new BoundedFullResCache<FullResPreviewEntry>(
+  DEFAULT_CACHE_LIMIT,
+  disposeEntry
+);
 const pendingResolutions = new Map<string, Promise<FullResPreviewEntry | null>>();
+const pendingTrueRawResolutions = new Map<string, Promise<FullResPreviewEntry | null>>();
 
 function cacheKeyForPhoto(photo: PhotoAsset): string {
   return `${photo.id}|${photo.fileSize}|${photo.lastModified}|${photo.filePath || ''}|${photo.fullResUrl || ''}`;
@@ -254,13 +260,27 @@ export function getCachedTrueFullResPreview(photo: PhotoAsset): FullResPreviewEn
   return fullResCache.get(cacheKeyForPhoto(photo));
 }
 
+export function getCachedTrueRawPreview(photo: PhotoAsset): FullResPreviewEntry | null {
+  return trueRawCache.get(cacheKeyForPhoto(photo));
+}
+
 export function getTrueFullResCacheSize(): number {
   return fullResCache.size;
+}
+
+export function getTrueRawCacheSize(): number {
+  return trueRawCache.size;
+}
+
+export function clearTrueRawCache(): void {
+  trueRawCache.clear();
+  pendingTrueRawResolutions.clear();
 }
 
 export function clearTrueFullResPreviewCache(): void {
   fullResCache.clear();
   pendingResolutions.clear();
+  clearTrueRawCache();
 }
 
 async function createBitmapFromBlobSafe(blob: Blob): Promise<ImageBitmap | null> {
@@ -408,6 +428,9 @@ export async function resolveTrueFullResPreview(
               height: embDims?.height || 0,
               source:
                 ipcRes.source === 'original-file' ? 'original-file' : 'embedded-largest',
+              decodeMs: Math.round(
+                (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt
+              ),
             };
             fullResCache.set(key, entry);
             finishLog(entry.source, entry.width, entry.height, copy.byteLength);
@@ -637,5 +660,124 @@ export async function resolveTrueFullResPreview(
   })();
 
   pendingResolutions.set(key, job);
+  return job;
+}
+
+/**
+ * On-demand true RAW sensor demosaic via LibRaw WASM for deep zoom (`scale > 1.0`)
+ * or Developer Force True RAW testing. Stored in a dedicated bounded LRU (cap = 4)
+ * that immediately revokes evicted Blob URLs to keep RAM tightly bounded.
+ */
+export async function resolveTrueRawDemosaicPreview(
+  photo: PhotoAsset,
+  signal?: AbortSignal
+): Promise<FullResPreviewEntry | null> {
+  if (signal?.aborted) return null;
+  const isRawFormat =
+    photo.format === 'RAW' || photo.format === 'NEF' || photo.format === 'RAW+JPG';
+  if (!isRawFormat || photo.isSample) return null;
+
+  const key = cacheKeyForPhoto(photo);
+  const hit = trueRawCache.get(key);
+  if (hit) return hit;
+
+  const pending = pendingTrueRawResolutions.get(key);
+  if (pending) return pending;
+
+  const job = (async (): Promise<FullResPreviewEntry | null> => {
+    const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    try {
+      let rawBytes: Uint8Array | null = null;
+      const rawDiskPath = photo.nefPath || photo.filePath || '';
+      const native = getLumiNative();
+
+      // 1) Try Electron validated RAW read IPC (logs in main process & checks size cap)
+      if (native?.raw?.readRawForDecode && rawDiskPath) {
+        try {
+          const res = await withTimeout(
+            native.raw.readRawForDecode(rawDiskPath),
+            PREVIEW_RESOLVE_TIMEOUT_MS,
+            `raw:readRawForDecode(${photo.displayFilename})`
+          );
+          if (signal?.aborted) return null;
+          if (res?.ok && res.rawBytes && res.rawBytes.byteLength > 0) {
+            rawBytes =
+              res.rawBytes instanceof Uint8Array
+                ? res.rawBytes
+                : new Uint8Array(res.rawBytes);
+          }
+        } catch (err) {
+          logWarn('raw', `raw:readRawForDecode failed for ${photo.displayFilename}`, err);
+        }
+      }
+
+      // 2) Fallback to File / FileSystemHandle / fs.readFile
+      if (!rawBytes && photo.nefFile && photo.nefFile.size > 0) {
+        const ab = await withTimeout(
+          photo.nefFile.arrayBuffer(),
+          PREVIEW_RESOLVE_TIMEOUT_MS,
+          `nefFile.arrayBuffer(${photo.displayFilename})`
+        );
+        rawBytes = new Uint8Array(ab);
+      } else if (!rawBytes && photo.nefHandle && typeof photo.nefHandle.getFile === 'function') {
+        const f = await withTimeout<File>(
+          photo.nefHandle.getFile(),
+          PREVIEW_RESOLVE_TIMEOUT_MS,
+          `nefHandle.getFile(${photo.displayFilename})`
+        );
+        const ab = await withTimeout<ArrayBuffer>(
+          f.arrayBuffer(),
+          PREVIEW_RESOLVE_TIMEOUT_MS,
+          `nefHandle.arrayBuffer(${photo.displayFilename})`
+        );
+        rawBytes = new Uint8Array(ab);
+      } else if (!rawBytes && rawDiskPath) {
+        rawBytes = await readDiskBytesViaElectron(rawDiskPath);
+      }
+
+      if (signal?.aborted || !rawBytes || rawBytes.byteLength === 0) {
+        return null;
+      }
+
+      logInfo('raw', `Starting true RAW demosaic for ${photo.displayFilename}`);
+      const decoded = await withTimeout(
+        decodeFullRawSensorToBlob(rawBytes, 3, 0.96),
+        LIBRAW_DECODE_TIMEOUT_MS + 10000,
+        `true-raw-demosaic(${photo.displayFilename})`
+      );
+      if (signal?.aborted) {
+        return null;
+      }
+
+      const objectUrl = URL.createObjectURL(decoded.blob);
+      const decodeMs = Math.round(
+        (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt
+      );
+      const entry: FullResPreviewEntry = {
+        photoId: photo.id,
+        objectUrl,
+        ownsObjectUrl: true,
+        bitmap: null,
+        width: decoded.width,
+        height: decoded.height,
+        source: 'libraw-wasm',
+        decodeMs,
+      };
+      trueRawCache.set(key, entry);
+      logInfo(
+        'preview',
+        `True RAW 1:1 ready for ${photo.displayFilename} [${decoded.width}x${decoded.height}] in ${decodeMs}ms`,
+        { photoId: photo.id, width: decoded.width, height: decoded.height, decodeMs }
+      );
+      return entry;
+    } catch (err) {
+      logWarn('raw', `True RAW demosaic failed for ${photo.displayFilename}`, err);
+      return null;
+    } finally {
+      pendingTrueRawResolutions.delete(key);
+    }
+  })();
+
+  pendingTrueRawResolutions.set(key, job);
   return job;
 }

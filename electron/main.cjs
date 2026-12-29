@@ -1272,6 +1272,79 @@ ipcMain.handle('raw:getFullResPreview', async (_event, filePath) => {
   }
 });
 
+// On-demand True-RAW bytes loader for deep-zoom LibRaw demosaic upgrade.
+// Validates path, extension, and size cap (120 MB) and records decode telemetry in main log.
+const MAX_TRUE_RAW_DECODE_BYTES = 120 * 1024 * 1024;
+ipcMain.handle('raw:readRawForDecode', async (_event, filePath) => {
+  try {
+    if (!isNonEmptyString(filePath)) {
+      return { ok: false, error: 'Missing RAW file path' };
+    }
+    const resolved = assertSafeAbsolutePath(filePath, 'true RAW decode path');
+    const ext = path.extname(resolved).toLowerCase();
+    if (!ALLOWED_RAW_EXTENSIONS.has(ext)) {
+      return { ok: false, error: `Unsupported RAW extension: ${ext}` };
+    }
+    const stat = await fs.promises.stat(resolved);
+    if (!stat.isFile()) {
+      return { ok: false, error: 'Path is not a regular file' };
+    }
+    if (stat.size <= 0 || stat.size > MAX_TRUE_RAW_DECODE_BYTES) {
+      return { ok: false, error: `RAW file size out of safe decode bounds (${stat.size} bytes)` };
+    }
+    const rawBuf = await fs.promises.readFile(resolved);
+    writeMainLog(
+      'info',
+      'raw',
+      `raw:readRawForDecode [${ext.slice(1).toUpperCase()}] ${path.basename(resolved)} (${Math.round(rawBuf.byteLength / (1024 * 1024) * 10) / 10} MB)`
+    );
+    return {
+      ok: true,
+      rawBytes: new Uint8Array(rawBuf),
+      fileSize: stat.size,
+      format: ext.slice(1).toUpperCase(),
+    };
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    writeMainLog('error', 'raw', `raw:readRawForDecode failed for ${filePath}`, msg);
+    return { ok: false, error: msg };
+  }
+});
+
+// Developer Mode Quick Actions (unlocked via session-only passcode in renderer)
+ipcMain.handle('dev:openDevTools', async () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  try {
+    mainWindow.webContents.openDevTools({ mode: 'detach' });
+    writeMainLog('info', 'app', 'Opened detached DevTools via Developer Mode');
+    return true;
+  } catch (err) {
+    writeMainLog('warn', 'app', 'Failed to open DevTools', err);
+    return false;
+  }
+});
+
+ipcMain.handle('dev:openUserDataFolder', async () => {
+  try {
+    const dir = app.getPath('userData');
+    await fs.promises.mkdir(dir, { recursive: true });
+    const errMsg = await shell.openPath(dir);
+    return errMsg === '';
+  } catch {
+    return false;
+  }
+});
+
+ipcMain.handle('dev:reloadWindow', async () => {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  try {
+    mainWindow.webContents.reload();
+    return true;
+  } catch {
+    return false;
+  }
+});
+
 // ---------------------------------------------------------------------------
 // Built-In GitHub Auto-Updater (electron-updater -> haniscript-cmd/LumiRAW)
 // ---------------------------------------------------------------------------

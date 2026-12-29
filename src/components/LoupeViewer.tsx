@@ -4,6 +4,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Columns2,
+  Loader2,
   Maximize2,
   Minimize2,
   RotateCcw,
@@ -30,8 +31,16 @@ import {
 import {
   computeCrispImageSizing,
   getCachedTrueFullResPreview,
+  getCachedTrueRawPreview,
   resolveTrueFullResPreview,
+  resolveTrueRawDemosaicPreview,
 } from '../utils/rawPreviewCache';
+import {
+  formatPreviewSourceLabel,
+  isTrueRawSource,
+  RAW_DEEP_ZOOM_DEBOUNCE_MS,
+  shouldTriggerRawDeepZoomUpgrade,
+} from '../utils/developerMode';
 import { logInfo, logWarn } from '../utils/debugLogger';
 import { ResizeHandle } from './ResizeHandle';
 import { TagAvatar } from './TagAvatar';
@@ -88,6 +97,8 @@ interface LoupeViewerProps {
   ) => void;
   onHoverPhotoChange?: (photoId: string | null) => void;
   topBarLeftSlot?: React.ReactNode;
+  showPreviewSourceBadge?: boolean;
+  forceTrueRaw?: boolean;
 }
 
 // Bounded cache of already pre-decoded full-res image URLs to avoid redundant browser decode work
@@ -131,6 +142,8 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
     onPhotoContextMenu,
     onHoverPhotoChange,
     topBarLeftSlot,
+    showPreviewSourceBadge = false,
+    forceTrueRaw = false,
   }) => {
     const lastLoggedFullResRef = useRef<string>('');
     const viewportRef = useRef<HTMLDivElement>(null);
@@ -163,8 +176,11 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       width: number;
       height: number;
       source: string;
+      decodeMs?: number;
     } | null>(null);
     const [isDecodingTrueFullRes, setIsDecodingTrueFullRes] = useState(false);
+    const [trueRawPillState, setTrueRawPillState] = useState<'idle' | 'decoding' | 'ready'>('idle');
+    const trueRawPillTimerRef = useRef<number | null>(null);
     const [previewError, setPreviewError] = useState<string | null>(null);
     const [previewRetryNonce, setPreviewRetryNonce] = useState(0);
     const [failedSrcs, setFailedSrcs] = useState<Set<string>>(() => new Set());
@@ -302,6 +318,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
           width: cached.width,
           height: cached.height,
           source: cached.source,
+          decodeMs: cached.decodeMs,
         });
         if (cached.width > 0 && cached.height > 0) {
           setNaturalSize({ w: cached.width, h: cached.height });
@@ -343,6 +360,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
             width: entry.width,
             height: entry.height,
             source: entry.source,
+            decodeMs: entry.decodeMs,
           });
           if (entry.width > 0 && entry.height > 0) {
             setNaturalSize({ w: entry.width, h: entry.height });
@@ -370,6 +388,103 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       photo?.jpgPath,
       previewRetryNonce,
     ]);
+
+    // Auto True-RAW demosaic upgrade when zoomed past 100% (debounced 500ms, cancellable)
+    // or immediately when Developer Force True RAW Demosaic is enabled.
+    useEffect(() => {
+      if (trueRawPillTimerRef.current !== null) {
+        window.clearTimeout(trueRawPillTimerRef.current);
+        trueRawPillTimerRef.current = null;
+      }
+      if (!photo || photo.isSample) {
+        setTrueRawPillState('idle');
+        return;
+      }
+      const isRaw =
+        photo.format === 'RAW' || photo.format === 'NEF' || photo.format === 'RAW+JPG';
+      const currentIsTrueRaw =
+        Boolean(trueFullResState) &&
+        trueFullResState!.photoId === photo.id &&
+        isTrueRawSource(trueFullResState!.source);
+
+      if (
+        !shouldTriggerRawDeepZoomUpgrade({
+          isRaw,
+          zoom,
+          fitMode,
+          alreadyTrueRaw: currentIsTrueRaw,
+          forceTrueRaw,
+        })
+      ) {
+        setTrueRawPillState('idle');
+        return;
+      }
+
+      const cachedRaw = getCachedTrueRawPreview(photo);
+      if (cachedRaw && !failedSrcs.has(cachedRaw.objectUrl)) {
+        setTrueFullResState({
+          photoId: photo.id,
+          url: cachedRaw.objectUrl,
+          width: cachedRaw.width,
+          height: cachedRaw.height,
+          source: cachedRaw.source,
+          decodeMs: cachedRaw.decodeMs,
+        });
+        if (cachedRaw.width > 0 && cachedRaw.height > 0) {
+          setNaturalSize({ w: cachedRaw.width, h: cachedRaw.height });
+        }
+        setTrueRawPillState('ready');
+        trueRawPillTimerRef.current = window.setTimeout(() => {
+          setTrueRawPillState('idle');
+        }, 2500);
+        return;
+      }
+
+      let cancelled = false;
+      const abortController = new AbortController();
+      const delayMs = forceTrueRaw ? 0 : RAW_DEEP_ZOOM_DEBOUNCE_MS;
+
+      const debounceTimer = window.setTimeout(() => {
+        if (cancelled) return;
+        setTrueRawPillState('decoding');
+        void resolveTrueRawDemosaicPreview(photo, abortController.signal)
+          .then((entry) => {
+            if (cancelled) return;
+            if (!entry) {
+              setTrueRawPillState('idle');
+              return;
+            }
+            setTrueFullResState({
+              photoId: photo.id,
+              url: entry.objectUrl,
+              width: entry.width,
+              height: entry.height,
+              source: entry.source,
+              decodeMs: entry.decodeMs,
+            });
+            if (entry.width > 0 && entry.height > 0) {
+              setNaturalSize({ w: entry.width, h: entry.height });
+            }
+            setTrueRawPillState('ready');
+            trueRawPillTimerRef.current = window.setTimeout(() => {
+              setTrueRawPillState('idle');
+            }, 2500);
+          })
+          .catch(() => {
+            if (!cancelled) setTrueRawPillState('idle');
+          });
+      }, delayMs);
+
+      return () => {
+        cancelled = true;
+        window.clearTimeout(debounceTimer);
+        abortController.abort();
+        if (trueRawPillTimerRef.current !== null) {
+          window.clearTimeout(trueRawPillTimerRef.current);
+          trueRawPillTimerRef.current = null;
+        }
+      };
+    }, [photo?.id, photo?.format, photo?.isSample, zoom, fitMode, forceTrueRaw, trueFullResState?.photoId, trueFullResState?.source]);
 
     useEffect(() => {
       return () => {
@@ -1523,6 +1638,60 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
                 <div className="px-2.5 py-0.5 rounded bg-black/75 border border-neutral-800 font-mono text-[11px] text-amber-300 shrink-0">
                   {Math.round(zoom * 100)}% · Drag to pan
                 </div>
+              )}
+            </div>
+          )}
+
+          {/* Non-intrusive True-RAW Deep-Zoom Upgrade Pill + Developer Preview Source Badge */}
+          {(trueRawPillState !== 'idle' || showPreviewSourceBadge) && (
+            <div className="absolute bottom-3 left-3 z-20 flex flex-wrap items-center gap-1.5 pointer-events-none select-none">
+              {trueRawPillState === 'decoding' && (
+                <span
+                  data-testid="loupe-raw-decoding-pill"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/80 backdrop-blur-md border border-amber-500/40 text-[10.5px] font-mono text-amber-200 shadow-lg"
+                >
+                  <Loader2 className="w-3 h-3 animate-spin text-amber-400" />
+                  <span>Decoding RAW...</span>
+                </span>
+              )}
+              {trueRawPillState === 'ready' && (
+                <span
+                  data-testid="loupe-true-raw-pill"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-950/90 backdrop-blur-md border border-emerald-500/50 text-[10.5px] font-mono text-emerald-200 shadow-lg"
+                >
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                  <span>True RAW 1:1</span>
+                </span>
+              )}
+              {showPreviewSourceBadge && (
+                <span
+                  data-testid="loupe-dev-source-badge"
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#0F1012]/90 backdrop-blur-md border border-neutral-700/80 text-[10px] font-mono text-neutral-200 tabular-nums shadow"
+                >
+                  <span
+                    className={
+                      trueFullResState &&
+                      trueFullResState.photoId === photo.id &&
+                      isTrueRawSource(trueFullResState.source)
+                        ? 'text-emerald-300 font-semibold'
+                        : 'text-amber-300 font-semibold'
+                    }
+                  >
+                    {trueFullResState && trueFullResState.photoId === photo.id
+                      ? formatPreviewSourceLabel(trueFullResState.source)
+                      : 'Thumbnail'}
+                  </span>
+                  {actualDims && actualDims.w > 0 && actualDims.h > 0 && (
+                    <span className="text-neutral-400">
+                      {actualDims.w}×{actualDims.h}
+                    </span>
+                  )}
+                  {trueFullResState &&
+                    trueFullResState.photoId === photo.id &&
+                    typeof trueFullResState.decodeMs === 'number' && (
+                      <span className="text-neutral-500">{trueFullResState.decodeMs}ms</span>
+                    )}
+                </span>
               )}
             </div>
           )}

@@ -8,6 +8,7 @@ import {
   FolderOpen,
   Grid,
   Info,
+  Loader2,
   MessageCircle,
   Moon,
   Palette,
@@ -64,11 +65,13 @@ import { getLumiNative, LumiUpdateStatus } from '../utils/nativeBridge';
 import {
   clearTrueFullResPreviewCache,
   getTrueFullResCacheSize,
+  getTrueRawCacheSize,
 } from '../utils/rawPreviewCache';
 import {
   clearContactSheetFullResCache,
   getFullResCacheSize,
 } from '../utils/contactSheetRenderer';
+import { DEFAULT_DEV_TOOLS_STATE, DevToolsState } from '../utils/developerMode';
 import { LumiLogo } from './LumiLogo';
 import { SlidingIndicator } from './SlidingIndicator';
 
@@ -89,6 +92,9 @@ interface SettingsModalProps {
   onDownloadUpdate?: () => void;
   onInstallUpdate?: () => void;
   defaultProjectsDirFallback?: string;
+  isDeveloperMode?: boolean;
+  devToolsState?: DevToolsState;
+  onUpdateDevTools?: (partial: Partial<DevToolsState>) => void;
 }
 
 type SettingsTabId =
@@ -97,8 +103,8 @@ type SettingsTabId =
   | 'grid'
   | 'workflow'
   | 'export'
-  | 'diagnostics'
-  | 'about';
+  | 'about'
+  | 'developer';
 
 const LEGACY_TAB_MAP: Record<string, SettingsTabId> = {
   general: 'general',
@@ -108,7 +114,8 @@ const LEGACY_TAB_MAP: Record<string, SettingsTabId> = {
   workflow: 'workflow',
   editors: 'workflow',
   export: 'export',
-  diagnostics: 'diagnostics',
+  diagnostics: 'developer',
+  developer: 'developer',
   about: 'about',
 };
 
@@ -376,6 +383,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onDownloadUpdate,
   onInstallUpdate,
   defaultProjectsDirFallback = '',
+  isDeveloperMode = false,
+  devToolsState = DEFAULT_DEV_TOOLS_STATE,
+  onUpdateDevTools,
 }) => {
   const [activeTab, setActiveTab] = useState<SettingsTabId>('general');
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -405,9 +415,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     if (!open || !initialTab) return;
     const mapped = LEGACY_TAB_MAP[initialTab];
     if (mapped) {
-      setActiveTab(mapped);
+      if (mapped === 'developer' && !isDeveloperMode) {
+        setActiveTab('general');
+      } else {
+        setActiveTab(mapped);
+      }
     }
-  }, [open, initialTab]);
+  }, [open, initialTab, isDeveloperMode]);
+
+  // If Developer Mode is locked, never stay on the hidden Developer tab
+  useEffect(() => {
+    if (!isDeveloperMode && activeTab === 'developer') {
+      setActiveTab('general');
+    }
+  }, [isDeveloperMode, activeTab]);
 
   // Reset inline confirm state when modal closes
   useEffect(() => {
@@ -420,7 +441,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   // Read thumbnail/session cache size when opening Export & Performance tab
   const refreshCacheReadout = useCallback(async () => {
-    const entries = getTrueFullResCacheSize() + getFullResCacheSize();
+    const entries = getTrueFullResCacheSize() + getTrueRawCacheSize() + getFullResCacheSize();
     setCacheEntries(entries);
     const native = getLumiNative();
     if (native?.cache?.getSizeBytes) {
@@ -469,7 +490,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const diagListRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (!open || activeTab !== 'diagnostics') return;
+    if (!open || activeTab !== 'developer') return;
     setLogEntries(getLogEntries());
     return subscribeLogs(() => {
       setLogEntries(getLogEntries());
@@ -798,8 +819,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     { id: 'grid', label: 'Grid & Viewer', icon: Grid },
     { id: 'workflow', label: 'Workflow & Editors', icon: SlidersHorizontal },
     { id: 'export', label: 'Export & Performance', icon: Download },
-    { id: 'diagnostics', label: 'Diagnostics', icon: Terminal, badge: 'Beta' },
     { id: 'about', label: 'About', icon: Info },
+    ...(isDeveloperMode
+      ? [{ id: 'developer' as SettingsTabId, label: 'Developer', icon: Terminal, badge: 'Dev' }]
+      : []),
   ];
 
   const effectiveProjectsDir =
@@ -1697,84 +1720,111 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            {/* 6. Diagnostics (intact) */}
-            {activeTab === 'diagnostics' && (
+            {/* 6. Hidden Developer & Diagnostics Tab (unlocked via Ctrl+Shift+D) */}
+            {isDeveloperMode && activeTab === 'developer' && (
               <div
-                data-testid="settings-panel-diagnostics"
+                data-testid="settings-panel-developer"
                 className="flex flex-col gap-3 h-full min-h-[380px]"
               >
+                {/* Developer Tools Card */}
                 <section
-                  data-testid="settings-updater-card"
-                  className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-3.5 shrink-0"
+                  data-testid="developer-tools-card"
+                  className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-3.5 space-y-3 shrink-0"
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <h3 className="text-xs font-semibold text-neutral-100">App Updates</h3>
-                        <span
-                          data-testid="settings-app-version"
-                          className="px-1.5 py-0.5 rounded bg-[#1B1D21] border border-neutral-700/70 text-[10px] font-mono tabular-nums text-neutral-300"
-                        >
-                          v{appVersion}
-                        </span>
-                      </div>
-                      <p
-                        data-testid="settings-update-message"
-                        className="text-[11px] text-neutral-400 mt-1 leading-snug"
-                      >
-                        {updateStatus?.message ||
-                          'Checks GitHub Releases (haniscript-cmd/LumiRAW) for newer NSIS installers.'}
-                      </p>
-                      {updateStatus?.state === 'downloading' && (
-                        <div className="mt-2 h-1.5 w-full max-w-xs rounded-full bg-neutral-800 overflow-hidden">
-                          <div
-                            className="h-full bg-amber-400 transition-all duration-150"
-                            style={{ width: `${Math.max(2, updateStatus.progressPercent || 0)}%` }}
-                          />
-                        </div>
-                      )}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-xs font-semibold text-neutral-100">Developer Tools</h3>
+                      <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wide bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                        Session Only
+                      </span>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      {updateStatus?.state === 'available' && onDownloadUpdate && (
-                        <button
-                          type="button"
-                          data-testid="settings-download-update-btn"
-                          onClick={onDownloadUpdate}
-                          className="h-7 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>Download v{updateStatus.version}</span>
-                        </button>
-                      )}
-                      {updateStatus?.state === 'downloaded' && onInstallUpdate && (
-                        <button
-                          type="button"
-                          data-testid="settings-install-update-btn"
-                          onClick={onInstallUpdate}
-                          className="h-7 px-3 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-neutral-950 text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                        >
-                          <RefreshCw className="w-3.5 h-3.5" />
-                          <span>Restart &amp; Install</span>
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        data-testid="settings-check-updates-btn"
-                        disabled={updateStatus?.state === 'checking' || updateStatus?.state === 'downloading'}
-                        onClick={onCheckForUpdates}
-                        className="h-7 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 disabled:opacity-60 border border-neutral-700/80 text-[11px] font-medium text-neutral-100 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
-                      >
-                        <RefreshCw
-                          className={`w-3 h-3 ${updateStatus?.state === 'checking' ? 'animate-spin' : ''}`}
-                        />
-                        <span>
-                          {updateStatus?.state === 'checking' ? 'Checking…' : 'Check for Updates'}
-                        </span>
-                      </button>
-                    </div>
+                    <span className="text-[10px] font-mono text-neutral-500">
+                      Resets on restart
+                    </span>
+                  </div>
+
+                  <div className="space-y-0.5">
+                    <ToggleRow
+                      label="Show Preview Source & Decode Badge"
+                      description="Display Embedded JPEG vs True RAW 1:1, dimensions, and decode time in the viewer corner."
+                      checked={devToolsState.showPreviewSourceBadge}
+                      onChange={(v) => onUpdateDevTools?.({ showPreviewSourceBadge: v })}
+                      testId="dev-toggle-source-badge"
+                    />
+                    <ToggleRow
+                      label="Force True RAW Demosaic"
+                      description="Bypass embedded JPEG in Loupe, Fullscreen, and Compare to test LibRaw demosaic directly."
+                      checked={devToolsState.forceTrueRaw}
+                      onChange={(v) => onUpdateDevTools?.({ forceTrueRaw: v })}
+                      testId="dev-toggle-force-raw"
+                    />
+                    <ToggleRow
+                      label="Performance & Memory HUD"
+                      description="Show a compact floating overlay with JS heap usage and preview LRU cache counts."
+                      checked={devToolsState.showPerfHud}
+                      onChange={(v) => onUpdateDevTools?.({ showPerfHud: v })}
+                      testId="dev-toggle-perf-hud"
+                      noBorder
+                    />
+                  </div>
+
+                  <div className="pt-2 border-t border-neutral-800/70 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="dev-open-devtools-btn"
+                      onClick={async () => {
+                        const native = getLumiNative();
+                        if (native?.dev?.openDevTools) {
+                          const ok = await native.dev.openDevTools();
+                          setDiagStatusMessage(
+                            ok ? 'Opened Electron DevTools window.' : 'Could not open DevTools.'
+                          );
+                        } else {
+                          setDiagStatusMessage('DevTools button is available in the desktop app.');
+                        }
+                      }}
+                      className="h-7 px-2.5 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-[11px] font-medium text-neutral-100 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <Terminal className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Open DevTools</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="dev-open-userdata-btn"
+                      onClick={async () => {
+                        const native = getLumiNative();
+                        if (native?.dev?.openUserDataFolder) {
+                          const ok = await native.dev.openUserDataFolder();
+                          if (!ok) setDiagStatusMessage('Could not open UserData folder.');
+                        } else {
+                          setDiagStatusMessage('UserData folder is available in the desktop app.');
+                        }
+                      }}
+                      className="h-7 px-2.5 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-[11px] font-medium text-neutral-100 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5 text-neutral-300" />
+                      <span>Open UserData Folder</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="dev-reload-window-btn"
+                      onClick={async () => {
+                        const native = getLumiNative();
+                        if (native?.dev?.reloadWindow) {
+                          await native.dev.reloadWindow();
+                        } else {
+                          window.location.reload();
+                        }
+                      }}
+                      className="h-7 px-2.5 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-[11px] font-medium text-neutral-100 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5 text-neutral-300" />
+                      <span>Reload Window</span>
+                    </button>
                   </div>
                 </section>
 
+                {/* Diagnostics & Debug Log Card */}
                 <section className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-3.5 space-y-3 shrink-0">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
@@ -2021,27 +2071,173 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       <ExternalLink className="w-3.5 h-3.5 text-neutral-300" />
                       <span>Report an Issue</span>
                     </button>
-                    {onCheckForUpdates && (
-                      <button
-                        type="button"
-                        data-testid="about-check-updates-btn"
-                        disabled={updateStatus?.state === 'checking' || updateStatus?.state === 'downloading'}
-                        onClick={() => onCheckForUpdates()}
-                        className="h-8 px-3.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-neutral-950 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-                      >
-                        <RefreshCw
-                          className={`w-3.5 h-3.5 ${updateStatus?.state === 'checking' ? 'animate-spin' : ''}`}
-                        />
-                        <span>
-                          {updateStatus?.state === 'checking' ? 'Checking…' : 'Check for Updates'}
-                        </span>
-                      </button>
-                    )}
                   </div>
+                </section>
 
-                  {updateStatus?.message && (
-                    <div className="text-[11px] text-neutral-400">{updateStatus.message}</div>
-                  )}
+                {/* Inline Software Updates Card (Full Lifecycle) */}
+                <section
+                  data-testid="about-updater-card"
+                  className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10.5px] font-semibold uppercase tracking-wider text-neutral-500">
+                          Software Updates
+                        </span>
+                        <span
+                          data-testid="settings-app-version"
+                          className="px-1.5 py-0.5 rounded bg-[#1B1D21] border border-neutral-700/70 text-[10px] font-mono tabular-nums text-neutral-300"
+                        >
+                          v{appVersion}
+                        </span>
+                      </div>
+
+                      {updateStatus?.state === 'checking' && (
+                        <div
+                          data-testid="about-update-status-checking"
+                          className="flex items-center gap-2 text-xs text-amber-300"
+                        >
+                          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                          <span>Checking for updates...</span>
+                        </div>
+                      )}
+
+                      {updateStatus?.state === 'not-available' && (
+                        <div
+                          data-testid="about-update-status-uptodate"
+                          className="flex items-center gap-2 text-xs text-emerald-300"
+                        >
+                          <Check className="w-3.5 h-3.5 shrink-0" />
+                          <span>LumiRAW v{appVersion} is up to date</span>
+                        </div>
+                      )}
+
+                      {updateStatus?.state === 'available' && (
+                        <div
+                          data-testid="about-update-status-available"
+                          className="text-xs text-amber-200 font-medium"
+                        >
+                          Update available: LumiRAW v{updateStatus.version}
+                        </div>
+                      )}
+
+                      {updateStatus?.state === 'downloading' && (
+                        <div
+                          data-testid="about-update-status-downloading"
+                          className="space-y-1.5"
+                        >
+                          <div className="flex items-center gap-2 text-xs text-amber-200 tabular-nums">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin text-amber-400 shrink-0" />
+                            <span>
+                              Downloading v{updateStatus.version || 'update'} —{' '}
+                              {Math.round(updateStatus.progressPercent || 0)}%
+                            </span>
+                          </div>
+                          <div className="h-1.5 w-full max-w-sm rounded-full bg-neutral-800 overflow-hidden">
+                            <div
+                              data-testid="about-update-progress-bar"
+                              className="h-full bg-amber-400 transition-all duration-150"
+                              style={{
+                                width: `${Math.max(2, Math.min(100, updateStatus.progressPercent || 0))}%`,
+                              }}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {updateStatus?.state === 'downloaded' && (
+                        <div
+                          data-testid="about-update-status-ready"
+                          className="flex items-center gap-2 text-xs text-emerald-300 font-medium"
+                        >
+                          <Check className="w-3.5 h-3.5 shrink-0" />
+                          <span>
+                            LumiRAW v{updateStatus.version || 'update'} is ready to install silently.
+                          </span>
+                        </div>
+                      )}
+
+                      {updateStatus?.state === 'error' && (
+                        <div
+                          data-testid="about-update-status-error"
+                          className="text-xs text-rose-300 leading-snug"
+                        >
+                          {updateStatus.message ||
+                            'Unable to reach GitHub Releases. Check your connection and try again.'}
+                        </div>
+                      )}
+
+                      {(!updateStatus ||
+                        updateStatus.state === 'idle' ||
+                        updateStatus.state === 'dev-disabled') && (
+                        <p
+                          data-testid="settings-update-message"
+                          className="text-[11px] text-neutral-400 leading-snug"
+                        >
+                          {updateStatus?.message ||
+                            'Checks GitHub Releases (haniscript-cmd/LumiRAW) for newer NSIS installers.'}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {updateStatus?.state === 'available' && onDownloadUpdate && (
+                        <button
+                          type="button"
+                          data-testid="about-download-update-btn"
+                          onClick={onDownloadUpdate}
+                          className="h-8 px-3.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Download v{updateStatus.version}</span>
+                        </button>
+                      )}
+
+                      {updateStatus?.state === 'downloaded' && onInstallUpdate && (
+                        <button
+                          type="button"
+                          data-testid="about-install-update-btn"
+                          onClick={onInstallUpdate}
+                          className="h-8 px-3.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-neutral-950 text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors shadow-sm"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>Restart &amp; Install</span>
+                        </button>
+                      )}
+
+                      {onCheckForUpdates && (
+                        <button
+                          type="button"
+                          data-testid="about-check-updates-btn"
+                          disabled={
+                            updateStatus?.state === 'checking' ||
+                            updateStatus?.state === 'downloading'
+                          }
+                          onClick={() => onCheckForUpdates()}
+                          className={`h-8 px-3.5 rounded-lg text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60 ${
+                            updateStatus?.state === 'downloaded' ||
+                            updateStatus?.state === 'available'
+                              ? 'bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-neutral-100'
+                              : 'bg-amber-500 hover:bg-amber-400 text-neutral-950'
+                          }`}
+                        >
+                          <RefreshCw
+                            className={`w-3.5 h-3.5 ${
+                              updateStatus?.state === 'checking' ? 'animate-spin' : ''
+                            }`}
+                          />
+                          <span>
+                            {updateStatus?.state === 'checking'
+                              ? 'Checking…'
+                              : updateStatus?.state === 'error'
+                              ? 'Retry Check'
+                              : 'Check for Updates'}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
                 </section>
 
                 {/* Credits / Tech Stack Footer */}
@@ -2054,9 +2250,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
         </div>
 
-        {/* Footer */}
-        <div className="px-5 py-3 bg-[#0F1012] border-t border-neutral-800/80 flex items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-2.5">
+        {/* Footer: Version pinned far left, Reset Defaults + Done grouped far right */}
+        <div
+          data-testid="settings-modal-footer"
+          className="px-5 py-3 bg-[#0F1012] border-t border-neutral-800/80 flex items-center justify-between gap-3 shrink-0"
+        >
+          <span
+            data-testid="settings-footer-version"
+            className="font-mono text-[11px] text-neutral-500 tabular-nums shrink-0"
+          >
+            LumiRaw v{appVersion}
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               data-testid="settings-reset-defaults-btn"
@@ -2070,13 +2275,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <RotateCcw className="w-3.5 h-3.5" />
               <span>{confirmingReset ? 'Confirm Reset' : 'Reset Defaults'}</span>
             </button>
-            <span className="hidden sm:inline font-mono text-[10.5px] text-neutral-500 tabular-nums">
-              LumiRaw v{appVersion}
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
             <button
               type="button"
+              data-testid="settings-done-btn"
               onClick={onClose}
               className="h-8 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 text-xs font-semibold cursor-pointer"
             >

@@ -9,6 +9,7 @@ import {
   Columns2,
   Film,
   Link2,
+  Loader2,
   Maximize2,
   Pin,
   PinOff,
@@ -30,8 +31,16 @@ import {
 } from '../utils/exifAndRating';
 import {
   getCachedTrueFullResPreview,
+  getCachedTrueRawPreview,
   resolveTrueFullResPreview,
+  resolveTrueRawDemosaicPreview,
 } from '../utils/rawPreviewCache';
+import {
+  formatPreviewSourceLabel,
+  isTrueRawSource,
+  RAW_DEEP_ZOOM_DEBOUNCE_MS,
+  shouldTriggerRawDeepZoomUpgrade,
+} from '../utils/developerMode';
 import { logInfo } from '../utils/debugLogger';
 import { useHorizontalWheelScroll } from '../utils/useHorizontalWheelScroll';
 
@@ -48,6 +57,8 @@ interface CompareViewProps {
   onPickKeep: (photoId: string) => void;
   onHoverPhotoChange?: (photoId: string | null) => void;
   topBarLeftSlot?: React.ReactNode;
+  showPreviewSourceBadge?: boolean;
+  forceTrueRaw?: boolean;
 }
 
 const DEFAULT_TF: ComparePaneTransform = { zoom: 1, pan: { x: 0, y: 0 } };
@@ -66,6 +77,8 @@ export const CompareView: React.FC<CompareViewProps> = ({
   onPickKeep,
   onHoverPhotoChange,
   topBarLeftSlot,
+  showPreviewSourceBadge = false,
+  forceTrueRaw = false,
 }) => {
   const [slotCount, setSlotCount] = useState<CompareSlotCount>(2);
   const [displayMode, setDisplayMode] = useState<CompareDisplayMode>('side-by-side');
@@ -96,6 +109,11 @@ export const CompareView: React.FC<CompareViewProps> = ({
 
   // Upgraded true 100% native RAW preview URLs keyed by photo.id
   const [trueFullResUrls, setTrueFullResUrls] = useState<Record<string, string>>({});
+  const [trueFullResMeta, setTrueFullResMeta] = useState<
+    Record<string, { source: string; width: number; height: number; decodeMs?: number }>
+  >({});
+  const [trueRawStatus, setTrueRawStatus] = useState<Record<string, 'decoding' | 'ready'>>({});
+  const rawReadyTimersRef = useRef<Record<string, number>>({});
   const filmstripScrollRef = useHorizontalWheelScroll<HTMLDivElement>();
   const overlayContainerRef = useRef<HTMLDivElement>(null);
 
@@ -239,6 +257,19 @@ export const CompareView: React.FC<CompareViewProps> = ({
         setTrueFullResUrls((prev) =>
           prev[p.id] === cached.objectUrl ? prev : { ...prev, [p.id]: cached.objectUrl }
         );
+        setTrueFullResMeta((prev) =>
+          prev[p.id]?.source === cached.source
+            ? prev
+            : {
+                ...prev,
+                [p.id]: {
+                  source: cached.source,
+                  width: cached.width,
+                  height: cached.height,
+                  decodeMs: cached.decodeMs,
+                },
+              }
+        );
         continue;
       }
       void resolveTrueFullResPreview(p, abortController.signal).then((entry) => {
@@ -246,6 +277,15 @@ export const CompareView: React.FC<CompareViewProps> = ({
         setTrueFullResUrls((prev) =>
           prev[p.id] === entry.objectUrl ? prev : { ...prev, [p.id]: entry.objectUrl }
         );
+        setTrueFullResMeta((prev) => ({
+          ...prev,
+          [p.id]: {
+            source: entry.source,
+            width: entry.width,
+            height: entry.height,
+            decodeMs: entry.decodeMs,
+          },
+        }));
       });
     }
     return () => {
@@ -253,6 +293,100 @@ export const CompareView: React.FC<CompareViewProps> = ({
       abortController.abort();
     };
   }, [slotPhotos]);
+
+  // Auto True-RAW demosaic upgrade for zoomed Compare slot photos (debounced 500ms, cancellable)
+  useEffect(() => {
+    const timers: number[] = [];
+    const abortController = new AbortController();
+    let cancelled = false;
+
+    slotPhotos.forEach((p, idx) => {
+      if (!p || p.isSample) return;
+      const isRaw = p.format === 'RAW' || p.format === 'NEF' || p.format === 'RAW+JPG';
+      const zoom = isZHeld ? 3.2 : transforms[idx]?.zoom ?? 1;
+      const alreadyTrueRaw = isTrueRawSource(trueFullResMeta[p.id]?.source);
+      if (
+        !shouldTriggerRawDeepZoomUpgrade({
+          isRaw,
+          zoom,
+          fitMode: 'fit',
+          alreadyTrueRaw,
+          forceTrueRaw,
+        })
+      ) {
+        return;
+      }
+      const cachedRaw = getCachedTrueRawPreview(p);
+      if (cachedRaw) {
+        setTrueFullResUrls((prev) =>
+          prev[p.id] === cachedRaw.objectUrl ? prev : { ...prev, [p.id]: cachedRaw.objectUrl }
+        );
+        setTrueFullResMeta((prev) => ({
+          ...prev,
+          [p.id]: {
+            source: cachedRaw.source,
+            width: cachedRaw.width,
+            height: cachedRaw.height,
+            decodeMs: cachedRaw.decodeMs,
+          },
+        }));
+        return;
+      }
+      const t = window.setTimeout(() => {
+        if (cancelled) return;
+        setTrueRawStatus((prev) => ({ ...prev, [p.id]: 'decoding' }));
+        void resolveTrueRawDemosaicPreview(p, abortController.signal)
+          .then((entry) => {
+            if (cancelled) return;
+            if (!entry) {
+              setTrueRawStatus((prev) => {
+                const next = { ...prev };
+                delete next[p.id];
+                return next;
+              });
+              return;
+            }
+            setTrueFullResUrls((prev) => ({ ...prev, [p.id]: entry.objectUrl }));
+            setTrueFullResMeta((prev) => ({
+              ...prev,
+              [p.id]: {
+                source: entry.source,
+                width: entry.width,
+                height: entry.height,
+                decodeMs: entry.decodeMs,
+              },
+            }));
+            setTrueRawStatus((prev) => ({ ...prev, [p.id]: 'ready' }));
+            if (rawReadyTimersRef.current[p.id]) {
+              window.clearTimeout(rawReadyTimersRef.current[p.id]);
+            }
+            rawReadyTimersRef.current[p.id] = window.setTimeout(() => {
+              setTrueRawStatus((prev) => {
+                const next = { ...prev };
+                delete next[p.id];
+                return next;
+              });
+            }, 2500);
+          })
+          .catch(() => {
+            if (!cancelled) {
+              setTrueRawStatus((prev) => {
+                const next = { ...prev };
+                delete next[p.id];
+                return next;
+              });
+            }
+          });
+      }, forceTrueRaw ? 0 : RAW_DEEP_ZOOM_DEBOUNCE_MS);
+      timers.push(t);
+    });
+
+    return () => {
+      cancelled = true;
+      abortController.abort();
+      timers.forEach((t) => window.clearTimeout(t));
+    };
+  }, [slotPhotos, transforms, isZHeld, forceTrueRaw, trueFullResMeta]);
 
   // Track Ctrl key, Fit All (0), arrow stepping, and Hold Z 100% sharpness check
   useEffect(() => {
@@ -759,6 +893,44 @@ export const CompareView: React.FC<CompareViewProps> = ({
               {(tf.zoom > 1.01 || isZHeld) && (
                 <span className="px-1.5 py-0.5 rounded bg-black/75 border border-neutral-700/80 font-mono text-[10px] text-neutral-200 tabular-nums">
                   {isZHeld ? '100% Hold Z' : `${Math.round(tf.zoom * 100)}%`}
+                </span>
+              )}
+            </div>
+          )}
+
+          {photo && (trueRawStatus[photo.id] || showPreviewSourceBadge) && (
+            <div className="pointer-events-none absolute bottom-2 left-2 flex flex-wrap items-center gap-1">
+              {trueRawStatus[photo.id] === 'decoding' && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-black/80 border border-amber-500/40 font-mono text-[9.5px] text-amber-200">
+                  <Loader2 className="w-2.5 h-2.5 animate-spin text-amber-400" />
+                  <span>Decoding RAW...</span>
+                </span>
+              )}
+              {trueRawStatus[photo.id] === 'ready' && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-emerald-950/90 border border-emerald-500/50 font-mono text-[9.5px] text-emerald-200">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+                  <span>True RAW 1:1</span>
+                </span>
+              )}
+              {showPreviewSourceBadge && (
+                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#0F1012]/90 border border-neutral-700/80 font-mono text-[9.5px] text-neutral-200 tabular-nums">
+                  <span
+                    className={
+                      isTrueRawSource(trueFullResMeta[photo.id]?.source)
+                        ? 'text-emerald-300 font-semibold'
+                        : 'text-amber-300 font-semibold'
+                    }
+                  >
+                    {formatPreviewSourceLabel(trueFullResMeta[photo.id]?.source)}
+                  </span>
+                  {trueFullResMeta[photo.id]?.width > 0 && trueFullResMeta[photo.id]?.height > 0 && (
+                    <span className="text-neutral-400">
+                      {trueFullResMeta[photo.id].width}×{trueFullResMeta[photo.id].height}
+                    </span>
+                  )}
+                  {typeof trueFullResMeta[photo.id]?.decodeMs === 'number' && (
+                    <span className="text-neutral-500">{trueFullResMeta[photo.id].decodeMs}ms</span>
+                  )}
                 </span>
               )}
             </div>

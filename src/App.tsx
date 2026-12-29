@@ -181,6 +181,8 @@ import {
   isInternalDragActive,
   PHOTO_DRAG_MIME,
 } from './utils/gridSelectionAndDrag';
+import { DeveloperPasscodeModal } from './components/DeveloperPasscodeModal';
+import { DevPerformanceHud } from './components/DevPerformanceHud';
 import { GlobalSearchBar } from './components/GlobalSearchBar';
 import { LumiLogo } from './components/LumiLogo';
 import { SettingsModal } from './components/SettingsModal';
@@ -188,6 +190,7 @@ import { SlidingIndicator } from './components/SlidingIndicator';
 import { SubfolderPickerModal } from './components/SubfolderPickerModal';
 import { TagAvatarCropModal } from './components/TagAvatarCropModal';
 import { CompareView } from './components/CompareView';
+import { DEFAULT_DEV_TOOLS_STATE, DevToolsState } from './utils/developerMode';
 import {
   ProjectModal,
   ProjectModalValues,
@@ -378,6 +381,16 @@ export default function App() {
     currentVersion: '0.1.0',
   });
   const [updateToastDismissed, setUpdateToastDismissed] = useState(false);
+
+  // Session-only hidden Developer & Diagnostics Mode (resets automatically on restart)
+  const [isDeveloperMode, setIsDeveloperMode] = useState(false);
+  const [devPasscodeOpen, setDevPasscodeOpen] = useState(false);
+  const [devToolsState, setDevToolsState] = useState<DevToolsState>(DEFAULT_DEV_TOOLS_STATE);
+  const isDeveloperModeRef = useRef(false);
+  isDeveloperModeRef.current = isDeveloperMode;
+  const handleUpdateDevTools = useCallback((partial: Partial<DevToolsState>) => {
+    setDevToolsState((prev) => ({ ...prev, ...partial }));
+  }, []);
 
   useEffect(() => {
     const native = getLumiNative();
@@ -2559,11 +2572,15 @@ export default function App() {
         setSidebarCollapsed((c) => !c);
         return;
       }
-      // Toggle Beta Diagnostics in Settings: Ctrl/Cmd + Shift + D
+      // Hidden Developer & Diagnostics Mode: Ctrl/Cmd + Shift + D
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && !e.altKey && letter === 'D') {
         e.preventDefault();
-        setSettingsInitialTab('diagnostics');
-        setSettingsOpen(true);
+        if (isDeveloperModeRef.current) {
+          setSettingsInitialTab('developer');
+          setSettingsOpen(true);
+        } else {
+          setDevPasscodeOpen(true);
+        }
         return;
       }
       // Toggle Split Left Photo Panel: Ctrl/Cmd + \
@@ -7168,6 +7185,8 @@ export default function App() {
               onPhotoContextMenu={openPhotoContextMenu}
               onHoverPhotoChange={setHoveredPhotoId}
               topBarLeftSlot={loupeTopLeftSlot}
+              showPreviewSourceBadge={isDeveloperMode && devToolsState.showPreviewSourceBadge}
+              forceTrueRaw={isDeveloperMode && devToolsState.forceTrueRaw}
             />
           )}
 
@@ -7205,6 +7224,8 @@ export default function App() {
               }}
               onHoverPhotoChange={setHoveredPhotoId}
               topBarLeftSlot={loupeTopLeftSlot}
+              showPreviewSourceBadge={isDeveloperMode && devToolsState.showPreviewSourceBadge}
+              forceTrueRaw={isDeveloperMode && devToolsState.forceTrueRaw}
             />
           )}
 
@@ -7298,6 +7319,8 @@ export default function App() {
                   onTriggerQuickTagHud={handleTriggerQuickTagHud}
                   onPhotoContextMenu={openPhotoContextMenu}
                   onHoverPhotoChange={setHoveredPhotoId}
+                  showPreviewSourceBadge={isDeveloperMode && devToolsState.showPreviewSourceBadge}
+                  forceTrueRaw={isDeveloperMode && devToolsState.forceTrueRaw}
                 />
               </div>
             </div>
@@ -7619,7 +7642,25 @@ export default function App() {
         onDownloadUpdate={handleDownloadUpdate}
         onInstallUpdate={handleInstallUpdateNow}
         defaultProjectsDirFallback={defaultProjectsDirFallback}
+        isDeveloperMode={isDeveloperMode}
+        devToolsState={devToolsState}
+        onUpdateDevTools={handleUpdateDevTools}
       />
+
+      {/* Hidden Developer Mode Passcode Modal (Ctrl+Shift+D) */}
+      <DeveloperPasscodeModal
+        open={devPasscodeOpen}
+        onClose={() => setDevPasscodeOpen(false)}
+        onUnlocked={() => {
+          setDevPasscodeOpen(false);
+          setIsDeveloperMode(true);
+          setSettingsInitialTab('developer');
+          setSettingsOpen(true);
+        }}
+      />
+
+      {/* Floating Developer Performance & Memory HUD */}
+      <DevPerformanceHud visible={isDeveloperMode && devToolsState.showPerfHud} />
 
       {/* Subfolder Discovery Modal */}
       <SubfolderPickerModal

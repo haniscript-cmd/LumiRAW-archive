@@ -79,6 +79,12 @@ contextBridge.exposeInMainWorld('lumiNative', Object.freeze({
   raw: Object.freeze({
     extractThumb: (filePath) => ipcRenderer.invoke('raw:extractThumb', filePath),
     getFullResPreview: (filePath) => ipcRenderer.invoke('raw:getFullResPreview', filePath),
+    readRawForDecode: (filePath) => ipcRenderer.invoke('raw:readRawForDecode', filePath),
+  }),
+  dev: Object.freeze({
+    openDevTools: () => ipcRenderer.invoke('dev:openDevTools'),
+    openUserDataFolder: () => ipcRenderer.invoke('dev:openUserDataFolder'),
+    reloadWindow: () => ipcRenderer.invoke('dev:reloadWindow'),
   }),
   cache: Object.freeze({
     getSizeBytes: () => ipcRenderer.invoke('cache:getSizeBytes'),
