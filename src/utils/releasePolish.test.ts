@@ -13,6 +13,7 @@ import {
   readJpegDimensionsFromBytes,
 } from './releasePolish';
 import { computeFolderRangeSelection, filterPhotosByFolderIds } from './projectSources';
+import { shortenProjectPath, upsertRecentProject } from './projectFile';
 import type { Category, PhotoAsset, ProjectSource } from '../types/studio';
 
 function makePhoto(overrides: Partial<PhotoAsset> & { id: string; displayFilename: string }): PhotoAsset {
@@ -335,5 +336,25 @@ describe('releasePolish helpers', () => {
       filterPhotosByFolderIds(photos, sources, ['root1', 'root2'], true).map((p) => p.id),
       ['p1', 'p2', 'p3']
     );
+  });
+
+  it('deduplicates recent projects by normalized path and shortens paths cleanly', () => {
+    const initial = [
+      { id: 'p1', name: 'Wedding', filePath: 'D:\\Projects\\Wedding.lumiraw', lastOpenedAt: 100 },
+      { id: 'p2', name: 'Studio', filePath: 'D:\\Projects\\Studio.lumiraw', lastOpenedAt: 200 },
+    ];
+    const updated = upsertRecentProject(initial, {
+      id: 'p1-reopened',
+      name: 'Wedding Final',
+      filePath: 'd:/projects/wedding.lumiraw',
+      lastOpenedAt: 300,
+    });
+    assert.equal(updated.length, 2);
+    assert.equal(updated[0].name, 'Wedding Final');
+    assert.equal(updated[1].name, 'Studio');
+
+    assert.equal(shortenProjectPath('D:\\Work\\2026\\Wedding.lumiraw'), '…\\2026\\Wedding.lumiraw');
+    assert.equal(shortenProjectPath('/home/user/projects/Shoot.lumiraw'), '…/projects/Shoot.lumiraw');
+    assert.equal(shortenProjectPath('Shoot.lumiraw'), 'Shoot.lumiraw');
   });
 });

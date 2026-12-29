@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Aperture,
   Check,
   Copy,
   Download,
@@ -70,6 +69,7 @@ import {
   clearContactSheetFullResCache,
   getFullResCacheSize,
 } from '../utils/contactSheetRenderer';
+import { LumiLogo } from './LumiLogo';
 import { SlidingIndicator } from './SlidingIndicator';
 
 interface SettingsModalProps {
@@ -2106,8 +2106,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div data-testid="settings-panel-about" className="space-y-5">
                 <section className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-5 space-y-3">
                   <div className="flex items-center gap-3.5">
-                    <div className="w-12 h-12 rounded-xl bg-[#1B1D21] border border-neutral-700/80 flex items-center justify-center shrink-0">
-                      <Aperture className="w-6 h-6 text-[var(--st-accent)]" />
+                    <div className="w-12 h-12 rounded-xl bg-[#0F1012] flex items-center justify-center shrink-0">
+                      <LumiLogo framed className="w-12 h-12 text-[var(--st-accent)]" title="LumiRaw" />
                     </div>
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">

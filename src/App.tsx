@@ -26,6 +26,7 @@ import {
   FolderPlus,
   Grid,
   HelpCircle,
+  Home,
   Layers,
   Maximize2,
   Minimize2,
@@ -192,11 +193,18 @@ import {
   ProjectModalValues,
   renderProjectIcon,
 } from './components/ProjectModal';
+import { ProjectHomePopover } from './components/ProjectHomePopover';
 import { UnsavedChangesModal } from './components/UnsavedChangesModal';
 import { resolveComparePair } from './utils/exifAndRating';
 import {
+  loadRecentProjects,
+  normalizeRecentProjectKey,
   openProjectFromElectronDialog,
+  openProjectFromFilePath,
+  RecentProjectEntry,
   saveProjectToFile,
+  saveRecentProjects,
+  upsertRecentProject,
 } from './utils/projectFile';
 import {
   buildLumiMediaUrl,
@@ -639,6 +647,18 @@ export default function App() {
   const [activeBank, setActiveBank] = useState(0);
   const globalSearchInputRef = useRef<HTMLInputElement>(null);
   const projectTabsWheelRef = useHorizontalWheelScroll<HTMLDivElement>();
+  const [projectTabsScrollEl, setProjectTabsScrollEl] = useState<HTMLDivElement | null>(null);
+  const setProjectTabsScrollRef = useCallback(
+    (el: HTMLDivElement | null) => {
+      projectTabsWheelRef(el);
+      setProjectTabsScrollEl((prev) => (prev === el ? prev : el));
+    },
+    [projectTabsWheelRef]
+  );
+  const [isProjectTabsOverflowing, setIsProjectTabsOverflowing] = useState(false);
+  const [homeMenuOpen, setHomeMenuOpen] = useState(false);
+  const homeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [recentProjects, setRecentProjects] = useState<RecentProjectEntry[]>(loadRecentProjects);
   const secondaryToolbarWheelRef = useHorizontalWheelScroll<HTMLDivElement>();
   const ctrlTagAccumulatedRef = useRef<boolean>(false);
   const [subfolderPrompt, setSubfolderPrompt] = useState<{
@@ -1438,6 +1458,18 @@ export default function App() {
                   : p
               )
             );
+            setRecentProjects((prev) => {
+              const next = upsertRecentProject(prev, {
+                id: newId,
+                name: newName,
+                filePath: res.filePath!,
+                lastOpenedAt: res.savedAt,
+                color: newProj.color,
+                icon: newProj.icon,
+              });
+              saveRecentProjects(next);
+              return next;
+            });
           }
         });
       }
@@ -1478,6 +1510,20 @@ export default function App() {
             : p
         )
       );
+      if (res.filePath || target.projectFilePath) {
+        setRecentProjects((prev) => {
+          const next = upsertRecentProject(prev, {
+            id: target.id,
+            name: target.name,
+            filePath: (res.filePath || target.projectFilePath)!,
+            lastOpenedAt: res.savedAt,
+            color: target.color,
+            icon: target.icon,
+          });
+          saveRecentProjects(next);
+          return next;
+        });
+      }
       notifyStatus(`Saved "${target.name}" (.lumiraw).`);
       return true;
     },
@@ -1489,6 +1535,74 @@ export default function App() {
     ]
   );
 
+  const hydrateOpenedProject = useCallback(
+    (filePath: string | undefined, pf: NonNullable<Awaited<ReturnType<typeof openProjectFromElectronDialog>>['data']>) => {
+      const now = Date.now();
+      const newId = pf.project.id || `proj_${now}`;
+      const existingIdx = syncedProjects.findIndex((p) => p.id === newId);
+      const hydrated: StudioProject = {
+        id: existingIdx >= 0 ? `proj_${now}` : newId,
+        name: pf.project.name,
+        description: pf.project.description || '',
+        color: pf.project.color || '#A3E635',
+        icon: pf.project.icon || 'folder',
+        saveDir: pf.project.saveDir || '',
+        projectFilePath: filePath,
+        lastSavedAt: Date.parse(pf.savedAt) || now,
+        isDirty: false,
+        folderName: pf.project.folderName,
+        sources: pf.sources.map((s) => ({ ...s, dirHandle: null })),
+        categories: pf.categories,
+        photos: [],
+        contactSheetCrops: pf.contactSheetCrops || {},
+        slideOverrides: pf.slideOverrides || {},
+        selectedCategoryIds: [],
+        excludedCategoryIds: pf.project.excludedCategoryIds || [],
+        rejectedSubfolders: pf.project.rejectedSubfolders || [],
+        filterMode: pf.project.filterMode || 'all',
+        viewMode: 'split',
+        thumbnailSize: pf.project.thumbnailSize,
+        focusedPhotoId: null,
+        createdAt: pf.project.createdAt,
+        updatedAt: pf.project.updatedAt,
+      };
+      setProjects((prev) => [...prev, hydrated]);
+      setActiveProjectId(hydrated.id);
+      setPhotosOwnerProjectId(hydrated.id);
+      setFolderName(hydrated.folderName);
+      setDirHandle(null);
+      setProjectSources(hydrated.sources || []);
+      setRejectedSubfolders(hydrated.rejectedSubfolders || []);
+      setPendingNewSubfolders([]);
+      setSelectedFolderIds([]);
+      setFileTypeFilter({ kind: 'all' });
+      setCategories(hydrated.categories);
+      setPhotos([]);
+      setContactSheetCrops(hydrated.contactSheetCrops);
+      setSlideOverrides(hydrated.slideOverrides || {});
+      setSelectedCategoryIds([]);
+      setExcludedCategoryIds(hydrated.excludedCategoryIds);
+      setFocusedPhotoId(null);
+      setSelectedPhotoIds(new Set());
+      if (filePath) {
+        setRecentProjects((prev) => {
+          const next = upsertRecentProject(prev, {
+            id: hydrated.id,
+            name: hydrated.name,
+            filePath,
+            lastOpenedAt: now,
+            color: hydrated.color,
+            icon: hydrated.icon,
+          });
+          saveRecentProjects(next);
+          return next;
+        });
+      }
+      notifyStatus(`Opened project "${hydrated.name}".`);
+    },
+    [syncedProjects, notifyStatus]
+  );
+
   const handleOpenProjectFile = useCallback(async () => {
     const defaultDir =
       (studioSettings.defaultProjectsDir || '').trim() || defaultProjectsDirFallback || undefined;
@@ -1498,59 +1612,111 @@ export default function App() {
       if (res.error) notifyStatus(res.error);
       return;
     }
-    const pf = res.data;
-    const newId = pf.project.id || `proj_${Date.now()}`;
-    const existingIdx = syncedProjects.findIndex((p) => p.id === newId);
-    const hydrated: StudioProject = {
-      id: existingIdx >= 0 ? `proj_${Date.now()}` : newId,
-      name: pf.project.name,
-      description: pf.project.description || '',
-      color: pf.project.color || '#A3E635',
-      icon: pf.project.icon || 'folder',
-      saveDir: pf.project.saveDir || '',
-      projectFilePath: res.filePath,
-      lastSavedAt: Date.parse(pf.savedAt) || Date.now(),
-      isDirty: false,
-      folderName: pf.project.folderName,
-      sources: pf.sources.map((s) => ({ ...s, dirHandle: null })),
-      categories: pf.categories,
-      photos: [],
-      contactSheetCrops: pf.contactSheetCrops || {},
-      slideOverrides: pf.slideOverrides || {},
-      selectedCategoryIds: [],
-      excludedCategoryIds: pf.project.excludedCategoryIds || [],
-      rejectedSubfolders: pf.project.rejectedSubfolders || [],
-      filterMode: pf.project.filterMode || 'all',
-      viewMode: 'split',
-      thumbnailSize: pf.project.thumbnailSize,
-      focusedPhotoId: null,
-      createdAt: pf.project.createdAt,
-      updatedAt: pf.project.updatedAt,
-    };
-    setProjects((prev) => [...prev, hydrated]);
-    setActiveProjectId(hydrated.id);
-    setPhotosOwnerProjectId(hydrated.id);
-    setFolderName(hydrated.folderName);
-    setDirHandle(null);
-    setProjectSources(hydrated.sources || []);
-    setRejectedSubfolders(hydrated.rejectedSubfolders || []);
-    setPendingNewSubfolders([]);
-    setSelectedFolderIds([]);
-    setFileTypeFilter({ kind: 'all' });
-    setCategories(hydrated.categories);
-    setPhotos([]);
-    setContactSheetCrops(hydrated.contactSheetCrops);
-    setSlideOverrides(hydrated.slideOverrides || {});
-    setSelectedCategoryIds([]);
-    setExcludedCategoryIds(hydrated.excludedCategoryIds);
-    setFocusedPhotoId(null);
-    setSelectedPhotoIds(new Set());
-    notifyStatus(`Opened project "${hydrated.name}".`);
+    hydrateOpenedProject(res.filePath, res.data);
   }, [
-    syncedProjects,
+    hydrateOpenedProject,
     notifyStatus,
     studioSettings.defaultProjectsDir,
     defaultProjectsDirFallback,
+  ]);
+
+  const handleSelectRecentProject = useCallback(
+    async (entry: RecentProjectEntry) => {
+      const normPath = (entry.filePath || '').trim().replace(/\\/g, '/').toLowerCase();
+      const existing = syncedProjects.find((p) => {
+        const pPath = (p.projectFilePath || '').trim().replace(/\\/g, '/').toLowerCase();
+        return (normPath && pPath && normPath === pPath) || p.id === entry.id;
+      });
+      if (existing) {
+        handleSwitchProject(existing.id);
+        setRecentProjects((prev) => {
+          const next = upsertRecentProject(prev, { ...entry, lastOpenedAt: Date.now() });
+          saveRecentProjects(next);
+          return next;
+        });
+        return;
+      }
+      const res = await openProjectFromFilePath(entry.filePath);
+      if (!res.ok || !res.data) {
+        notifyStatus(res.error || `Could not open "${entry.name}".`);
+        return;
+      }
+      hydrateOpenedProject(res.filePath, res.data);
+    },
+    [syncedProjects, handleSwitchProject, hydrateOpenedProject, notifyStatus]
+  );
+
+  const handleRemoveRecentProject = useCallback((entry: RecentProjectEntry) => {
+    const key = normalizeRecentProjectKey(entry);
+    setRecentProjects((prev) => {
+      const next = prev.filter((item) => normalizeRecentProjectKey(item) !== key);
+      saveRecentProjects(next);
+      return next;
+    });
+  }, []);
+
+  // Measure whether project tabs overflow so Chrome-style '+' button pins smoothly with shadow
+  useEffect(() => {
+    if (!projectTabsScrollEl) {
+      setIsProjectTabsOverflowing(false);
+      return;
+    }
+    const update = () => {
+      setIsProjectTabsOverflowing(
+        projectTabsScrollEl.scrollWidth > projectTabsScrollEl.clientWidth + 1
+      );
+    };
+    update();
+    const ro = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(update) : null;
+    ro?.observe(projectTabsScrollEl);
+    window.addEventListener('resize', update);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener('resize', update);
+    };
+  }, [projectTabsScrollEl, syncedProjects.length, activeWorkspace]);
+
+  // Global Ctrl+N (New Project) and Ctrl+O (Open Saved .lumiraw Project)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const ctrl = e.ctrlKey || e.metaKey;
+      if (!ctrl || e.altKey || e.shiftKey) return;
+      if (isHoldingAlt || isHudFrozen) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
+        return;
+      }
+      const hasBlockingModal =
+        settingsOpen ||
+        shortcutsOpen ||
+        exeBuilderOpen ||
+        projectSourcesOpen ||
+        projectModalState.open ||
+        Boolean(subfolderPrompt);
+      if (hasBlockingModal) return;
+
+      const lower = e.key.toLowerCase();
+      if (lower === 'n') {
+        e.preventDefault();
+        handleOpenNewProjectModal();
+      } else if (lower === 'o') {
+        e.preventDefault();
+        void handleOpenProjectFile();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    isHoldingAlt,
+    isHudFrozen,
+    settingsOpen,
+    shortcutsOpen,
+    exeBuilderOpen,
+    projectSourcesOpen,
+    projectModalState.open,
+    subfolderPrompt,
+    handleOpenNewProjectModal,
+    handleOpenProjectFile,
   ]);
 
   const projectsRef = useRef(projects);
@@ -6587,11 +6753,11 @@ export default function App() {
         </div>
       </header>
 
-      {/* Multi-Project Workspace Tabs Bar (Catalog workspace only) */}
+      {/* Hybrid Multi-Project Workspace Tabs Bar: Pinned Home Hub + Scrollable Tabs + Chrome Sticky '+' */}
       {activeWorkspace === 'catalog' && (
       <div
         data-testid="project-tabs-bar"
-        className="h-9 px-2.5 bg-[#0F1012] flex items-end justify-between gap-2 shrink-0 select-none relative z-30"
+        className="h-9 px-2 bg-[#0F1012] flex items-end gap-1.5 shrink-0 select-none relative z-30"
       >
         {/* Continuous bottom hairline border sitting behind the active merged tab */}
         <div
@@ -6599,8 +6765,48 @@ export default function App() {
           className="pointer-events-none absolute inset-x-0 bottom-0 h-px border-b border-neutral-800/80 z-0"
         />
 
+        {/* Pinned Home Hub Icon (far left, never scrolls out of view) */}
+        <div className="relative z-20 flex items-center gap-1.5 h-full pb-px shrink-0">
+          <button
+            ref={homeBtnRef}
+            type="button"
+            data-testid="project-home-btn"
+            aria-label="Projects Menu"
+            aria-haspopup="menu"
+            aria-expanded={homeMenuOpen}
+            title="Projects Home (New, Open, Recent)"
+            onClick={() => setHomeMenuOpen((v) => !v)}
+            className={`w-7 h-7 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
+              homeMenuOpen
+                ? 'bg-[#1B1D21] text-[var(--st-accent)] border border-neutral-700/80'
+                : 'bg-transparent text-neutral-400 hover:text-neutral-100 hover:bg-[#1B1D21]/80 border border-transparent'
+            }`}
+          >
+            <Home className="w-3.5 h-3.5" />
+          </button>
+          <span
+            aria-hidden="true"
+            className="h-4 w-px bg-neutral-800/90 shrink-0"
+          />
+        </div>
+
+        <ProjectHomePopover
+          open={homeMenuOpen}
+          anchorRef={homeBtnRef}
+          openProjects={syncedProjects}
+          activeProjectId={activeProjectId}
+          recentProjects={recentProjects}
+          onClose={() => setHomeMenuOpen(false)}
+          onNewProject={handleOpenNewProjectModal}
+          onOpenSavedProject={() => void handleOpenProjectFile()}
+          onSelectRecentProject={(entry) => void handleSelectRecentProject(entry)}
+          onRemoveRecentProject={handleRemoveRecentProject}
+        />
+
+        {/* Scrollable Middle Project Tab Strip with Chrome-Style Sticky '+' */}
         <div
-          ref={projectTabsWheelRef}
+          ref={setProjectTabsScrollRef}
+          data-testid="project-tabs-scroll"
           className="relative z-10 flex items-end gap-1 h-full overflow-x-auto min-w-0 flex-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
           {syncedProjects.map((proj, idx) => {
@@ -6724,21 +6930,16 @@ export default function App() {
           <button
             type="button"
             data-testid="new-project-btn"
+            aria-label="New project"
             onClick={handleOpenNewProjectModal}
-            title="Create a new project (.lumiraw)"
-            className="h-6 mb-1.5 ml-0.5 px-2 rounded-md bg-transparent hover:bg-[#1B1D21] border border-dashed border-neutral-800 hover:border-neutral-600 text-[11px] font-medium text-neutral-400 hover:text-amber-300 flex items-center gap-1 transition-colors shrink-0 cursor-pointer"
+            title="New Project (Ctrl+N)"
+            className={`sticky right-0 z-20 w-[28px] h-[28px] mb-px rounded-t-md flex items-center justify-center shrink-0 transition-colors cursor-pointer bg-[#0F1012] text-neutral-400 hover:text-[var(--st-accent)] hover:bg-[#1B1D21] ${
+              isProjectTabsOverflowing
+                ? 'border-l border-neutral-800/80 shadow-[-10px_0_14px_-6px_rgba(0,0,0,0.75)]'
+                : 'rounded-md'
+            }`}
           >
-            <Plus className="w-3 h-3" />
-            <span>New</span>
-          </button>
-          <button
-            type="button"
-            data-testid="open-project-btn"
-            onClick={handleOpenProjectFile}
-            title="Open saved .lumiraw project file"
-            className="h-6 mb-1.5 ml-0.5 px-1.5 rounded-md bg-transparent hover:bg-[#1B1D21] border border-transparent hover:border-neutral-800 text-[11px] font-medium text-neutral-500 hover:text-neutral-200 flex items-center gap-1 transition-colors shrink-0 cursor-pointer"
-          >
-            <FolderOpen className="w-3 h-3" />
+            <Plus className="w-3.5 h-3.5" />
           </button>
         </div>
 

@@ -239,6 +239,32 @@ export async function saveProjectToFile(
   }
 }
 
+export async function openProjectFromFilePath(filePath: string): Promise<{
+  ok: boolean;
+  filePath?: string;
+  data?: LumiRawProjectFile;
+  error?: string;
+}> {
+  const cleanPath = (filePath || '').trim();
+  if (!cleanPath) return { ok: false, error: 'Project file path is empty.' };
+  const native = getLumiNative();
+  if (!native) return { ok: false, error: 'Opening .lumiraw files directly requires the desktop app.' };
+  try {
+    const buf = await native.fs.readFile(cleanPath);
+    const text = new TextDecoder('utf-8').decode(buf);
+    const parsed = parseLumiRawProject(JSON.parse(text));
+    if (!parsed) {
+      return { ok: false, error: 'Selected file is not a valid .lumiraw project.' };
+    }
+    return { ok: true, filePath: cleanPath, data: parsed };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not open project file.',
+    };
+  }
+}
+
 export async function openProjectFromElectronDialog(defaultDir?: string): Promise<{
   ok: boolean;
   filePath?: string;
@@ -251,17 +277,82 @@ export async function openProjectFromElectronDialog(defaultDir?: string): Promis
   try {
     const picked = await native.fs.openProjectDialog(defaultDir);
     if (!picked) return { ok: false, cancelled: true };
-    const buf = await native.fs.readFile(picked);
-    const text = new TextDecoder('utf-8').decode(buf);
-    const parsed = parseLumiRawProject(JSON.parse(text));
-    if (!parsed) {
-      return { ok: false, error: 'Selected file is not a valid .lumiraw project.' };
-    }
-    return { ok: true, filePath: picked, data: parsed };
+    return await openProjectFromFilePath(picked);
   } catch (err) {
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Could not open project file.',
     };
   }
+}
+
+export interface RecentProjectEntry {
+  id: string;
+  name: string;
+  filePath: string;
+  lastOpenedAt: number;
+  color?: string;
+  icon?: string;
+}
+
+const RECENT_PROJECTS_STORAGE_KEY = 'lumiraw_recent_projects_v1';
+const MAX_RECENT_PROJECTS = 12;
+
+export function normalizeRecentProjectKey(entry: Pick<RecentProjectEntry, 'id' | 'filePath'>): string {
+  const fp = (entry.filePath || '').trim().replace(/\\/g, '/').toLowerCase();
+  if (fp) return `path:${fp}`;
+  return `id:${entry.id}`;
+}
+
+export function loadRecentProjects(): RecentProjectEntry[] {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return [];
+    const raw = window.localStorage.getItem(RECENT_PROJECTS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is RecentProjectEntry =>
+          Boolean(item && typeof item === 'object' && typeof item.name === 'string' && typeof item.filePath === 'string')
+      )
+      .sort((a, b) => (b.lastOpenedAt || 0) - (a.lastOpenedAt || 0))
+      .slice(0, MAX_RECENT_PROJECTS);
+  } catch {
+    return [];
+  }
+}
+
+export function saveRecentProjects(entries: RecentProjectEntry[]): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return;
+    window.localStorage.setItem(
+      RECENT_PROJECTS_STORAGE_KEY,
+      JSON.stringify(entries.slice(0, MAX_RECENT_PROJECTS))
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function upsertRecentProject(
+  current: RecentProjectEntry[],
+  next: RecentProjectEntry
+): RecentProjectEntry[] {
+  const cleanPath = (next.filePath || '').trim();
+  if (!cleanPath || !next.name.trim()) return current;
+  const targetKey = normalizeRecentProjectKey(next);
+  const filtered = current.filter((item) => normalizeRecentProjectKey(item) !== targetKey);
+  return [{ ...next, name: next.name.trim(), filePath: cleanPath }, ...filtered]
+    .sort((a, b) => (b.lastOpenedAt || 0) - (a.lastOpenedAt || 0))
+    .slice(0, MAX_RECENT_PROJECTS);
+}
+
+export function shortenProjectPath(filePath: string): string {
+  const clean = (filePath || '').trim();
+  if (!clean) return '';
+  const parts = clean.split(/[\\/]+/).filter(Boolean);
+  if (parts.length <= 2) return clean;
+  const sep = clean.includes('\\') && !clean.includes('/') ? '\\' : '/';
+  return `…${sep}${parts.slice(-2).join(sep)}`;
 }
