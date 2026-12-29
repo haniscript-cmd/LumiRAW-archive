@@ -129,9 +129,26 @@ interface CategorySidebarProps {
   onDropPhotosToFolder?: (photoIds: string[], targetSourceId: string, mode: 'move' | 'copy') => void;
   onAddFolderSource?: () => void;
   onAddFilesSource?: () => void;
+  onCreateVirtualFolder?: (name: string, parentSourceId?: string) => void;
+  onRenameVirtualFolder?: (sourceId: string, newName: string) => void;
+  renamingFolderId?: string | null;
+  onClearRenamingFolder?: () => void;
+  creatingNestedUnderId?: string | null;
+  onClearCreatingNested?: () => void;
   onResyncAllSources?: () => void;
   onRelocateSource?: (sourceId: string) => void;
   onFolderContextMenu?: (e: React.MouseEvent, source: ProjectSource, selectedSources?: ProjectSource[]) => void;
+  onFolderAreaContextMenu?: (e: React.MouseEvent) => void;
+  onMoveFolder?: (draggedId: string, targetParentId: string | null) => void;
+  onRenameFolder?: (sourceId: string, newName: string) => void;
+  onRequestRenameFolder?: (sourceId: string) => void;
+  selectedPhotoIds?: Set<string> | string[];
+  onSelectPhotoFromTree?: (
+    photoId: string,
+    modifiers: { ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }
+  ) => void;
+  onPhotoContextMenu?: (e: React.MouseEvent, photo: PhotoAsset) => void;
+  removableSourceIds?: Set<string>;
   activeTopTab?: 'catalog' | 'folders';
   onChangeTopTab?: (tab: 'catalog' | 'folders') => void;
 }
@@ -200,9 +217,23 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
   onDropPhotosToFolder,
   onAddFolderSource,
   onAddFilesSource,
+  onCreateVirtualFolder,
+  onRenameVirtualFolder,
+  renamingFolderId,
+  onClearRenamingFolder,
+  creatingNestedUnderId,
+  onClearCreatingNested,
   onResyncAllSources,
   onRelocateSource,
   onFolderContextMenu,
+  onFolderAreaContextMenu,
+  onMoveFolder,
+  onRenameFolder,
+  onRequestRenameFolder,
+  selectedPhotoIds,
+  onSelectPhotoFromTree,
+  onPhotoContextMenu,
+  removableSourceIds,
   activeTopTab: controlledTopTab,
   onChangeTopTab,
 }) => {
@@ -513,11 +544,6 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
             }`}
           >
             <span className="truncate">Folders</span>
-            {sources.length > 0 && (
-              <span className="font-mono text-[9.5px] text-neutral-500 tabular-nums shrink-0">
-                {sources.length}
-              </span>
-            )}
           </button>
         </div>
         <button
@@ -532,45 +558,49 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
       </div>
 
       {activeTopTab === 'folders' ? (
-        <>
-          <div
-            data-testid="folders-top-slot"
-            style={{ height: `${Math.max(180, Math.min(quickViewsHeight + 90, 340))}px` }}
-            className="flex flex-col shrink-0 min-h-[160px] overflow-hidden"
-          >
-            <FolderTreePanel
-              sources={sources}
-              photos={photos}
-              selectedFolderId={selectedFolderId}
-              selectedFolderIds={selectedFolderIds}
-              onSelectFolder={(id) => onSelectFolder?.(id)}
-              onSelectFolders={onSelectFolders}
-              onCopyFolders={onCopyFolders}
-              includeSubfolders={includeSubfolders}
-              onToggleIncludeSubfolders={() => onToggleIncludeSubfolders?.()}
-              offlineSourceIds={offlineSourceIds}
-              unseenSourceIds={unseenSourceIds}
-              pendingNewSubfolders={pendingNewSubfolders}
-              onAcceptAllNewSubfolders={onAcceptAllNewSubfolders}
-              onChooseNewSubfolders={onChooseNewSubfolders}
-              onIgnoreNewSubfolders={onIgnoreNewSubfolders}
-              onCreateTagsFromFolders={onCreateTagsFromFolders}
-              onDropPhotosToFolder={onDropPhotosToFolder}
-              onAddFolderSource={onAddFolderSource}
-              onAddFilesSource={onAddFilesSource}
-              onResyncAllSources={onResyncAllSources}
-              onRelocateSource={onRelocateSource}
-              onFolderContextMenu={onFolderContextMenu}
-            />
-          </div>
-          <ResizeHandle
-            direction="vertical"
-            testId="resize-quickviews-divider"
-            ariaLabel="Resize Folders panel height"
-            onDragDelta={onResizeQuickViews}
-            onReset={onResetQuickViewsHeight}
+        <div
+          data-testid="folders-top-slot"
+          className="flex flex-col flex-1 min-h-0 overflow-hidden"
+        >
+          <FolderTreePanel
+            sources={sources}
+            photos={photos}
+            selectedFolderId={selectedFolderId}
+            selectedFolderIds={selectedFolderIds}
+            selectedPhotoIds={selectedPhotoIds}
+            onSelectFolder={(id) => onSelectFolder?.(id)}
+            onSelectFolders={onSelectFolders}
+            onSelectPhotoFromTree={onSelectPhotoFromTree}
+            onPhotoContextMenu={onPhotoContextMenu}
+            onCopyFolders={onCopyFolders}
+            includeSubfolders={includeSubfolders}
+            onToggleIncludeSubfolders={() => onToggleIncludeSubfolders?.()}
+            offlineSourceIds={offlineSourceIds}
+            unseenSourceIds={unseenSourceIds}
+            removableSourceIds={removableSourceIds}
+            pendingNewSubfolders={pendingNewSubfolders}
+            onAcceptAllNewSubfolders={onAcceptAllNewSubfolders}
+            onChooseNewSubfolders={onChooseNewSubfolders}
+            onIgnoreNewSubfolders={onIgnoreNewSubfolders}
+            onCreateTagsFromFolders={onCreateTagsFromFolders}
+            onDropPhotosToFolder={onDropPhotosToFolder}
+            onMoveFolder={onMoveFolder}
+            onAddFolderSource={onAddFolderSource}
+            onAddFilesSource={onAddFilesSource}
+            onCreateVirtualFolder={onCreateVirtualFolder}
+            onRenameVirtualFolder={onRenameVirtualFolder}
+            onRenameFolder={onRenameFolder}
+            renamingFolderId={renamingFolderId}
+            onRequestRenameFolder={onRequestRenameFolder}
+            onClearRenamingFolder={onClearRenamingFolder}
+            creatingNestedUnderId={creatingNestedUnderId}
+            onClearCreatingNested={onClearCreatingNested}
+            onResyncAllSources={onResyncAllSources}
+            onRelocateSource={onRelocateSource}
+            onFolderContextMenu={onFolderContextMenu}
+            onFolderAreaContextMenu={onFolderAreaContextMenu}
           />
-        </>
+        </div>
       ) : (
         <>
       {/* Resizable & Scrollable Quick Views Section (System Filters + Smart-Ranked Tags) */}
@@ -1116,6 +1146,9 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
         </>
       )}
 
+      {/* People & Tags Section — Exclusive to Catalog mode */}
+      {activeTopTab !== 'folders' && (
+      <>
       {/* People & Tags Header + Icon-Only Sort Controls + Copy Tags */}
       <div className="px-3.5 pt-2.5 pb-1.5 flex items-center justify-between gap-1.5 shrink-0 relative">
         <div className="flex items-center gap-1.5 min-w-0">
@@ -1697,12 +1730,16 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
           })
         )}
       </div>
+      </>
+      )}
       {/* Fixed h-8 footer aligned flush with center workspace bottom EXIF status bar */}
       <div
         data-testid="sidebar-tags-hint"
         className="h-8 px-3.5 border-t border-neutral-800/80 bg-[#0F1012] flex items-center text-[10.5px] text-neutral-500 tabular-nums shrink-0 truncate"
       >
-        {categories.length} {categories.length === 1 ? 'tag' : 'tags'} • Alt+Ctrl to add
+        {activeTopTab === 'folders'
+          ? `${sources.length} ${sources.length === 1 ? 'folder' : 'folders'} • ${photos.length} ${photos.length === 1 ? 'photo' : 'photos'}`
+          : `${categories.length} ${categories.length === 1 ? 'tag' : 'tags'} • Alt+Ctrl to add`}
       </div>
     </aside>
   );

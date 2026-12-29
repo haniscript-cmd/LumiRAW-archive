@@ -60,10 +60,23 @@ contextBridge.exposeInMainWorld('lumiNative', Object.freeze({
     copyFile: (srcPath, destPath) => ipcRenderer.invoke('fs:copyFile', srcPath, destPath),
     moveFile: (srcPath, destPath) => ipcRenderer.invoke('fs:moveFile', srcPath, destPath),
     deleteFile: (filePath) => ipcRenderer.invoke('fs:deleteFile', filePath),
+    renameDirectory: (oldPath, newName) => ipcRenderer.invoke('fs:renameDirectory', oldPath, newName),
+    moveDirectory: (srcDirPath, targetParentDirPath) =>
+      ipcRenderer.invoke('fs:moveDirectory', srcDirPath, targetParentDirPath),
+    checkRemovableDrives: (paths) => ipcRenderer.invoke('fs:checkRemovableDrives', paths),
     saveProjectDialog: (defaultName, defaultDir) =>
       ipcRenderer.invoke('dialog:saveProject', defaultName, defaultDir),
     openProjectDialog: (defaultDir) =>
       ipcRenderer.invoke('dialog:openProject', defaultDir),
+  }),
+  cli: Object.freeze({
+    consumeInitialPaths: () => ipcRenderer.invoke('cli:consumeInitialPaths'),
+    onOpenPath: (callback) => {
+      if (typeof callback !== 'function') return () => {};
+      const listener = (_event, folderPath) => callback(String(folderPath || ''));
+      ipcRenderer.on('cli:openPath', listener);
+      return () => ipcRenderer.removeListener('cli:openPath', listener);
+    },
   }),
   drag: Object.freeze({
     startNativeDrag: (filePaths) => ipcRenderer.send('drag:startNativeDrag', filePaths),

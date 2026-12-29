@@ -4,6 +4,13 @@ import {
   StudioProject,
 } from '../types/studio';
 import { getLumiNative, resolvePhotoDiskPath } from './nativeBridge';
+import {
+  computeRelativePathFromRoot,
+  getSourceRootPath,
+  normalizeDiskPath,
+  normalizeRelativePath,
+  rehydrateProjectPaths,
+} from './pathRehydration';
 
 export const LUMIRAW_EXTENSION = '.lumiraw';
 
@@ -27,18 +34,32 @@ export function joinProjectFilePath(dir: string, projectName: string): string {
 }
 
 export function serializeLumiRawProject(project: StudioProject): LumiRawProjectFile {
+  const rawSources = project.sources || [];
   const photosMap: LumiRawProjectFile['photos'] = {};
   for (const photo of project.photos) {
-    const filePath = resolvePhotoDiskPath(photo, 'any') || undefined;
-    const nefPath = photo.nefPath || undefined;
-    const jpgPath = photo.jpgPath || undefined;
-    const editedPath = photo.editedPath || undefined;
+    const filePathRaw = resolvePhotoDiskPath(photo, 'any', rawSources) || undefined;
+    const filePath = filePathRaw ? normalizeDiskPath(filePathRaw) : undefined;
+    const nefPath = photo.nefPath ? normalizeDiskPath(photo.nefPath) : undefined;
+    const jpgPath = photo.jpgPath ? normalizeDiskPath(photo.jpgPath) : undefined;
+    const editedPath = photo.editedPath ? normalizeDiskPath(photo.editedPath) : undefined;
+    const owningSource = photo.sourceId
+      ? rawSources.find((s) => s.id === photo.sourceId)
+      : undefined;
+    const sourceRoot = owningSource ? getSourceRootPath(owningSource, rawSources) : '';
+    const relativePath =
+      normalizeRelativePath(photo.relativePath) ||
+      (sourceRoot && filePath ? computeRelativePathFromRoot(sourceRoot, filePath) : '') ||
+      undefined;
     photosMap[photo.basename] = {
       displayFilename: photo.displayFilename,
+      ...(relativePath ? { relativePath } : {}),
       ...(filePath ? { filePath } : {}),
       ...(nefPath ? { nefPath } : {}),
       ...(jpgPath ? { jpgPath } : {}),
       ...(editedPath ? { editedPath } : {}),
+      ...(photo.virtualFolderIds && photo.virtualFolderIds.length > 0
+        ? { virtualFolderIds: [...photo.virtualFolderIds] }
+        : {}),
       categoryIds: [...photo.categoryIds],
       rejected: Boolean(photo.rejected),
       rating: Number.isFinite(photo.rating) ? photo.rating : 0,
@@ -69,17 +90,24 @@ export function serializeLumiRawProject(project: StudioProject): LumiRawProjectF
         ? { rejectedSubfolders: [...project.rejectedSubfolders] }
         : {}),
     },
-    sources: (project.sources || []).map((s) => ({
-      id: s.id,
-      name: s.name,
-      kind: s.kind,
-      enabled: s.enabled,
-      photoCount: s.photoCount,
-      addedAt: s.addedAt,
-      ...(s.parentSourceId ? { parentSourceId: s.parentSourceId } : {}),
-      ...(s.relativePath ? { relativePath: s.relativePath } : {}),
-      ...(s.diskPath ? { diskPath: s.diskPath } : {}),
-    })),
+    sources: rawSources.map((s) => {
+      const normalizedRoot = getSourceRootPath(s, rawSources);
+      const diskPath = normalizedRoot ? normalizeDiskPath(normalizedRoot) : s.diskPath;
+      const rootPath = normalizedRoot ? normalizeDiskPath(normalizedRoot) : s.rootPath || s.diskPath;
+      return {
+        id: s.id,
+        name: s.name,
+        kind: s.kind,
+        enabled: s.enabled,
+        photoCount: s.photoCount,
+        addedAt: s.addedAt,
+        ...(s.parentSourceId ? { parentSourceId: s.parentSourceId } : {}),
+        ...(s.relativePath ? { relativePath: s.relativePath } : {}),
+        ...(diskPath ? { diskPath } : {}),
+        ...(rootPath ? { rootPath } : {}),
+        ...(s.isRenamed ? { isRenamed: true } : {}),
+      };
+    }),
     categories: project.categories.map((c) => ({ ...c })),
     contactSheetCrops: { ...(project.contactSheetCrops || {}) },
     ...(project.slideOverrides
@@ -135,7 +163,7 @@ export function applyLumiRawProjectToPhotos(
   photos: PhotoAsset[]
 ): PhotoAsset[] {
   const map = projectFile.photos || {};
-  return photos.map((photo) => {
+  const merged = photos.map((photo) => {
     const entry = map[photo.basename];
     if (!entry) return photo;
     return {
@@ -144,12 +172,20 @@ export function applyLumiRawProjectToPhotos(
       rejected: typeof entry.rejected === 'boolean' ? entry.rejected : photo.rejected,
       rating: typeof entry.rating === 'number' ? entry.rating : photo.rating,
       rotation: typeof entry.rotation === 'number' ? entry.rotation : photo.rotation,
+      relativePath: photo.relativePath || entry.relativePath,
       filePath: photo.filePath || entry.filePath,
       nefPath: photo.nefPath || entry.nefPath,
       jpgPath: photo.jpgPath || entry.jpgPath,
       editedPath: photo.editedPath || entry.editedPath,
+      ...(Array.isArray(entry.virtualFolderIds) && entry.virtualFolderIds.length > 0
+        ? { virtualFolderIds: Array.from(new Set([...(photo.virtualFolderIds || []), ...entry.virtualFolderIds])) }
+        : {}),
     };
   });
+  return rehydrateProjectPaths({
+    sources: (projectFile.sources || []).map((s) => ({ ...s, dirHandle: null })),
+    photos: merged,
+  }).photos;
 }
 
 export function formatLastSavedLabel(lastSavedAt?: number): string {

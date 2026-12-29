@@ -10,6 +10,7 @@ import {
   ViewMode,
 } from '../types/studio';
 import { renderStudioFrameDataUrl } from './sampleStudioGenerator';
+import { normalizeDiskPath, normalizeRelativePath, rehydrateProjectPaths } from './pathRehydration';
 
 const STORAGE_PREFIX = 'luminance_raw_session_v2_';
 const ACTIVE_SESSION_KEY = 'luminance_raw_active_meta_v2';
@@ -180,6 +181,24 @@ export function saveLightweightProjectsMetaToLocal(
         focusedPhotoId: proj.focusedPhotoId,
         createdAt: proj.createdAt,
         updatedAt: proj.updatedAt,
+        sources: Array.isArray(proj.sources)
+          ? proj.sources.map((s) => {
+              const root = normalizeDiskPath(s.rootPath || s.diskPath);
+              return {
+                id: s.id,
+                name: s.name,
+                kind: s.kind,
+                enabled: s.enabled,
+                photoCount: s.photoCount,
+                addedAt: s.addedAt,
+                lastSyncedAt: s.lastSyncedAt,
+                parentSourceId: s.parentSourceId,
+                relativePath: s.relativePath,
+                ...(root ? { diskPath: root, rootPath: root } : {}),
+                ...(s.isRenamed ? { isRenamed: true } : {}),
+              };
+            })
+          : undefined,
         photos: proj.photos.map((p) => ({
           id: p.id,
           basename: p.basename,
@@ -188,6 +207,16 @@ export function saveLightweightProjectsMetaToLocal(
           jpgFilename: p.jpgFilename,
           rawExtension: p.rawExtension,
           format: p.format,
+          ...(p.filePath ? { filePath: normalizeDiskPath(p.filePath) } : {}),
+          ...(p.nefPath ? { nefPath: normalizeDiskPath(p.nefPath) } : {}),
+          ...(p.jpgPath ? { jpgPath: normalizeDiskPath(p.jpgPath) } : {}),
+          ...(p.editedPath ? { editedPath: normalizeDiskPath(p.editedPath) } : {}),
+          ...(p.relativePath ? { relativePath: normalizeRelativePath(p.relativePath) } : {}),
+          ...(p.sourceId ? { sourceId: p.sourceId } : {}),
+          ...(p.sourceLabel ? { sourceLabel: p.sourceLabel } : {}),
+          ...(p.virtualFolderIds && p.virtualFolderIds.length > 0
+            ? { virtualFolderIds: [...p.virtualFolderIds] }
+            : {}),
           fileSize: p.fileSize,
           lastModified: p.lastModified,
           categoryIds: p.categoryIds,
@@ -291,6 +320,25 @@ function serializePhotosForStorage(photos: PhotoAsset[]) {
     jpgFilename: p.jpgFilename,
     rawExtension: p.rawExtension,
     format: p.format,
+    ...(p.filePath ? { filePath: normalizeDiskPath(p.filePath) } : {}),
+    ...(p.nefPath ? { nefPath: normalizeDiskPath(p.nefPath) } : {}),
+    ...(p.jpgPath ? { jpgPath: normalizeDiskPath(p.jpgPath) } : {}),
+    ...(p.editedPath ? { editedPath: normalizeDiskPath(p.editedPath) } : {}),
+    ...(p.relativePath ? { relativePath: normalizeRelativePath(p.relativePath) } : {}),
+    ...(p.sourceId ? { sourceId: p.sourceId } : {}),
+    ...(p.sourceLabel ? { sourceLabel: p.sourceLabel } : {}),
+    ...(p.virtualFolderIds && p.virtualFolderIds.length > 0
+      ? { virtualFolderIds: [...p.virtualFolderIds] }
+      : {}),
+    ...(typeof p.width === 'number' ? { width: p.width } : {}),
+    ...(typeof p.height === 'number' ? { height: p.height } : {}),
+    ...(typeof p.aspectRatio === 'number' ? { aspectRatio: p.aspectRatio } : {}),
+    ...(p.hasXmpSidecar ? { hasXmpSidecar: p.hasXmpSidecar } : {}),
+    ...(p.xmpFileName ? { xmpFileName: p.xmpFileName } : {}),
+    ...(typeof p.xmpModifiedAt === 'number' ? { xmpModifiedAt: p.xmpModifiedAt } : {}),
+    ...(p.editedFileName ? { editedFileName: p.editedFileName } : {}),
+    ...(p.hasRenderedEdit ? { hasRenderedEdit: p.hasRenderedEdit } : {}),
+    ...(p.isEdited ? { isEdited: p.isEdited } : {}),
     fileSize: p.fileSize,
     lastModified: p.lastModified,
     categoryIds: p.categoryIds,
@@ -450,10 +498,14 @@ export async function saveFullStudioSessionToIndexedDB(
         ...proj,
         dirHandle: proj.dirHandle || undefined,
         sources: Array.isArray(proj.sources)
-          ? proj.sources.map((s) => ({
-              ...s,
-              dirHandle: s.dirHandle || undefined,
-            }))
+          ? proj.sources.map((s) => {
+              const root = normalizeDiskPath(s.rootPath || s.diskPath);
+              return {
+                ...s,
+                ...(root ? { diskPath: root, rootPath: root } : {}),
+                dirHandle: s.dirHandle || undefined,
+              };
+            })
           : undefined,
         photos: serializePhotosForStorage(proj.photos),
       }))
@@ -593,18 +645,32 @@ export async function loadFullStudioSessionFromIndexedDB(): Promise<FullPersiste
           }
         }
 
-        const hydratedPhotos = hydratePhotosFromStorage(data.photos, blobLookup);
+        const hydratedPhotosRaw = hydratePhotosFromStorage(data.photos, blobLookup);
         const hydratedProjects: StudioProject[] | undefined = Array.isArray(data.projects)
-          ? data.projects.map((proj: any) => ({
-              ...proj,
-              sources: Array.isArray(proj.sources) ? proj.sources : undefined,
-              excludedCategoryIds: Array.isArray(proj.excludedCategoryIds)
-                ? proj.excludedCategoryIds
-                : [],
-              slideOverrides: proj.slideOverrides || {},
-              photos: hydratePhotosFromStorage(proj.photos || [], blobLookup),
-            }))
+          ? data.projects.map((proj: any) => {
+              const rehydrated = rehydrateProjectPaths({
+                sources: Array.isArray(proj.sources) ? proj.sources : undefined,
+                photos: hydratePhotosFromStorage(proj.photos || [], blobLookup),
+              });
+              return {
+                ...proj,
+                sources: rehydrated.sources.length > 0 ? rehydrated.sources : undefined,
+                excludedCategoryIds: Array.isArray(proj.excludedCategoryIds)
+                  ? proj.excludedCategoryIds
+                  : [],
+                slideOverrides: proj.slideOverrides || {},
+                photos: rehydrated.photos,
+              };
+            })
           : undefined;
+        const activeProjSources =
+          hydratedProjects?.find((p) => p.id === data.activeProjectId)?.sources ||
+          hydratedProjects?.[0]?.sources ||
+          [];
+        const hydratedPhotos = rehydrateProjectPaths({
+          sources: activeProjSources,
+          photos: hydratedPhotosRaw,
+        }).photos;
 
         resolve({
           folderName: data.folderName || 'Restored_Studio_Session',

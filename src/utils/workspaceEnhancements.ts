@@ -13,6 +13,7 @@ import {
   parseIsoValue,
   parseShutterSeconds,
 } from './exifAndRating';
+import { matchesPhotoSmartSearch, parseSmartSearchQuery } from './smartSearch';
 
 export const MIN_GRID_COLUMNS = 1;
 export const MAX_GRID_COLUMNS = 10;
@@ -472,8 +473,9 @@ export function computeGlobalSearchResults(
   filter: GlobalSearchFilter = 'all',
   limits?: { projects?: number; photos?: number; tags?: number }
 ): GlobalSearchResults {
+  const parsed = parseSmartSearchQuery(rawQuery);
   const q = rawQuery.trim().toLowerCase();
-  if (!q) {
+  if (!q || parsed.tokens.length === 0) {
     return { projects: [], photos: [], tags: [], totalCount: 0 };
   }
 
@@ -513,12 +515,11 @@ export function computeGlobalSearchResults(
           .map((id) => catNameById.get(id))
           .filter((n): n is string => Boolean(n));
 
-        const nameMatch =
-          photo.displayFilename.toLowerCase().includes(q) ||
-          photo.basename.toLowerCase().includes(q) ||
-          (photo.rawExtension && photo.rawExtension.toLowerCase().includes(q));
-        const cameraMatch = (photo.exif?.camera || '').toLowerCase().includes(q);
-        const matchedTags = tagNames.filter((t) => t.toLowerCase().includes(q));
+        const nameMatch = matchesPhotoSmartSearch(photo, parsed);
+        const cameraMatch = !parsed.isMultiToken && (photo.exif?.camera || '').toLowerCase().includes(q);
+        const matchedTags = !parsed.isMultiToken
+          ? tagNames.filter((t) => t.toLowerCase().includes(q))
+          : [];
 
         if (nameMatch || cameraMatch || matchedTags.length > 0) {
           photoHits.push({

@@ -98,6 +98,8 @@ export interface PhotoAsset {
   jpgPath?: string;
   /** Real absolute on-disk rendered edit path (populated in Electron desktop app) */
   editedPath?: string;
+  /** Path relative to owning source root folder (e.g. "Day 1/DSC_1234.NEF" or "DSC_1234.NEF") */
+  relativePath?: string;
   /** Natural image dimensions (captured from EXIF/embedded JPEG or img onLoad) */
   width?: number;
   height?: number;
@@ -124,6 +126,8 @@ export interface PhotoAsset {
   sourceId?: string;
   /** Display label of the owning input source (folder or batch name) */
   sourceLabel?: string;
+  /** IDs of virtual folders this photo is assigned to (metadata-only, zero disk I/O) */
+  virtualFolderIds?: string[];
   /** True when an accompanying Adobe Camera Raw / Lightroom .xmp sidecar was detected */
   hasXmpSidecar?: boolean;
   /** Last modified timestamp of the .xmp sidecar file */
@@ -151,7 +155,7 @@ export interface PhotoAsset {
 export interface ProjectSource {
   id: string;
   name: string;
-  kind: 'folder' | 'files' | 'sample';
+  kind: 'folder' | 'files' | 'sample' | 'virtual';
   dirHandle?: any | null;
   enabled: boolean;
   photoCount: number;
@@ -163,6 +167,10 @@ export interface ProjectSource {
   relativePath?: string;
   /** Real absolute on-disk folder path (Electron desktop app) */
   diskPath?: string;
+  /** Canonical absolute root disk path (alias persisted alongside diskPath for rehydration) */
+  rootPath?: string;
+  /** True when the user explicitly renamed this disk folder (renders label in accent color) */
+  isRenamed?: boolean;
 }
 
 export interface ContactSheetCellCrop {
@@ -385,13 +393,15 @@ export interface LumiRawProjectFile {
   sources: Array<{
     id: string;
     name: string;
-    kind: 'folder' | 'files' | 'sample';
+    kind: 'folder' | 'files' | 'sample' | 'virtual';
     enabled: boolean;
     photoCount: number;
     addedAt: number;
     parentSourceId?: string;
     relativePath?: string;
     diskPath?: string;
+    rootPath?: string;
+    isRenamed?: boolean;
   }>;
   categories: Category[];
   contactSheetCrops: Record<string, ContactSheetCellCrop>;
@@ -400,10 +410,12 @@ export interface LumiRawProjectFile {
     string,
     {
       displayFilename?: string;
+      relativePath?: string;
       filePath?: string;
       nefPath?: string;
       jpgPath?: string;
       editedPath?: string;
+      virtualFolderIds?: string[];
       categoryIds: string[];
       rejected: boolean;
       rating: number;
@@ -476,8 +488,7 @@ export type PresetThemeId =
 export type WorkspaceId =
   | 'catalog'
   | 'contact-sheet'
-  | 'raw-converter'
-  | 'file-organizer';
+  | 'export-organize';
 
 export interface CustomThemeDefinition {
   id: string;

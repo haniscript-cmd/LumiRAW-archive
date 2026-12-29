@@ -85,8 +85,8 @@ export const GlobalSearchBar: React.FC<GlobalSearchBarProps> = React.memo(
               setQuery(e.target.value);
               setOpen(true);
             }}
-            placeholder="Search photos, tags..."
-            aria-label="Global search across projects, photos, and tags"
+            placeholder="Search across all open projects..."
+            aria-label="Global search across all open projects"
             className={`w-full h-7 pl-8 ${
               query ? 'pr-6' : 'pr-2.5'
             } text-[11px] bg-[#0F1012] border border-neutral-800 focus:border-amber-500/70 rounded-md text-neutral-200 placeholder-neutral-500 focus:outline-none transition-colors`}
@@ -202,50 +202,82 @@ export const GlobalSearchBar: React.FC<GlobalSearchBarProps> = React.memo(
                 </section>
               )}
 
-              {/* 2. Photos (current & adjacent projects) */}
+              {/* 2. Photos grouped by open project */}
               {results.photos.length > 0 && (
                 <section data-testid="global-search-section-photos">
                   <div className="px-2 pb-1 flex items-center gap-1.5 text-[10px] font-mono uppercase tracking-wider text-neutral-500">
                     <ImageIcon className="w-3 h-3 text-sky-400" />
                     <span>Photos ({results.photos.length})</span>
                   </div>
-                  <div className="space-y-0.5">
-                    {results.photos.map(({ photo, projectId, projectName, isActiveProject, matchedTags }) => (
-                      <button
-                        key={`${projectId}:${photo.id}`}
-                        type="button"
-                        onClick={() => {
-                          onSelectPhoto(projectId, photo.id);
-                          setOpen(false);
-                        }}
-                        className="w-full px-2 py-1.5 rounded-lg hover:bg-neutral-800/80 flex items-center gap-2.5 text-left cursor-pointer"
-                      >
-                        <div className="w-8 h-8 rounded overflow-hidden bg-neutral-900 border border-neutral-800 shrink-0 flex items-center justify-center">
-                          {photo.thumbnailUrl ? (
-                            <img
-                              src={photo.thumbnailUrl}
-                              alt=""
-                              loading="lazy"
-                              decoding="async"
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            <span className="text-[8px] font-mono text-neutral-500">RAW</span>
-                          )}
+                  <div className="space-y-2">
+                    {Array.from(
+                      results.photos.reduce((acc, hit) => {
+                        const existing = acc.get(hit.projectId);
+                        if (existing) existing.hits.push(hit);
+                        else
+                          acc.set(hit.projectId, {
+                            projectId: hit.projectId,
+                            projectName: hit.projectName,
+                            isActiveProject: hit.isActiveProject,
+                            hits: [hit],
+                          });
+                        return acc;
+                      }, new Map<string, { projectId: string; projectName: string; isActiveProject: boolean; hits: typeof results.photos }>())
+                    ).map(([, group]) => (
+                      <div key={group.projectId} className="space-y-0.5">
+                        <div className="px-2 py-0.5 flex items-center justify-between text-[10px] font-medium text-neutral-400 border-b border-neutral-800/70">
+                          <span className="truncate flex items-center gap-1.5">
+                            <FolderOpen className="w-2.5 h-2.5 text-amber-400/80 shrink-0" />
+                            <span>{group.projectName}</span>
+                            {group.isActiveProject && (
+                              <span className="text-[9px] font-mono px-1 rounded bg-amber-500/15 text-amber-300">
+                                Active
+                              </span>
+                            )}
+                          </span>
+                          <span className="font-mono text-[9.5px] text-neutral-500 shrink-0">
+                            {group.hits.length}
+                          </span>
                         </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-mono text-neutral-100 truncate">
-                            {photo.displayFilename}
-                          </div>
-                          <div className="text-[10px] text-neutral-500 truncate">
-                            {isActiveProject ? 'Current project' : projectName}
-                            {matchedTags.length > 0 ? ` · ${matchedTags.join(', ')}` : ''}
-                          </div>
-                        </div>
-                        <span className="text-[9px] font-mono px-1 py-0.5 rounded bg-neutral-900 border border-neutral-800 text-neutral-400 shrink-0">
-                          {photo.format}
-                        </span>
-                      </button>
+                        {group.hits.map(({ photo, projectId, matchedTags }) => (
+                          <button
+                            key={`${projectId}:${photo.id}`}
+                            type="button"
+                            onClick={() => {
+                              onSelectPhoto(projectId, photo.id);
+                              setOpen(false);
+                            }}
+                            className="w-full px-2 py-1.5 rounded-lg hover:bg-neutral-800/80 flex items-center gap-2.5 text-left cursor-pointer"
+                          >
+                            <div className="w-8 h-8 rounded overflow-hidden bg-neutral-900 border border-neutral-800 shrink-0 flex items-center justify-center">
+                              {photo.thumbnailUrl ? (
+                                <img
+                                  src={photo.thumbnailUrl}
+                                  alt=""
+                                  loading="lazy"
+                                  decoding="async"
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <span className="text-[8px] font-mono text-neutral-500">RAW</span>
+                              )}
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-xs font-mono text-neutral-100 truncate">
+                                {photo.displayFilename}
+                              </div>
+                              {matchedTags.length > 0 && (
+                                <div className="text-[10px] text-neutral-500 truncate">
+                                  {matchedTags.join(', ')}
+                                </div>
+                              )}
+                            </div>
+                            <span className="text-[9px] font-mono px-1 py-0.5 rounded bg-neutral-900 border border-neutral-800 text-neutral-400 shrink-0">
+                              {photo.format}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
                     ))}
                   </div>
                 </section>

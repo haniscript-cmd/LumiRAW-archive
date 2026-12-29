@@ -496,6 +496,33 @@
   min-height: 0;
 }
 
+/* Progressive Hover / Active Tab Label Expansion ("Export" <-> "Export & Organize") */
+.st-tab-expand-label {
+  display: inline-grid;
+  grid-template-columns: 0fr;
+  opacity: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  vertical-align: bottom;
+  transition:
+    grid-template-columns var(--st-dur-med) var(--st-ease-crisp),
+    opacity var(--st-dur-med) var(--st-ease-crisp);
+}
+
+.st-tab-expand-label > span {
+  overflow: hidden;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.st-tab-expand:hover .st-tab-expand-label,
+.st-tab-expand:focus-visible .st-tab-expand-label,
+.st-tab-expand[aria-pressed="true"] .st-tab-expand-label,
+.st-tab-expand[data-drop-active="true"] .st-tab-expand-label {
+  grid-template-columns: 1fr;
+  opacity: 1;
+}
+
 /* Crisp GPU-composited modal, backdrop, menu, banner, and dropdown entrance animations */
 @keyframes stModalEnter {
   from {
@@ -604,7 +631,8 @@
   .st-chevron,
   .st-seg-btn,
   .st-slide-indicator,
-  .st-sidebar-slide {
+  .st-sidebar-slide,
+  .st-tab-expand-label {
     transition: none !important;
   }
   .st-modal-enter,

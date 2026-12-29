@@ -72,6 +72,7 @@ import {
   pickSaveFileSafe,
   tryOpenNativeFolderInExe,
 } from '../utils/folderOpener';
+import { isElectronEnvironment, tryStartElectronNativeDrag } from '../utils/nativeBridge';
 import { ContextMenuItem } from './ContextMenu';
 import { CURATED_FALLBACK_FONTS, normalizeSystemFontList } from '../utils/fontSystem';
 import { listUploadedFonts } from '../utils/fontStorage';
@@ -432,6 +433,7 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
     total: number;
     savedToDisk: boolean;
     savedPathLabel: string;
+    savedFolderPath?: string;
     done: boolean;
   } | null>(null);
 
@@ -1952,7 +1954,7 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
   };
 
   const handleOpenContactSheetOutputFolder = async () => {
-    const label = exportProgress?.savedPathLabel || activeDir?.name || 'Contact_Sheets';
+    const label = exportProgress?.savedFolderPath || exportProgress?.savedPathLabel || activeDir?.name || 'Contact_Sheets';
     const openedNative = await tryOpenNativeFolderInExe(label);
     if (!openedNative) {
       const isElectron = Boolean(typeof window !== 'undefined' && window.lumiNative?.isElectron);
@@ -3031,15 +3033,47 @@ const ContactSheetModalImpl: React.FC<ContactSheetModalProps> = ({
                   {exportProgress.savedPathLabel}
                 </div>
                 {exportProgress.done && (
-                  <button
-                    type="button"
-                    data-testid="contact-sheet-open-folder-btn"
-                    onClick={handleOpenContactSheetOutputFolder}
-                    className="w-full h-8 px-2.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-neutral-950 font-semibold text-[11px] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-                  >
-                    <FolderOpen className="w-3.5 h-3.5" />
-                    <span>Open Folder</span>
-                  </button>
+                  <div className="space-y-1.5">
+                    <button
+                      type="button"
+                      data-testid="contact-sheet-open-folder-btn"
+                      onClick={handleOpenContactSheetOutputFolder}
+                      className="w-full h-8 px-2.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-neutral-950 font-semibold text-[11px] flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      <span>Open Folder</span>
+                    </button>
+                    {exportProgress.savedToDisk && (
+                      <div
+                        data-testid="contact-sheet-draggable-output-chip"
+                        draggable={isElectronEnvironment()}
+                        title={
+                          isElectronEnvironment()
+                            ? 'Drag output folder directly into Telegram, Explorer, or another app'
+                            : 'Native drag-out is available in the desktop app'
+                        }
+                        onDragStart={(e) => {
+                          const target =
+                            exportProgress.savedFolderPath || exportProgress.savedPathLabel.replace(/\/+$/, '');
+                          if (target && tryStartElectronNativeDrag([target])) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                          }
+                        }}
+                        className="w-full h-7 px-2 rounded-md border border-dashed border-emerald-400/55 bg-emerald-500/10 hover:bg-emerald-500/20 text-[10.5px] font-medium text-emerald-100 flex items-center justify-between gap-1.5 cursor-grab active:cursor-grabbing select-none"
+                      >
+                        <span className="truncate flex items-center gap-1.5">
+                          <FolderOpen className="w-3 h-3 text-emerald-300 shrink-0" />
+                          <span className="truncate">
+                            {exportProgress.savedPathLabel.replace(/\/+$/, '') || 'Contact Sheets'}
+                          </span>
+                        </span>
+                        <span className="font-mono text-[9.5px] px-1 rounded bg-black/30 text-emerald-300 tabular-nums shrink-0">
+                          {exportProgress.completed} {exportProgress.completed === 1 ? 'file' : 'files'}
+                        </span>
+                      </div>
+                    )}
+                  </div>
                 )}
                 {nativeOpenNotice && (
                   <div className="text-[10px] leading-snug text-emerald-200/90 bg-emerald-950/50 border border-emerald-500/30 rounded-md px-2 py-1.5">

@@ -284,17 +284,35 @@ export function filterPhotosByFolderIds(
   includeSubfolders = true
 ): PhotoAsset[] {
   if (!selectedFolderIds || selectedFolderIds.length === 0) return photos;
-  const allowedIds = new Set<string>();
+  const sourceById = new Map(sources.map((s) => [s.id, s]));
+  const allowedRealIds = new Set<string>();
+  const allowedVirtualIds = new Set<string>();
+
+  const registerId = (id: string) => {
+    const src = sourceById.get(id);
+    if (src?.kind === 'virtual') {
+      allowedVirtualIds.add(id);
+    } else {
+      allowedRealIds.add(id);
+    }
+  };
+
   for (const id of selectedFolderIds) {
     if (!id) continue;
-    allowedIds.add(id);
+    registerId(id);
     if (includeSubfolders) {
       const descendants = getDescendantSourceIds(sources, id);
-      for (const descId of descendants) allowedIds.add(descId);
+      for (const descId of descendants) registerId(descId);
     }
   }
-  if (allowedIds.size === 0) return photos;
-  return photos.filter((p) => Boolean(p.sourceId && allowedIds.has(p.sourceId)));
+  if (allowedRealIds.size === 0 && allowedVirtualIds.size === 0) return photos;
+  return photos.filter((p) => {
+    if (p.sourceId && allowedRealIds.has(p.sourceId)) return true;
+    if (allowedVirtualIds.size > 0 && p.virtualFolderIds?.some((vid) => allowedVirtualIds.has(vid))) {
+      return true;
+    }
+    return false;
+  });
 }
 
 /**
@@ -319,23 +337,45 @@ export function computeFolderTreeCounts(
   sources: ProjectSource[],
   photos: PhotoAsset[]
 ): { direct: Record<string, number>; total: Record<string, number> } {
+  const virtualIdSet = new Set(sources.filter((s) => s.kind === 'virtual').map((s) => s.id));
   const direct: Record<string, number> = {};
   for (const s of sources) direct[s.id] = 0;
 
   for (const p of photos) {
-    if (p.sourceId) {
+    if (p.sourceId && !virtualIdSet.has(p.sourceId)) {
       direct[p.sourceId] = (direct[p.sourceId] || 0) + 1;
+    }
+    if (p.virtualFolderIds && p.virtualFolderIds.length > 0) {
+      for (const vid of p.virtualFolderIds) {
+        if (virtualIdSet.has(vid)) {
+          direct[vid] = (direct[vid] || 0) + 1;
+        }
+      }
     }
   }
 
   const total: Record<string, number> = {};
   for (const s of sources) {
-    let sum = direct[s.id] || 0;
     const descendants = getDescendantSourceIds(sources, s.id);
-    for (const descId of descendants) {
-      sum += direct[descId] || 0;
+    if (descendants.size === 0) {
+      total[s.id] = direct[s.id] || 0;
+      continue;
     }
-    total[s.id] = sum;
+    if (s.kind === 'virtual') {
+      // Deduplicate photos that belong to both parent and child virtual folders
+      const matchSet = new Set<string>([s.id, ...descendants]);
+      let uniqueCount = 0;
+      for (const p of photos) {
+        if (p.virtualFolderIds?.some((vid) => matchSet.has(vid))) uniqueCount++;
+      }
+      total[s.id] = uniqueCount;
+    } else {
+      let sum = direct[s.id] || 0;
+      for (const descId of descendants) {
+        sum += direct[descId] || 0;
+      }
+      total[s.id] = sum;
+    }
   }
 
   return { direct, total };
@@ -470,10 +510,18 @@ export function syncSourcePhotoCounts(
   sources: ProjectSource[],
   photos: PhotoAsset[]
 ): ProjectSource[] {
+  const virtualIdSet = new Set(sources.filter((s) => s.kind === 'virtual').map((s) => s.id));
   const counts = new Map<string, number>();
   for (const p of photos) {
-    if (p.sourceId) {
+    if (p.sourceId && !virtualIdSet.has(p.sourceId)) {
       counts.set(p.sourceId, (counts.get(p.sourceId) || 0) + 1);
+    }
+    if (p.virtualFolderIds && p.virtualFolderIds.length > 0) {
+      for (const vid of p.virtualFolderIds) {
+        if (virtualIdSet.has(vid)) {
+          counts.set(vid, (counts.get(vid) || 0) + 1);
+        }
+      }
     }
   }
   let changed = false;
@@ -661,9 +709,22 @@ export function removeProjectSource(
   photos: PhotoAsset[],
   sourceId: string
 ): { nextSources: ProjectSource[]; nextPhotos: PhotoAsset[]; removedCount: number; removedSourceIds: string[] } {
+  const target = sources.find((s) => s.id === sourceId);
   const descendants = getDescendantSourceIds(sources, sourceId);
   descendants.add(sourceId);
   const nextSources = sources.filter((s) => !descendants.has(s.id));
+
+  // Virtual folder deletion is ALWAYS non-destructive: keep photos intact, strip only virtual grouping IDs.
+  if (target?.kind === 'virtual') {
+    const nextPhotos = removeVirtualFolderIdsFromPhotos(photos, descendants);
+    return {
+      nextSources,
+      nextPhotos,
+      removedCount: 0,
+      removedSourceIds: Array.from(descendants),
+    };
+  }
+
   const nextPhotos = photos.filter((p) => !p.sourceId || !descendants.has(p.sourceId));
   return {
     nextSources,
@@ -671,6 +732,368 @@ export function removeProjectSource(
     removedCount: photos.length - nextPhotos.length,
     removedSourceIds: Array.from(descendants),
   };
+}
+
+/**
+ * Creates a new virtual folder source (metadata-only, nothing created on disk).
+ */
+export function createVirtualFolder(
+  name: string,
+  parentSourceId?: string,
+  sources: ProjectSource[] = []
+): ProjectSource {
+  const trimmed = name.trim() || 'New Virtual Folder';
+  const parent = parentSourceId ? sources.find((s) => s.id === parentSourceId && s.kind === 'virtual') : undefined;
+  const parentPath = parent ? getVirtualFolderPath(parent, sources) : '';
+  const relativePath = parentPath ? `${parentPath}/${trimmed}` : trimmed;
+  return createProjectSource({
+    id: `vdir_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    name: trimmed,
+    kind: 'virtual',
+    dirHandle: null,
+    photoCount: 0,
+    ...(parent ? { parentSourceId: parent.id } : {}),
+    relativePath,
+  });
+}
+
+/**
+ * Builds the full nested virtual folder path (e.g. "Client Selects/Hero Shots") by walking parentSourceId.
+ */
+export function getVirtualFolderPath(
+  source: ProjectSource,
+  allSources: ProjectSource[]
+): string {
+  if (source.kind !== 'virtual') return '';
+  const byId = new Map(allSources.map((s) => [s.id, s]));
+  const segments: string[] = [];
+  let curr: ProjectSource | undefined = source;
+  const visited = new Set<string>();
+  while (curr && curr.kind === 'virtual' && !visited.has(curr.id)) {
+    visited.add(curr.id);
+    const cleanName = (curr.name || '').trim();
+    if (cleanName) segments.unshift(cleanName);
+    curr = curr.parentSourceId ? byId.get(curr.parentSourceId) : undefined;
+  }
+  return segments.join('/');
+}
+
+/**
+ * Assigns photos to a virtual folder purely in project metadata without altering filePath or sourceId.
+ */
+export function assignPhotosToVirtualFolder(
+  photos: PhotoAsset[],
+  photoIds: readonly string[],
+  virtualFolderId: string
+): { nextPhotos: PhotoAsset[]; addedCount: number } {
+  const idSet = new Set(photoIds);
+  if (idSet.size === 0 || !virtualFolderId) return { nextPhotos: photos, addedCount: 0 };
+  let addedCount = 0;
+  const nextPhotos = photos.map((p) => {
+    if (!idSet.has(p.id)) return p;
+    const existing = p.virtualFolderIds || [];
+    if (existing.includes(virtualFolderId)) return p;
+    addedCount++;
+    return {
+      ...p,
+      virtualFolderIds: [...existing, virtualFolderId],
+    };
+  });
+  return { nextPhotos: addedCount > 0 ? nextPhotos : photos, addedCount };
+}
+
+/**
+ * Strips one or more virtual folder IDs from photos without removing or modifying disk paths.
+ */
+export function removeVirtualFolderIdsFromPhotos(
+  photos: PhotoAsset[],
+  removedIds: ReadonlySet<string>
+): PhotoAsset[] {
+  if (removedIds.size === 0) return photos;
+  let changed = false;
+  const nextPhotos = photos.map((p) => {
+    if (!p.virtualFolderIds || p.virtualFolderIds.length === 0) return p;
+    const filtered = p.virtualFolderIds.filter((vid) => !removedIds.has(vid));
+    if (filtered.length === p.virtualFolderIds.length) return p;
+    changed = true;
+    return {
+      ...p,
+      virtualFolderIds: filtered.length > 0 ? filtered : undefined,
+    };
+  });
+  return changed ? nextPhotos : photos;
+}
+
+export type FolderMoveCheckResult =
+  | { allowed: true }
+  | { allowed: false; reason: 'self' | 'same-parent' | 'cycle' | 'incompatible' | 'missing' };
+
+/**
+ * Validates whether `draggedId` can be nested inside `targetId` (or promoted to root when `targetId === null`).
+ * Prevents self-drops, no-op drops onto current parent, ancestor-into-descendant cycles,
+ * and accidental mixing of real Disk Folders with Virtual Folders.
+ */
+export function canMoveFolderIntoTarget(
+  sources: ProjectSource[],
+  draggedId: string,
+  targetId: string | null
+): FolderMoveCheckResult {
+  const dragged = sources.find((s) => s.id === draggedId);
+  if (!dragged) return { allowed: false, reason: 'missing' };
+
+  if (targetId === null) {
+    if (!dragged.parentSourceId) return { allowed: false, reason: 'same-parent' };
+    return { allowed: true };
+  }
+
+  if (draggedId === targetId) return { allowed: false, reason: 'self' };
+  const target = sources.find((s) => s.id === targetId);
+  if (!target) return { allowed: false, reason: 'missing' };
+
+  // Strict type guard: virtual <-> virtual, disk <-> disk
+  const draggedIsVirtual = dragged.kind === 'virtual';
+  const targetIsVirtual = target.kind === 'virtual';
+  if (draggedIsVirtual !== targetIsVirtual) {
+    return { allowed: false, reason: 'incompatible' };
+  }
+  if (!draggedIsVirtual && target.kind !== 'folder') {
+    return { allowed: false, reason: 'incompatible' };
+  }
+
+  if (dragged.parentSourceId === targetId) {
+    return { allowed: false, reason: 'same-parent' };
+  }
+
+  const descendants = getDescendantSourceIds(sources, draggedId);
+  if (descendants.has(targetId)) {
+    return { allowed: false, reason: 'cycle' };
+  }
+
+  return { allowed: true };
+}
+
+function replacePathPrefix(fullPath: string | undefined, oldPrefix: string, newPrefix: string): string | undefined {
+  if (!fullPath || !oldPrefix || !newPrefix) return fullPath;
+  const oldNorm = oldPrefix.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
+  const fullNorm = fullPath.replace(/\\/g, '/');
+  const fullCmp = fullNorm.toLowerCase();
+  if (fullCmp === oldNorm) return newPrefix;
+  if (fullCmp.startsWith(oldNorm + '/')) {
+    const sep = newPrefix.includes('\\') && !newPrefix.includes('/') ? '\\' : '/';
+    const tail = fullNorm.slice(oldNorm.length + 1).replace(/\//g, sep);
+    return `${newPrefix.replace(/[\\/]+$/, '')}${sep}${tail}`;
+  }
+  return fullPath;
+}
+
+/**
+ * Re-parents a virtual folder (to another virtual folder or to root when `newParentId === null`)
+ * and updates `relativePath` for itself and all descendants with zero disk I/O.
+ */
+export function moveVirtualFolderInTree(
+  sources: ProjectSource[],
+  draggedId: string,
+  newParentId: string | null
+): ProjectSource[] {
+  const check = canMoveFolderIntoTarget(sources, draggedId, newParentId);
+  if (!check.allowed) return sources;
+
+  const updatedParent = sources.map((s) =>
+    s.id === draggedId
+      ? {
+          ...s,
+          ...(newParentId ? { parentSourceId: newParentId } : { parentSourceId: undefined }),
+        }
+      : s
+  );
+
+  const affected = getDescendantSourceIds(updatedParent, draggedId);
+  affected.add(draggedId);
+
+  return updatedParent.map((s) => {
+    if (!affected.has(s.id)) return s;
+    return {
+      ...s,
+      relativePath: getVirtualFolderPath(s, updatedParent),
+    };
+  });
+}
+
+/**
+ * Synchronously updates `parentSourceId`, `diskPath`, `rootPath`, `relativePath`,
+ * and photo paths (`filePath`, `nefPath`, `jpgPath`, `editedPath`) after a Disk Folder
+ * has been moved on disk into `newRootDiskPath`.
+ */
+export function applyDiskFolderMoveUpdates(
+  sources: ProjectSource[],
+  photos: PhotoAsset[],
+  draggedId: string,
+  newParentId: string | null,
+  newDiskPath: string
+): { nextSources: ProjectSource[]; nextPhotos: PhotoAsset[] } {
+  const dragged = sources.find((s) => s.id === draggedId);
+  if (!dragged) return { nextSources: sources, nextPhotos: photos };
+
+  const oldDiskPath = resolveSourceDiskPath(dragged, sources);
+  const cleanNewDisk = newDiskPath.trim().replace(/[\\/]+$/, '');
+  const descendants = getDescendantSourceIds(sources, draggedId);
+  const affectedIds = new Set<string>([draggedId, ...descendants]);
+
+  const targetParent = newParentId ? sources.find((s) => s.id === newParentId) : undefined;
+  const nextRootRel = targetParent
+    ? [targetParent.relativePath, dragged.name].filter(Boolean).join('/')
+    : undefined;
+
+  const nextSources = sources.map((s) => {
+    if (!affectedIds.has(s.id)) return s;
+    const rebasedDisk = oldDiskPath
+      ? replacePathPrefix(resolveSourceDiskPath(s, sources), oldDiskPath, cleanNewDisk)
+      : s.id === draggedId
+      ? cleanNewDisk
+      : s.diskPath;
+
+    if (s.id === draggedId) {
+      return {
+        ...s,
+        parentSourceId: newParentId || undefined,
+        diskPath: rebasedDisk || cleanNewDisk,
+        rootPath: rebasedDisk || cleanNewDisk,
+        relativePath: nextRootRel,
+      };
+    }
+
+    const childRel =
+      targetParent && targetParent.diskPath && rebasedDisk
+        ? rebasedDisk
+            .replace(/\\/g, '/')
+            .slice(targetParent.diskPath.replace(/\\/g, '/').replace(/\/+$/, '').length + 1)
+        : s.relativePath;
+
+    return {
+      ...s,
+      diskPath: rebasedDisk || s.diskPath,
+      rootPath: rebasedDisk || s.rootPath,
+      relativePath: childRel || s.relativePath,
+    };
+  });
+
+  const nextPhotos = oldDiskPath
+    ? photos.map((p) => {
+        if (!p.sourceId || !affectedIds.has(p.sourceId)) return p;
+        return {
+          ...p,
+          filePath: replacePathPrefix(p.filePath, oldDiskPath, cleanNewDisk),
+          nefPath: replacePathPrefix(p.nefPath, oldDiskPath, cleanNewDisk),
+          jpgPath: replacePathPrefix(p.jpgPath, oldDiskPath, cleanNewDisk),
+          editedPath: replacePathPrefix(p.editedPath, oldDiskPath, cleanNewDisk),
+        };
+      })
+    : photos;
+
+  return { nextSources, nextPhotos };
+}
+
+/**
+ * Updates folder name, marks `isRenamed: true`, and rebases `diskPath`/`rootPath`/`relativePath`/photo paths
+ * after a Disk Folder rename on disk.
+ */
+export function applyDiskFolderRenameUpdates(
+  sources: ProjectSource[],
+  photos: PhotoAsset[],
+  sourceId: string,
+  newName: string,
+  newDiskPath?: string
+): { nextSources: ProjectSource[]; nextPhotos: PhotoAsset[] } {
+  const trimmed = newName.trim();
+  if (!trimmed) return { nextSources: sources, nextPhotos: photos };
+  const target = sources.find((s) => s.id === sourceId);
+  if (!target) return { nextSources: sources, nextPhotos: photos };
+
+  // Virtual folder rename (metadata only)
+  if (target.kind === 'virtual') {
+    const renamed = sources.map((s) => (s.id === sourceId ? { ...s, name: trimmed } : s));
+    const affected = getDescendantSourceIds(renamed, sourceId);
+    affected.add(sourceId);
+    const nextSources = renamed.map((s) =>
+      affected.has(s.id) ? { ...s, relativePath: getVirtualFolderPath(s, renamed) } : s
+    );
+    return { nextSources, nextPhotos: photos };
+  }
+
+  const oldDiskPath = resolveSourceDiskPath(target, sources);
+  const cleanNewDisk = (newDiskPath || '').trim().replace(/[\\/]+$/, '');
+  const hasRebase = Boolean(oldDiskPath && cleanNewDisk && oldDiskPath.toLowerCase() !== cleanNewDisk.toLowerCase());
+  const descendants = getDescendantSourceIds(sources, sourceId);
+  const affectedIds = new Set<string>([sourceId, ...descendants]);
+
+  const parentRelParts = (target.relativePath || '').replace(/\\/g, '/').split('/').filter(Boolean);
+  const updatedTargetRel =
+    parentRelParts.length > 0 ? [...parentRelParts.slice(0, -1), trimmed].join('/') : target.relativePath;
+
+  const nextSources = sources.map((s) => {
+    if (!affectedIds.has(s.id)) return s;
+    const rebasedDisk = hasRebase
+      ? replacePathPrefix(resolveSourceDiskPath(s, sources), oldDiskPath, cleanNewDisk)
+      : s.diskPath;
+    if (s.id === sourceId) {
+      return {
+        ...s,
+        name: trimmed,
+        isRenamed: true,
+        ...(rebasedDisk ? { diskPath: rebasedDisk, rootPath: rebasedDisk } : {}),
+        ...(updatedTargetRel ? { relativePath: updatedTargetRel } : {}),
+      };
+    }
+    return {
+      ...s,
+      ...(rebasedDisk ? { diskPath: rebasedDisk, rootPath: rebasedDisk } : {}),
+    };
+  });
+
+  const nextPhotos = photos.map((p) => {
+    if (!p.sourceId || !affectedIds.has(p.sourceId)) return p;
+    const updatedPaths = hasRebase
+      ? {
+          filePath: replacePathPrefix(p.filePath, oldDiskPath, cleanNewDisk),
+          nefPath: replacePathPrefix(p.nefPath, oldDiskPath, cleanNewDisk),
+          jpgPath: replacePathPrefix(p.jpgPath, oldDiskPath, cleanNewDisk),
+          editedPath: replacePathPrefix(p.editedPath, oldDiskPath, cleanNewDisk),
+        }
+      : {};
+    return {
+      ...p,
+      ...updatedPaths,
+      ...(p.sourceId === sourceId ? { sourceLabel: trimmed } : {}),
+    };
+  });
+
+  return { nextSources, nextPhotos };
+}
+
+/**
+ * Returns ONLY the photos belonging directly to `source` (not recursive descendants).
+ */
+export function getDirectPhotosInFolder(
+  photos: PhotoAsset[],
+  source: ProjectSource
+): PhotoAsset[] {
+  if (source.kind === 'virtual') {
+    return photos.filter((p) => p.virtualFolderIds?.includes(source.id));
+  }
+  return photos.filter((p) => p.sourceId === source.id);
+}
+
+/**
+ * Produces a short, readable muted path subtitle for a root source folder (e.g. "D:/Shoots/Wedding").
+ */
+export function getFolderShortSubtitle(source: ProjectSource, allSources: ProjectSource[]): string {
+  if (source.kind === 'virtual') return '';
+  const disk = resolveSourceDiskPath(source, allSources);
+  if (!disk) return '';
+  const norm = disk.replace(/\\/g, '/').replace(/\/+$/, '');
+  const parts = norm.split('/').filter(Boolean);
+  if (parts.length <= 3) return norm;
+  return `${parts[0]}/…/${parts.slice(-2).join('/')}`;
 }
 
 /**
@@ -749,25 +1172,54 @@ export function reconcileResyncedSourcePhotos(
   nextPhotos: PhotoAsset[];
   newlyAdded: PhotoAsset[];
   preservedCount: number;
+  reboundPathCount: number;
 } {
-  const existingByKey = new Map<string, PhotoAsset>();
+  const normRel = (p?: string) => (p || '').trim().replace(/\\/g, '/').toLowerCase();
+  const existingByRel = new Map<string, PhotoAsset>();
+  const existingByName = new Map<string, PhotoAsset>();
   const existingIds = new Set(existingPhotos.map((p) => p.id));
   for (const p of existingPhotos) {
     if (p.sourceId === sourceId) {
-      existingByKey.set(p.displayFilename.toLowerCase(), p);
+      const relKey = normRel(p.relativePath);
+      if (relKey) existingByRel.set(relKey, p);
+      existingByName.set(p.displayFilename.toLowerCase(), p);
     }
   }
 
   const newlyAdded: PhotoAsset[] = [];
   const fileUpdates = new Map<string, Partial<PhotoAsset>>();
   let preservedCount = 0;
+  let reboundPathCount = 0;
 
   for (const fresh of freshAssets) {
-    const key = fresh.displayFilename.toLowerCase();
-    const existing = existingByKey.get(key);
+    const relKey = normRel(fresh.relativePath);
+    const nameKey = fresh.displayFilename.toLowerCase();
+    const existing = (relKey ? existingByRel.get(relKey) : undefined) || existingByName.get(nameKey);
     if (existing) {
       preservedCount++;
+      const nextFilePath = fresh.filePath || existing.filePath;
+      const nextNefPath = fresh.nefPath || existing.nefPath;
+      const nextJpgPath = fresh.jpgPath || existing.jpgPath;
+      const nextEditedPath = fresh.editedPath || existing.editedPath;
+      const nextRelPath = fresh.relativePath || existing.relativePath;
+      if (
+        (fresh.filePath && fresh.filePath !== existing.filePath) ||
+        (fresh.nefPath && fresh.nefPath !== existing.nefPath) ||
+        (fresh.jpgPath && fresh.jpgPath !== existing.jpgPath) ||
+        (fresh.relativePath && fresh.relativePath !== existing.relativePath)
+      ) {
+        reboundPathCount++;
+      }
       fileUpdates.set(existing.id, {
+        ...(nextFilePath ? { filePath: nextFilePath } : {}),
+        ...(nextNefPath ? { nefPath: nextNefPath } : {}),
+        ...(nextJpgPath ? { jpgPath: nextJpgPath } : {}),
+        ...(nextEditedPath ? { editedPath: nextEditedPath } : {}),
+        ...(nextRelPath ? { relativePath: nextRelPath } : {}),
+        nefFilename: fresh.nefFilename ?? existing.nefFilename,
+        jpgFilename: fresh.jpgFilename ?? existing.jpgFilename,
+        rawExtension: fresh.rawExtension ?? existing.rawExtension,
+        format: fresh.format ?? existing.format,
         nefFile: fresh.nefFile ?? existing.nefFile,
         jpgFile: fresh.jpgFile ?? existing.jpgFile,
         nefHandle: fresh.nefHandle ?? existing.nefHandle,
@@ -817,5 +1269,6 @@ export function reconcileResyncedSourcePhotos(
       newlyAdded.length > 0 ? [...updatedExisting, ...newlyAdded] : updatedExisting,
     newlyAdded,
     preservedCount,
+    reboundPathCount,
   };
 }

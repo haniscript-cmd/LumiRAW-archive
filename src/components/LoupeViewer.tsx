@@ -14,7 +14,7 @@ import {
   Tag,
   Trash2,
 } from 'lucide-react';
-import { Category, LoupeFitMode, PhotoAsset } from '../types/studio';
+import { Category, LoupeFitMode, PhotoAsset, ProjectSource } from '../types/studio';
 import { getCategoryQuickKey } from '../utils/cullingLogic';
 import { useHorizontalWheelScroll } from '../utils/useHorizontalWheelScroll';
 import {
@@ -25,6 +25,7 @@ import {
 import {
   buildLumiMediaUrl,
   isElectronEnvironment,
+  logDiskPathFailure,
   resolvePhotoDiskPath,
   tryStartElectronNativeDrag,
 } from '../utils/nativeBridge';
@@ -68,6 +69,7 @@ export interface LoupeContextMenuActions {
 interface LoupeViewerProps {
   photo: PhotoAsset | null;
   allVisiblePhotos?: PhotoAsset[];
+  projectSources?: ProjectSource[];
   photoIndex: number;
   totalPhotos: number;
   categories: Category[];
@@ -117,6 +119,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
   ({
     photo,
     allVisiblePhotos = [],
+    projectSources,
     photoIndex,
     totalPhotos,
     categories,
@@ -1387,12 +1390,14 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
             onHoverPhotoChange?.(null);
           }}
           onDoubleClick={handleDoubleClick}
-          draggable={isElectronEnvironment() && !canPan && !activeCompare && Boolean(resolvePhotoDiskPath(photo))}
+          draggable={isElectronEnvironment() && !canPan && !activeCompare && Boolean(resolvePhotoDiskPath(photo, 'any', projectSources))}
           onDragStart={(e) => {
             if (!isElectronEnvironment() || canPan || activeCompare) return;
-            const diskPath = resolvePhotoDiskPath(photo, 'jpg') || resolvePhotoDiskPath(photo, 'any');
+            const diskPath = resolvePhotoDiskPath(photo, 'jpg', projectSources) || resolvePhotoDiskPath(photo, 'any', projectSources);
             if (diskPath && tryStartElectronNativeDrag([diskPath])) {
               e.preventDefault();
+            } else {
+              logDiskPathFailure('Loupe native drag', photo, projectSources, diskPath, 'empty or unresolvable disk path');
             }
           }}
           onContextMenu={(e) => {

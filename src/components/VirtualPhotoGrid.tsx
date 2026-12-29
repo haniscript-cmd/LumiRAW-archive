@@ -34,6 +34,7 @@ import {
   GridSortBy,
   GridSortDir,
   PhotoAsset,
+  ProjectSource,
 } from '../types/studio';
 import {
   clearActiveDraggedPhotoIds,
@@ -61,6 +62,7 @@ import { useHorizontalWheelScroll } from '../utils/useHorizontalWheelScroll';
 import { populateExternalDragData } from '../utils/externalExport';
 import {
   isElectronEnvironment,
+  logDiskPathFailure,
   resolvePhotoDiskPath,
   tryStartElectronNativeDrag,
 } from '../utils/nativeBridge';
@@ -78,6 +80,7 @@ export interface ActiveFilterChip {
 interface VirtualPhotoGridProps {
   photos: PhotoAsset[];
   categories: Category[];
+  projectSources?: ProjectSource[];
   selectedIds: Set<string>;
   focusedId: string | null;
   gridCols: number;
@@ -1005,6 +1008,7 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
   ({
     photos,
     categories,
+    projectSources,
     selectedIds,
     focusedId,
     gridCols,
@@ -1365,7 +1369,21 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
         const diskPaths = Array.from(
           new Set(
             draggedPhotos
-              .map((p) => resolvePhotoDiskPath(p, 'jpg') || resolvePhotoDiskPath(p, 'any'))
+              .map((p) => {
+                const resolved =
+                  resolvePhotoDiskPath(p, 'jpg', projectSources) ||
+                  resolvePhotoDiskPath(p, 'any', projectSources);
+                if (!resolved) {
+                  logDiskPathFailure(
+                    'Grid native drag',
+                    p,
+                    projectSources,
+                    resolved,
+                    'empty or unresolvable disk path'
+                  );
+                }
+                return resolved;
+              })
               .filter((p): p is string => Boolean(p))
           )
         );

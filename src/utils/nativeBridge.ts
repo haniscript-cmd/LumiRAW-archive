@@ -1,3 +1,12 @@
+import type { ProjectSource } from '../types/studio';
+import {
+  getSourceRootPath,
+  isAbsoluteDiskPath,
+  normalizeDiskPath,
+  reconstructPhotoDiskPathFromSources,
+} from './pathRehydration';
+import { logWarn } from './debugLogger';
+
 export interface LumiNativeWindowApi {
   minimize: () => Promise<boolean>;
   maximize: () => Promise<boolean>;
@@ -48,6 +57,15 @@ export interface LumiNativeFsApi {
   copyFile: (srcPath: string, destPath: string) => Promise<{ ok: boolean; path: string }>;
   moveFile: (srcPath: string, destPath: string) => Promise<{ ok: boolean; path: string }>;
   deleteFile: (filePath: string) => Promise<{ ok: boolean }>;
+  renameDirectory?: (
+    oldPath: string,
+    newName: string
+  ) => Promise<{ ok: boolean; oldPath?: string; newPath?: string; name?: string; error?: string }>;
+  moveDirectory?: (
+    srcDirPath: string,
+    targetParentDirPath: string
+  ) => Promise<{ ok: boolean; oldPath?: string; newPath?: string; error?: string }>;
+  checkRemovableDrives?: (paths: string[]) => Promise<string[]>;
   saveProjectDialog: (defaultName?: string, defaultDir?: string) => Promise<string | null>;
   openProjectDialog: (defaultDir?: string) => Promise<string | null>;
 }
@@ -178,6 +196,10 @@ export interface LumiNativeBridge {
   };
   updater?: LumiNativeUpdaterApi;
   logs?: LumiNativeLogsApi;
+  cli?: {
+    consumeInitialPaths: () => Promise<string[]>;
+    onOpenPath: (callback: (folderPath: string) => void) => () => void;
+  };
 }
 
 declare global {
@@ -218,6 +240,12 @@ export function getFileDiskPath(file: File | undefined | null): string {
 }
 
 export interface PhotoPathCarrier {
+  id?: string;
+  sourceId?: string;
+  relativePath?: string;
+  displayFilename?: string;
+  nefFilename?: string;
+  jpgFilename?: string;
   filePath?: string;
   nefPath?: string;
   jpgPath?: string;
@@ -229,16 +257,52 @@ export interface PhotoPathCarrier {
 
 export function resolvePhotoDiskPath(
   photo: PhotoPathCarrier | undefined | null,
-  prefer: 'jpg' | 'raw' | 'any' = 'any'
+  prefer: 'jpg' | 'raw' | 'any' = 'any',
+  sources?: ProjectSource[]
 ): string {
   if (!photo) return '';
   const jpg = (photo.jpgPath || getFileDiskPath(photo.jpgFile) || '').trim();
   const raw = (photo.nefPath || getFileDiskPath(photo.nefFile) || '').trim();
   const main = (photo.filePath || '').trim();
   const edited = (photo.editedPath || getFileDiskPath(photo.editedFile) || '').trim();
-  if (prefer === 'jpg') return jpg || main || raw || edited;
-  if (prefer === 'raw') return raw || main || jpg || edited;
-  return main || raw || jpg || edited;
+
+  const direct =
+    prefer === 'jpg'
+      ? jpg || main || raw || edited
+      : prefer === 'raw'
+      ? raw || main || jpg || edited
+      : main || raw || jpg || edited;
+
+  if (direct && (isAbsoluteDiskPath(direct) || !sources || sources.length === 0)) {
+    return direct;
+  }
+
+  if (sources && sources.length > 0) {
+    const reconstructed = reconstructPhotoDiskPathFromSources(photo, sources, prefer);
+    if (reconstructed) return normalizeDiskPath(reconstructed);
+  }
+
+  return direct;
+}
+
+export function logDiskPathFailure(
+  action: string,
+  photo: PhotoPathCarrier | undefined | null,
+  sources: ProjectSource[] | undefined,
+  resolvedPath: string,
+  reason: string
+): void {
+  const source =
+    photo?.sourceId && Array.isArray(sources)
+      ? sources.find((s) => s.id === photo.sourceId)
+      : undefined;
+  const rootPath = source ? getSourceRootPath(source, sources) : '';
+  logWarn('app', `${action} failed: ${reason}`, {
+    photoId: photo?.id || '',
+    sourceId: photo?.sourceId || '',
+    rootPath,
+    resolvedPath: resolvedPath || '',
+  });
 }
 
 const LOCAL_RASTER_EXT_RE = /\.(jpe?g|png|webp|gif|bmp|tiff?)$/i;

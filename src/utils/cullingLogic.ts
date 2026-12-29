@@ -18,6 +18,7 @@ import {
 import { matchesExifFacetFilter, matchesRatingFilter } from './exifAndRating';
 import { getFileDiskPath } from './nativeBridge';
 import { isPhotoEdited } from './xmpSidecar';
+import { matchesPhotoSmartSearch, parseSmartSearchQuery } from './smartSearch';
 
 export const ASPECT_RATIO_PRESETS: AspectRatioPreset[] = [
   {
@@ -477,7 +478,7 @@ export function computeFilteredPhotos(
   ratingFilter: RatingFilter = null,
   exifFacetFilter: ExifFacetFilter = null
 ): PhotoAsset[] {
-  const query = searchQuery.trim().toLowerCase();
+  const parsedSearch = parseSmartSearchQuery(searchQuery);
   const hasCategoryFilter = selectedCategoryIds.length > 0;
   const catSet = new Set(selectedCategoryIds);
   const hasExcludeFilter = excludedCategoryIds.length > 0;
@@ -530,12 +531,9 @@ export function computeFilteredPhotos(
       if (formatFilter === 'RAW+JPG' && photo.format !== 'RAW+JPG') return false;
     }
 
-    // 7. Filename Search
-    if (query) {
-      const matchName =
-        photo.displayFilename.toLowerCase().includes(query) ||
-        photo.basename.toLowerCase().includes(query);
-      if (!matchName) return false;
+    // 7. Filename Search (supports smart multi-token client lists)
+    if (parsedSearch.tokens.length > 0) {
+      if (!matchesPhotoSmartSearch(photo, parsedSearch)) return false;
     }
 
     return true;

@@ -1,4 +1,4 @@
-import { PhotoAsset, StudioSettings } from '../types/studio';
+import { PhotoAsset, ProjectSource, StudioSettings } from '../types/studio';
 import {
   getExeNativeBridgePort,
   isNativeBridgeAlive,
@@ -459,7 +459,8 @@ export interface ClipboardCopyResult {
  */
 export async function copyPhotosToClipboard(
   photos: PhotoAsset[],
-  includeFilenamesText = false
+  includeFilenamesText = false,
+  sources?: ProjectSource[]
 ): Promise<ClipboardCopyResult> {
   if (photos.length === 0) {
     return {
@@ -476,7 +477,7 @@ export async function copyPhotosToClipboard(
   if (electronNative) {
     const diskPaths = photos
       .slice(0, 100)
-      .map((p) => resolvePhotoDiskPath(p, 'jpg') || resolvePhotoDiskPath(p, 'any'))
+      .map((p) => resolvePhotoDiskPath(p, 'jpg', sources) || resolvePhotoDiskPath(p, 'any', sources))
       .filter((p): p is string => typeof p === 'string' && p.length > 0);
     if (diskPaths.length > 0) {
       try {

@@ -1,6 +1,6 @@
-import { ExternalEditorConfig, ExternalEditorId, PhotoAsset } from '../types/studio';
+import { ExternalEditorConfig, ExternalEditorId, PhotoAsset, ProjectSource } from '../types/studio';
 import { getExeNativeBridgePort, isNativeBridgeAlive } from './folderOpener';
-import { getLumiNative, resolvePhotoDiskPath } from './nativeBridge';
+import { getLumiNative, logDiskPathFailure, resolvePhotoDiskPath } from './nativeBridge';
 
 function getNativeBridgeBaseUrl(): string | null {
   const port = getExeNativeBridgePort();
@@ -354,7 +354,7 @@ export async function launchExternalEditor(
   editorId: ExternalEditorId,
   config: ExternalEditorConfig,
   photos: PhotoAsset[],
-  options: { cameraRawFilter?: boolean } = {}
+  options: { cameraRawFilter?: boolean; sources?: ProjectSource[] } = {}
 ): Promise<EditorLaunchResult> {
   if (!photos || photos.length === 0) {
     return { ok: false, message: 'No photo selected to send to external editor.' };
@@ -373,12 +373,18 @@ export async function launchExternalEditor(
       };
     }
     const diskPaths = photos
-      .map((p) => resolvePhotoDiskPath(p, 'any'))
+      .map((p) => {
+        const resolved = resolvePhotoDiskPath(p, 'any', options.sources);
+        if (!resolved) {
+          logDiskPathFailure(`Open in ${label}`, p, options.sources, resolved, 'empty or missing disk path');
+        }
+        return resolved;
+      })
       .filter((p): p is string => typeof p === 'string' && p.length > 0);
     if (diskPaths.length === 0) {
       return {
         ok: false,
-        message: 'No on-disk file paths are attached to the selected photo(s). Re-import them inside LumiRaw desktop.',
+        message: 'No on-disk file paths are attached to the selected photo(s). Use Resync on the folder or re-import.',
       };
     }
     try {

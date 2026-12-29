@@ -43,6 +43,99 @@ let cachedDragIcon = null;
 /** @type {any} */
 let autoUpdaterInstance = null;
 let autoUpdaterWired = false;
+/** @type {string[]} */
+let pendingCliOpenPaths = [];
+
+function extractOpenFolderArgs(argv) {
+  if (!Array.isArray(argv)) return [];
+  const candidates = [];
+  const startIdx = app.isPackaged ? 1 : 2;
+  for (let i = startIdx; i < argv.length; i++) {
+    const raw = String(argv[i] || '').trim().replace(/^"+|"+$/g, '');
+    if (!raw || raw.startsWith('-') || raw.startsWith('--')) continue;
+    // Strip trailing backslash quirks from Windows "%V" / "%1" when quoted like "E:\"
+    const cleaned = raw.length > 3 ? raw.replace(/[\\/]+$/, '') : raw;
+    try {
+      const resolved = path.resolve(cleaned);
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+        candidates.push(resolved);
+      }
+    } catch {
+      // Ignore non-path CLI args
+    }
+  }
+  return Array.from(new Set(candidates));
+}
+
+function enqueueOrDispatchCliPaths(paths) {
+  if (!Array.isArray(paths) || paths.length === 0) return;
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed() && !mainWindow.webContents.isLoading()) {
+    for (const p of paths) {
+      mainWindow.webContents.send('cli:openPath', p);
+    }
+  } else {
+    for (const p of paths) {
+      if (!pendingCliOpenPaths.includes(p)) pendingCliOpenPaths.push(p);
+    }
+  }
+}
+
+function runRegAdd(keyPath, valueName, data) {
+  return new Promise((resolve) => {
+    const args = ['add', keyPath];
+    if (valueName) args.push('/v', valueName);
+    else args.push('/ve');
+    args.push('/t', 'REG_SZ', '/d', data, '/f');
+    const child = spawn('reg.exe', args, {
+      windowsHide: true,
+      shell: false,
+      stdio: 'ignore',
+    });
+    child.on('error', () => resolve(false));
+    child.on('close', (code) => resolve(code === 0));
+  });
+}
+
+async function registerWindowsExplorerContextMenu() {
+  if (process.platform !== 'win32' || !app.isPackaged) return;
+  try {
+    const exePath = process.execPath;
+    if (!exePath || !fs.existsSync(exePath)) return;
+    const iconVal = `${exePath},0`;
+    const entries = [
+      { key: 'HKCU\\Software\\Classes\\Directory\\shell\\LumiRAW', arg: '%1' },
+      { key: 'HKCU\\Software\\Classes\\Directory\\Background\\shell\\LumiRAW', arg: '%V' },
+      { key: 'HKCU\\Software\\Classes\\Drive\\shell\\LumiRAW', arg: '%1' },
+    ];
+    for (const entry of entries) {
+      await runRegAdd(entry.key, '', 'Open in LumiRAW');
+      await runRegAdd(entry.key, 'Icon', iconVal);
+      await runRegAdd(`${entry.key}\\command`, '', `"${exePath}" "${entry.arg}"`);
+    }
+    writeMainLog('info', 'app', 'Registered Windows Explorer HKCU Open in LumiRAW context menu');
+  } catch (err) {
+    writeMainLog('warn', 'app', 'Failed to register Explorer context menu', err);
+  }
+}
+
+async function copyDirectoryRecursiveVerified(srcDir, destDir) {
+  await fs.promises.mkdir(destDir, { recursive: true });
+  const entries = await fs.promises.readdir(srcDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const srcEntry = path.join(srcDir, entry.name);
+    const destEntry = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      await copyDirectoryRecursiveVerified(srcEntry, destEntry);
+    } else if (entry.isFile()) {
+      const srcStat = await fs.promises.stat(srcEntry);
+      await fs.promises.copyFile(srcEntry, destEntry);
+      const destStat = await fs.promises.stat(destEntry);
+      if (destStat.size !== srcStat.size) {
+        throw new Error(`Cross-drive directory move verification failed for ${entry.name}`);
+      }
+    }
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Beta Diagnostics Rolling Logger (main + renderer forwarding)
@@ -644,13 +737,20 @@ ipcMain.handle('fs:openFolderInExplorer', async (_event, targetPath) => {
 });
 
 ipcMain.handle('fs:revealInExplorer', async (_event, targetPath) => {
-  if (!isNonEmptyString(targetPath)) return false;
+  if (!isNonEmptyString(targetPath)) {
+    writeMainLog('warn', 'app', 'revealInExplorer called with empty targetPath', { resolvedPath: targetPath || '' });
+    return false;
+  }
   try {
     const resolved = assertSafeAbsolutePath(targetPath, 'reveal path');
-    if (!fs.existsSync(resolved)) return false;
+    if (!fs.existsSync(resolved)) {
+      writeMainLog('warn', 'app', 'revealInExplorer path does not exist on disk', { resolvedPath: resolved });
+      return false;
+    }
     shell.showItemInFolder(resolved);
     return true;
-  } catch {
+  } catch (err) {
+    writeMainLog('warn', 'app', 'revealInExplorer failed', { resolvedPath: targetPath, error: err?.message || String(err) });
     return false;
   }
 });
@@ -909,22 +1009,180 @@ ipcMain.handle('fs:deleteFile', async (_event, rawPath) => {
   return { ok: true };
 });
 
+ipcMain.handle('fs:renameDirectory', async (_event, oldRawPath, newNameRaw) => {
+  try {
+    const oldPath = assertSafeAbsolutePath(oldRawPath, 'directory path');
+    const st = await fs.promises.stat(oldPath);
+    if (!st.isDirectory()) {
+      return { ok: false, error: 'Target path is not a directory.' };
+    }
+    const cleanName = String(newNameRaw || '')
+      .trim()
+      .replace(/[<>:"/\\|?*\x00-\x1f]+/g, '')
+      .replace(/\.+$/, '');
+    if (!cleanName || cleanName === '.' || cleanName === '..') {
+      return { ok: false, error: 'Please enter a valid folder name.' };
+    }
+    const parentDir = path.dirname(oldPath);
+    const newPath = path.join(parentDir, cleanName);
+    if (oldPath === newPath) {
+      return { ok: true, oldPath, newPath, name: cleanName };
+    }
+    // Case-only rename on Windows/macOS is valid; otherwise block colliding folder names
+    const isCaseOnlyRename = oldPath.toLowerCase() === newPath.toLowerCase();
+    if (!isCaseOnlyRename && fs.existsSync(newPath)) {
+      return { ok: false, error: `A folder named "${cleanName}" already exists here.` };
+    }
+    if (isCaseOnlyRename && process.platform === 'win32') {
+      const tempPath = path.join(parentDir, `${cleanName}.__lumiraw_tmp_${Date.now()}`);
+      await fs.promises.rename(oldPath, tempPath);
+      await fs.promises.rename(tempPath, newPath);
+    } else {
+      await fs.promises.rename(oldPath, newPath);
+    }
+    writeMainLog('info', 'app', `Renamed folder on disk: ${path.basename(oldPath)} -> ${cleanName}`, newPath);
+    return { ok: true, oldPath, newPath, name: cleanName };
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    writeMainLog('error', 'app', `fs:renameDirectory failed for ${oldRawPath}`, msg);
+    return { ok: false, error: msg };
+  }
+});
+
+ipcMain.handle('fs:moveDirectory', async (_event, srcRawPath, targetParentRawPath) => {
+  try {
+    const srcPath = assertSafeAbsolutePath(srcRawPath, 'source directory');
+    const targetParentPath = assertSafeAbsolutePath(targetParentRawPath, 'target parent directory');
+    const srcStat = await fs.promises.stat(srcPath);
+    if (!srcStat.isDirectory()) {
+      return { ok: false, error: 'Source path is not a directory.' };
+    }
+    const targetStat = await fs.promises.stat(targetParentPath);
+    if (!targetStat.isDirectory()) {
+      return { ok: false, error: 'Target destination is not a directory.' };
+    }
+
+    const normSrc = process.platform === 'win32' ? srcPath.toLowerCase() : srcPath;
+    const normTarget = process.platform === 'win32' ? targetParentPath.toLowerCase() : targetParentPath;
+    if (normSrc === normTarget) {
+      return { ok: false, error: 'Cannot move a folder into itself.' };
+    }
+    const srcPrefix = normSrc.endsWith(path.sep) ? normSrc : `${normSrc}${path.sep}`;
+    if (normTarget.startsWith(srcPrefix)) {
+      return { ok: false, error: 'Cannot move a folder into one of its own subfolders.' };
+    }
+
+    const folderName = path.basename(srcPath);
+    const destPath = path.join(targetParentPath, folderName);
+    const normDest = process.platform === 'win32' ? destPath.toLowerCase() : destPath;
+    if (normSrc === normDest) {
+      return { ok: true, oldPath: srcPath, newPath: destPath };
+    }
+    if (fs.existsSync(destPath)) {
+      return { ok: false, error: `A folder named "${folderName}" already exists in the destination.` };
+    }
+
+    try {
+      await fs.promises.rename(srcPath, destPath);
+    } catch (err) {
+      if (err && err.code === 'EXDEV') {
+        await copyDirectoryRecursiveVerified(srcPath, destPath);
+        await fs.promises.rm(srcPath, { recursive: true, force: true });
+      } else {
+        throw err;
+      }
+    }
+    writeMainLog('info', 'app', `Moved folder on disk: ${folderName} -> ${targetParentPath}`, destPath);
+    return { ok: true, oldPath: srcPath, newPath: destPath };
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    writeMainLog('error', 'app', `fs:moveDirectory failed for ${srcRawPath} -> ${targetParentRawPath}`, msg);
+    return { ok: false, error: msg };
+  }
+});
+
+ipcMain.handle('fs:checkRemovableDrives', async (_event, paths) => {
+  if (process.platform !== 'win32' || !Array.isArray(paths) || paths.length === 0) {
+    return [];
+  }
+  const driveRoots = new Set();
+  for (const p of paths) {
+    if (!isNonEmptyString(p)) continue;
+    const m = /^([A-Za-z]):[\\/]/.exec(p.trim());
+    if (m) driveRoots.add(`${m[1].toUpperCase()}:`);
+  }
+  if (driveRoots.size === 0) return [];
+
+  try {
+    const removableSet = await new Promise((resolve) => {
+      const child = spawn(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-WindowStyle',
+          'Hidden',
+          '-Command',
+          'Get-CimInstance Win32_LogicalDisk -Filter "DriveType=2" | Select-Object -ExpandProperty DeviceID',
+        ],
+        { windowsHide: true, shell: false, stdio: ['ignore', 'pipe', 'ignore'] }
+      );
+      let stdout = '';
+      child.stdout.on('data', (chunk) => {
+        stdout += String(chunk);
+      });
+      child.on('error', () => resolve(new Set()));
+      child.on('close', () => {
+        const set = new Set();
+        for (const line of stdout.split(/\r?\n/)) {
+          const trimmed = line.trim().toUpperCase();
+          if (/^[A-Z]:$/.test(trimmed)) set.add(trimmed);
+        }
+        resolve(set);
+      });
+    });
+
+    if (removableSet.size === 0) return [];
+    return paths.filter((p) => {
+      if (!isNonEmptyString(p)) return false;
+      const m = /^([A-Za-z]):[\\/]/.exec(p.trim());
+      return Boolean(m && removableSet.has(`${m[1].toUpperCase()}:`));
+    });
+  } catch {
+    return [];
+  }
+});
+
+ipcMain.handle('cli:consumeInitialPaths', async () => {
+  const out = pendingCliOpenPaths.slice();
+  pendingCliOpenPaths = [];
+  return out;
+});
+
 // ---------------------------------------------------------------------------
 // Native OS Drag-Out & Clipboard (Windows PowerShell SetFileDropList)
 // ---------------------------------------------------------------------------
 ipcMain.on('drag:startNativeDrag', (event, filePaths) => {
   if (!Array.isArray(filePaths)) return;
+  const missingFiles = [];
   const validFiles = Array.from(
     new Set(
       filePaths
         .slice(0, 256)
         .filter((p) => isNonEmptyString(p))
         .map((p) => path.resolve(p.trim()))
-        .filter((p) => fs.existsSync(p))
+        .filter((p) => {
+          const exists = fs.existsSync(p);
+          if (!exists) missingFiles.push(p);
+          return exists;
+        })
     )
   );
   if (validFiles.length === 0) {
-    writeMainLog('warn', 'drag', 'startNativeDrag called with 0 existing disk paths');
+    writeMainLog('warn', 'drag', 'startNativeDrag called with 0 existing disk paths', {
+      requestedCount: filePaths.length,
+      missingSample: missingFiles.slice(0, 3),
+    });
     return;
   }
 
@@ -1109,13 +1367,23 @@ ipcMain.handle('editors:launch', async (_event, payload) => {
   }
 
   const rawFiles = Array.isArray(payload.filePaths) ? payload.filePaths : [];
+  const missingFiles = [];
   const validFiles = rawFiles
     .slice(0, 32)
     .filter((p) => isNonEmptyString(p))
     .map((p) => path.resolve(p.trim()))
-    .filter((p) => fs.existsSync(p));
+    .filter((p) => {
+      const exists = fs.existsSync(p);
+      if (!exists) missingFiles.push(p);
+      return exists;
+    });
 
   if (validFiles.length === 0) {
+    writeMainLog('warn', 'app', 'editors:launch found 0 existing photo files on disk', {
+      executablePath: exePath,
+      requestedCount: rawFiles.length,
+      missingSample: missingFiles.slice(0, 3),
+    });
     return { ok: false, error: 'No readable photo files found to open.' };
   }
 
@@ -1570,30 +1838,50 @@ ipcMain.handle('updater:setAutoInstallOnQuit', async (_event, enabled) => {
 });
 
 // ---------------------------------------------------------------------------
-// App Lifecycle
+// App Lifecycle & Single-Instance Lock (Windows Explorer Launch Support)
 // ---------------------------------------------------------------------------
-app.on('before-quit', () => {
-  isQuitting = true;
-  allowAppClose = true;
-  writeMainLog('info', 'window', 'App before-quit triggered');
-});
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  pendingCliOpenPaths = extractOpenFolderArgs(process.argv);
 
-app.whenReady().then(() => {
-  if (process.platform === 'win32') {
-    app.setAppUserModelId('com.lumiraw.studio');
-  }
-  registerLumiMediaProtocol();
-  writeMainLog('info', 'app', 'LumiRaw Electron ready', {
-    platform: process.platform,
-    electron: process.versions.electron,
-    userData: app.getPath('userData'),
+  app.on('second-instance', (_event, argv) => {
+    const incoming = extractOpenFolderArgs(argv);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+    if (incoming.length > 0) {
+      enqueueOrDispatchCliPaths(incoming);
+    }
   });
-  createMainWindow();
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
-  });
-});
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
-});
+  app.on('before-quit', () => {
+    isQuitting = true;
+    allowAppClose = true;
+    writeMainLog('info', 'window', 'App before-quit triggered');
+  });
+
+  app.whenReady().then(() => {
+    if (process.platform === 'win32') {
+      app.setAppUserModelId('com.lumiraw.studio');
+    }
+    registerLumiMediaProtocol();
+    registerWindowsExplorerContextMenu();
+    writeMainLog('info', 'app', 'LumiRaw Electron ready', {
+      platform: process.platform,
+      electron: process.versions.electron,
+      userData: app.getPath('userData'),
+      cliPaths: pendingCliOpenPaths,
+    });
+    createMainWindow();
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') app.quit();
+  });
+}
