@@ -31,4 +31,4 @@ nsis:
   createStartMenuShortcut: true
   shortcutName: LumiRaw
   artifactName: LumiRaw-Setup-${version}.${ext}
-  include: build/installer.nsh
+  include: electron/installer.nsh
