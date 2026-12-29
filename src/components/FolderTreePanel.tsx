@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ChevronRight,
@@ -14,8 +14,10 @@ import {
 } from 'lucide-react';
 import { PhotoAsset, ProjectSource } from '../types/studio';
 import {
+  computeFolderRangeSelection,
   computeFolderTreeCounts,
   orderSourcesHierarchically,
+  resolveSourceDiskPath,
 } from '../utils/projectSources';
 import {
   clearActiveDraggedPhotoIds,
@@ -23,12 +25,16 @@ import {
   getActiveDraggedPhotoIds,
   hasPhotoDragPayload,
 } from '../utils/gridSelectionAndDrag';
+import { isElectronEnvironment, tryStartElectronNativeDrag } from '../utils/nativeBridge';
 
 interface FolderTreePanelProps {
   sources: ProjectSource[];
   photos: PhotoAsset[];
   selectedFolderId: string | null;
+  selectedFolderIds?: string[];
   onSelectFolder: (sourceId: string | null) => void;
+  onSelectFolders?: (sourceIds: string[]) => void;
+  onCopyFolders?: (sources: ProjectSource[]) => void;
   includeSubfolders: boolean;
   onToggleIncludeSubfolders: () => void;
   offlineSourceIds?: Set<string>;
@@ -43,14 +49,49 @@ interface FolderTreePanelProps {
   onAddFilesSource?: () => void;
   onResyncAllSources?: () => void;
   onRelocateSource?: (sourceId: string) => void;
-  onFolderContextMenu?: (e: React.MouseEvent, source: ProjectSource) => void;
+  onFolderContextMenu?: (e: React.MouseEvent, source: ProjectSource, selectedSources: ProjectSource[]) => void;
+}
+
+interface TreeNode {
+  source: ProjectSource;
+  depth: number;
+  children: TreeNode[];
+}
+
+function buildSourceTree(sources: ProjectSource[]): TreeNode[] {
+  const byId = new Map<string, TreeNode>();
+  for (const s of sources) {
+    byId.set(s.id, { source: s, depth: 0, children: [] });
+  }
+  const roots: TreeNode[] = [];
+  for (const s of sources) {
+    const node = byId.get(s.id)!;
+    if (s.parentSourceId && byId.has(s.parentSourceId) && s.parentSourceId !== s.id) {
+      byId.get(s.parentSourceId)!.children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+  const assignDepth = (nodes: TreeNode[], depth: number, visited: Set<string>) => {
+    for (const n of nodes) {
+      if (visited.has(n.source.id)) continue;
+      visited.add(n.source.id);
+      n.depth = depth;
+      assignDepth(n.children, depth + 1, visited);
+    }
+  };
+  assignDepth(roots, 0, new Set());
+  return roots;
 }
 
 export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
   sources,
   photos,
   selectedFolderId,
+  selectedFolderIds,
   onSelectFolder,
+  onSelectFolders,
+  onCopyFolders,
   includeSubfolders,
   onToggleIncludeSubfolders,
   offlineSourceIds,
@@ -71,6 +112,26 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
   const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
   const [dropState, setDropState] = useState<{ sourceId: string; mode: 'move' | 'copy' } | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  const anchorIdRef = useRef<string | null>(null);
+
+  const effectiveSelectedIds = useMemo(() => {
+    if (selectedFolderIds && selectedFolderIds.length > 0) return selectedFolderIds;
+    if (selectedFolderId) return [selectedFolderId];
+    return [];
+  }, [selectedFolderIds, selectedFolderId]);
+
+  const selectedSet = useMemo(() => new Set(effectiveSelectedIds), [effectiveSelectedIds]);
+
+  const applySelection = useCallback(
+    (nextIds: string[]) => {
+      if (onSelectFolders) {
+        onSelectFolders(nextIds);
+      } else {
+        onSelectFolder(nextIds.length > 0 ? nextIds[0] : null);
+      }
+    },
+    [onSelectFolders, onSelectFolder]
+  );
 
   useEffect(() => {
     if (!addMenuOpen) return;
@@ -91,10 +152,11 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
   }, [addMenuOpen]);
 
   const ordered = useMemo(() => orderSourcesHierarchically(sources), [sources]);
+  const treeRoots = useMemo(() => buildSourceTree(sources), [sources]);
   const counts = useMemo(() => computeFolderTreeCounts(sources, photos), [sources, photos]);
 
-  // Filter out descendants whose ancestor is collapsed
-  const visibleNodes = useMemo(() => {
+  // Visible ordered IDs for Shift+Click range selection
+  const visibleOrderedIds = useMemo(() => {
     const byId = new Map(sources.map((s) => [s.id, s]));
     const isHidden = (src: ProjectSource): boolean => {
       let parentId = src.parentSourceId;
@@ -106,7 +168,7 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
       }
       return false;
     };
-    return ordered.filter((node) => !isHidden(node.source));
+    return ordered.filter((node) => !isHidden(node.source)).map((n) => n.source.id);
   }, [ordered, sources, collapsedIds]);
 
   const toggleNodeCollapsed = (id: string) => {
@@ -118,15 +180,265 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
     });
   };
 
+  const handleRowClick = (e: React.MouseEvent, sourceId: string) => {
+    const isToggle = e.ctrlKey || e.metaKey;
+    const isRange = e.shiftKey;
+
+    if (isRange) {
+      const anchor = anchorIdRef.current || effectiveSelectedIds[effectiveSelectedIds.length - 1] || sourceId;
+      const range = computeFolderRangeSelection(visibleOrderedIds, anchor, sourceId);
+      if (isToggle) {
+        const merged = Array.from(new Set([...effectiveSelectedIds, ...range]));
+        applySelection(merged);
+      } else {
+        applySelection(range);
+      }
+      return;
+    }
+
+    if (isToggle) {
+      const exists = selectedSet.has(sourceId);
+      const next = exists
+        ? effectiveSelectedIds.filter((id) => id !== sourceId)
+        : [...effectiveSelectedIds, sourceId];
+      anchorIdRef.current = sourceId;
+      applySelection(next);
+      return;
+    }
+
+    anchorIdRef.current = sourceId;
+    applySelection([sourceId]);
+  };
+
+  const handleTreeKeyDown = (e: React.KeyboardEvent) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c' && !e.shiftKey && !e.altKey) {
+      if (effectiveSelectedIds.length === 0) return;
+      const selectedSources = sources.filter((s) => selectedSet.has(s.id));
+      if (selectedSources.length === 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      onCopyFolders?.(selectedSources);
+    }
+  };
+
+  const isElectron = isElectronEnvironment();
+
+  const renderTreeNode = (node: TreeNode): React.ReactNode => {
+    const { source, depth, children } = node;
+    const childCount = children.length;
+    const isSelected = selectedSet.has(source.id);
+    const isCollapsed = collapsedIds.has(source.id);
+    const isOffline = Boolean(offlineSourceIds?.has(source.id));
+    const isUnseen = Boolean(unseenSourceIds?.has(source.id));
+    const activeDrop = dropState?.sourceId === source.id ? dropState : null;
+    const draggedCount = activeDrop ? getActiveDraggedPhotoIds().length : 0;
+    const displayCount = includeSubfolders
+      ? counts.total[source.id] ?? 0
+      : counts.direct[source.id] ?? 0;
+
+    const diskPath = resolveSourceDiskPath(source, sources);
+    const canNativeDragOut = isElectron && source.kind === 'folder' && Boolean(diskPath);
+
+    return (
+      <div key={source.id} className="space-y-0.5">
+        <div
+          data-testid={`folder-tree-row-${source.id}`}
+          data-selected={isSelected ? 'true' : undefined}
+          data-drop-active={activeDrop ? 'true' : undefined}
+          draggable={canNativeDragOut}
+          onDragStart={(e) => {
+            if (!canNativeDragOut) return;
+            const dragTargets = selectedSet.has(source.id)
+              ? sources.filter((s) => selectedSet.has(s.id))
+              : [source];
+            const paths = dragTargets
+              .map((s) => resolveSourceDiskPath(s, sources))
+              .filter((p): p is string => Boolean(p));
+            if (paths.length > 0 && tryStartElectronNativeDrag(paths)) {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          }}
+          onContextMenu={(e) => {
+            if (!onFolderContextMenu) return;
+            e.preventDefault();
+            e.stopPropagation();
+            let activeSources: ProjectSource[];
+            if (selectedSet.has(source.id)) {
+              activeSources = sources.filter((s) => selectedSet.has(s.id));
+            } else {
+              anchorIdRef.current = source.id;
+              applySelection([source.id]);
+              activeSources = [source];
+            }
+            onFolderContextMenu(e, source, activeSources);
+          }}
+          onDragOver={(e) => {
+            if (!onDropPhotosToFolder || source.kind !== 'folder') return;
+            if (!hasPhotoDragPayload(e.dataTransfer)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const mode: 'move' | 'copy' = e.ctrlKey || e.metaKey ? 'copy' : 'move';
+            e.dataTransfer.dropEffect = mode;
+            if (!dropState || dropState.sourceId !== source.id || dropState.mode !== mode) {
+              setDropState({ sourceId: source.id, mode });
+            }
+          }}
+          onDragLeave={(e) => {
+            const next = e.relatedTarget as Node | null;
+            if (!next || !e.currentTarget.contains(next)) {
+              setDropState((prev) => (prev?.sourceId === source.id ? null : prev));
+            }
+          }}
+          onDrop={(e) => {
+            if (!onDropPhotosToFolder || source.kind !== 'folder') return;
+            if (!hasPhotoDragPayload(e.dataTransfer)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const mode: 'move' | 'copy' = e.ctrlKey || e.metaKey ? 'copy' : 'move';
+            const ids = decodeDraggedPhotoIds(e.dataTransfer);
+            setDropState(null);
+            clearActiveDraggedPhotoIds();
+            if (ids.length > 0) {
+              onDropPhotosToFolder(ids, source.id, mode);
+            }
+          }}
+          style={depth > 0 ? { paddingLeft: `${Math.min(depth, 5) * 12 + 4}px` } : undefined}
+          className={`group relative flex items-center gap-1 pr-1.5 py-1 rounded-lg border transition-colors ${
+            depth === 0 ? 'pl-1' : ''
+          } ${
+            activeDrop
+              ? activeDrop.mode === 'copy'
+                ? 'bg-sky-500/15 border-sky-400/70 text-white'
+                : 'bg-[var(--st-accent)]/15 border-[var(--st-accent)]/70 text-white'
+              : isSelected
+              ? 'bg-[var(--st-accent)]/14 border-[var(--st-accent)]/50 text-white'
+              : 'border-transparent text-neutral-300 hover:bg-neutral-800/50 hover:text-white'
+          } ${!source.enabled ? 'opacity-50' : ''}`}
+        >
+          {/* Subtle indentation guides for nested folders */}
+          {depth > 0 &&
+            Array.from({ length: Math.min(depth, 5) }).map((_, lvl) => (
+              <span
+                key={lvl}
+                aria-hidden="true"
+                style={{ left: `${lvl * 12 + 11}px` }}
+                className="absolute top-0 bottom-0 w-px bg-neutral-800/80 pointer-events-none"
+              />
+            ))}
+
+          {/* Expand / Collapse Chevron */}
+          {childCount > 0 ? (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleNodeCollapsed(source.id);
+              }}
+              aria-label={isCollapsed ? `Expand ${source.name}` : `Collapse ${source.name}`}
+              className="w-4 h-4 rounded flex items-center justify-center text-neutral-500 hover:text-neutral-200 shrink-0 cursor-pointer"
+            >
+              <ChevronRight
+                data-open={!isCollapsed ? 'true' : 'false'}
+                className="w-3 h-3 st-chevron"
+              />
+            </button>
+          ) : (
+            <span className="w-4 h-4 shrink-0" />
+          )}
+
+          {/* Selectable Folder Row Button */}
+          <button
+            type="button"
+            onClick={(e) => handleRowClick(e, source.id)}
+            title={
+              isOffline
+                ? `${diskPath || source.name} (Offline or unreachable)`
+                : `${diskPath || source.name} — Ctrl/Shift+Click to multi-select`
+            }
+            className="flex-1 min-w-0 flex items-center gap-1.5 text-left text-xs font-medium cursor-pointer"
+          >
+            {isSelected ? (
+              <FolderOpen className="w-3.5 h-3.5 text-[var(--st-accent)] shrink-0" />
+            ) : (
+              <Folder className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
+            )}
+            <span className="truncate">{source.name}</span>
+            {isUnseen && (
+              <span
+                data-testid={`folder-unseen-dot-${source.id}`}
+                title="Newly created or discovered folder"
+                className="w-1.5 h-1.5 rounded-full bg-[var(--st-accent)] shrink-0"
+              />
+            )}
+            {isOffline && (
+              <span
+                data-testid={`folder-offline-dot-${source.id}`}
+                title="Folder path not reachable on disk"
+                className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+              />
+            )}
+          </button>
+
+          {/* Drop mode badge, Relocate inline action when offline, or right-aligned count */}
+          {activeDrop ? (
+            <span className="font-mono text-[9.5px] font-semibold px-1 py-0.5 rounded bg-black/50 text-white shrink-0">
+              {activeDrop.mode === 'copy' ? 'Copy' : 'Move'}
+              {draggedCount > 0 ? ` ${draggedCount}` : ''}
+            </span>
+          ) : isOffline && onRelocateSource ? (
+            <button
+              type="button"
+              data-testid={`folder-relocate-btn-${source.id}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onRelocateSource(source.id);
+              }}
+              title="Relocate missing folder on disk"
+              className="px-1.5 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[10px] font-medium text-amber-300 flex items-center gap-1 shrink-0 cursor-pointer"
+            >
+              <AlertTriangle className="w-2.5 h-2.5" />
+              <span>Relocate</span>
+            </button>
+          ) : (
+            <span
+              className={`font-mono text-[11px] tabular-nums shrink-0 pl-1.5 ${
+                isSelected ? 'text-white font-semibold' : 'text-neutral-400'
+              }`}
+            >
+              {displayCount}
+            </span>
+          )}
+        </div>
+
+        {/* Smooth animated child container */}
+        {childCount > 0 && (
+          <div className="st-collapse" data-open={!isCollapsed ? 'true' : 'false'}>
+            <div className="st-collapse-inner space-y-0.5">
+              {children.map((child) => renderTreeNode(child))}
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div
       data-testid="folder-tree-panel"
-      className="flex flex-col min-h-0 flex-1 overflow-hidden"
+      tabIndex={0}
+      onKeyDown={handleTreeKeyDown}
+      className="flex flex-col min-h-0 flex-1 overflow-hidden focus:outline-none"
     >
       {/* Compact Folder Tree Action Bar */}
       <div className="px-2.5 pt-2 pb-1.5 border-b border-neutral-800/60 flex items-center justify-between gap-1 shrink-0">
         <span className="text-[10px] font-semibold uppercase tracking-wider text-neutral-500 pl-1 truncate">
           Project Folders
+          {effectiveSelectedIds.length > 1 && (
+            <span className="ml-1.5 font-mono text-[var(--st-accent-text)]">
+              ({effectiveSelectedIds.length})
+            </span>
+          )}
         </span>
         <div className="flex items-center gap-0.5 shrink-0 relative" ref={menuRef}>
           {/* Add Folder / Import RAW & JPG */}
@@ -150,7 +462,7 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
             <div
               role="menu"
               data-testid="folder-tree-add-menu"
-              className="absolute right-0 top-7 z-40 w-44 rounded-lg bg-[#181A1E] border border-neutral-700/90 shadow-xl py-1"
+              className="absolute right-0 top-7 z-40 w-44 rounded-lg bg-[#181A1E] border border-neutral-700/90 shadow-xl py-1 st-dropdown-enter"
             >
               <button
                 type="button"
@@ -236,7 +548,7 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
       {pendingNewSubfolders.length > 0 && (
         <div
           data-testid="folder-tree-new-subfolders-bar"
-          className="px-2.5 py-1.5 bg-[#141518] border-b border-neutral-800/80 flex flex-col gap-1 shrink-0"
+          className="px-2.5 py-1.5 bg-[#141518] border-b border-neutral-800/80 flex flex-col gap-1 shrink-0 st-banner-enter"
         >
           <span className="text-[10.5px] font-medium text-neutral-200 truncate">
             {pendingNewSubfolders.length} new subfolder{pendingNewSubfolders.length === 1 ? '' : 's'} found
@@ -282,9 +594,12 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
         <button
           type="button"
           data-testid="folder-tree-all-btn"
-          onClick={() => onSelectFolder(null)}
+          onClick={() => {
+            anchorIdRef.current = null;
+            applySelection([]);
+          }}
           className={`w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer ${
-            selectedFolderId === null
+            effectiveSelectedIds.length === 0
               ? 'bg-neutral-800/90 text-white border border-neutral-700/80'
               : 'text-neutral-300 hover:bg-neutral-800/50 hover:text-white border border-transparent'
           }`}
@@ -295,14 +610,14 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
           </span>
           <span
             className={`font-mono text-xs tabular-nums shrink-0 pl-2 ${
-              selectedFolderId === null ? 'text-white font-semibold' : 'text-neutral-400'
+              effectiveSelectedIds.length === 0 ? 'text-white font-semibold' : 'text-neutral-400'
             }`}
           >
             {photos.length}
           </span>
         </button>
 
-        {ordered.length === 0 ? (
+        {treeRoots.length === 0 ? (
           <div
             data-testid="folder-tree-empty"
             className="px-2.5 py-5 text-center space-y-2"
@@ -324,169 +639,7 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
           </div>
         ) : (
           <div className="space-y-0.5 pt-0.5">
-            {visibleNodes.map(({ source, depth, childCount }) => {
-              const isSelected = selectedFolderId === source.id;
-              const isCollapsed = collapsedIds.has(source.id);
-              const isOffline = Boolean(offlineSourceIds?.has(source.id));
-              const isUnseen = Boolean(unseenSourceIds?.has(source.id));
-              const activeDrop = dropState?.sourceId === source.id ? dropState : null;
-              const draggedCount = activeDrop ? getActiveDraggedPhotoIds().length : 0;
-              const displayCount = includeSubfolders
-                ? counts.total[source.id] ?? 0
-                : counts.direct[source.id] ?? 0;
-
-              return (
-                <div
-                  key={source.id}
-                  data-testid={`folder-tree-row-${source.id}`}
-                  data-drop-active={activeDrop ? 'true' : undefined}
-                  onContextMenu={(e) => {
-                    if (onFolderContextMenu) {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      onFolderContextMenu(e, source);
-                    }
-                  }}
-                  onDragOver={(e) => {
-                    if (!onDropPhotosToFolder || source.kind !== 'folder') return;
-                    if (!hasPhotoDragPayload(e.dataTransfer)) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const mode: 'move' | 'copy' = e.ctrlKey || e.metaKey ? 'copy' : 'move';
-                    e.dataTransfer.dropEffect = mode;
-                    if (!dropState || dropState.sourceId !== source.id || dropState.mode !== mode) {
-                      setDropState({ sourceId: source.id, mode });
-                    }
-                  }}
-                  onDragLeave={(e) => {
-                    const next = e.relatedTarget as Node | null;
-                    if (!next || !e.currentTarget.contains(next)) {
-                      setDropState((prev) => (prev?.sourceId === source.id ? null : prev));
-                    }
-                  }}
-                  onDrop={(e) => {
-                    if (!onDropPhotosToFolder || source.kind !== 'folder') return;
-                    if (!hasPhotoDragPayload(e.dataTransfer)) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const mode: 'move' | 'copy' = e.ctrlKey || e.metaKey ? 'copy' : 'move';
-                    const ids = decodeDraggedPhotoIds(e.dataTransfer);
-                    setDropState(null);
-                    clearActiveDraggedPhotoIds();
-                    if (ids.length > 0) {
-                      onDropPhotosToFolder(ids, source.id, mode);
-                    }
-                  }}
-                  style={depth > 0 ? { paddingLeft: `${Math.min(depth, 5) * 12 + 4}px` } : undefined}
-                  className={`group relative flex items-center gap-1 pr-1.5 py-1 rounded-lg border transition-colors ${
-                    depth === 0 ? 'pl-1' : ''
-                  } ${
-                    activeDrop
-                      ? activeDrop.mode === 'copy'
-                        ? 'bg-sky-500/15 border-sky-400/70 text-white'
-                        : 'bg-[var(--st-accent)]/15 border-[var(--st-accent)]/70 text-white'
-                      : isSelected
-                      ? 'bg-[var(--st-accent)]/12 border-[var(--st-accent)]/45 text-white'
-                      : 'border-transparent text-neutral-300 hover:bg-neutral-800/50 hover:text-white'
-                  } ${!source.enabled ? 'opacity-50' : ''}`}
-                >
-                  {/* Subtle indentation guides for nested folders */}
-                  {depth > 0 &&
-                    Array.from({ length: Math.min(depth, 5) }).map((_, lvl) => (
-                      <span
-                        key={lvl}
-                        aria-hidden="true"
-                        style={{ left: `${lvl * 12 + 11}px` }}
-                        className="absolute top-0 bottom-0 w-px bg-neutral-800/80 pointer-events-none"
-                      />
-                    ))}
-
-                  {/* Expand / Collapse Chevron */}
-                  {childCount > 0 ? (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleNodeCollapsed(source.id);
-                      }}
-                      aria-label={isCollapsed ? `Expand ${source.name}` : `Collapse ${source.name}`}
-                      className="w-4 h-4 rounded flex items-center justify-center text-neutral-500 hover:text-neutral-200 shrink-0 cursor-pointer"
-                    >
-                      <ChevronRight
-                        className={`w-3 h-3 transition-transform duration-150 ${
-                          isCollapsed ? '' : 'rotate-90'
-                        }`}
-                      />
-                    </button>
-                  ) : (
-                    <span className="w-4 h-4 shrink-0" />
-                  )}
-
-                  {/* Selectable Folder Row Button */}
-                  <button
-                    type="button"
-                    onClick={() => onSelectFolder(source.id)}
-                    title={
-                      isOffline
-                        ? `${source.diskPath || source.name} (Offline or unreachable)`
-                        : source.diskPath || source.name
-                    }
-                    className="flex-1 min-w-0 flex items-center gap-1.5 text-left text-xs font-medium cursor-pointer"
-                  >
-                    {isSelected ? (
-                      <FolderOpen className="w-3.5 h-3.5 text-[var(--st-accent)] shrink-0" />
-                    ) : (
-                      <Folder className="w-3.5 h-3.5 text-neutral-400 shrink-0" />
-                    )}
-                    <span className="truncate">{source.name}</span>
-                    {isUnseen && (
-                      <span
-                        data-testid={`folder-unseen-dot-${source.id}`}
-                        title="Newly created or discovered folder"
-                        className="w-1.5 h-1.5 rounded-full bg-[var(--st-accent)] shrink-0"
-                      />
-                    )}
-                    {isOffline && (
-                      <span
-                        data-testid={`folder-offline-dot-${source.id}`}
-                        title="Folder path not reachable on disk"
-                        className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
-                      />
-                    )}
-                  </button>
-
-                  {/* Drop mode badge, Relocate inline action when offline, or right-aligned count */}
-                  {activeDrop ? (
-                    <span className="font-mono text-[9.5px] font-semibold px-1 py-0.5 rounded bg-black/50 text-white shrink-0">
-                      {activeDrop.mode === 'copy' ? 'Copy' : 'Move'}
-                      {draggedCount > 0 ? ` ${draggedCount}` : ''}
-                    </span>
-                  ) : isOffline && onRelocateSource ? (
-                    <button
-                      type="button"
-                      data-testid={`folder-relocate-btn-${source.id}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onRelocateSource(source.id);
-                      }}
-                      title="Relocate missing folder on disk"
-                      className="px-1.5 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-[10px] font-medium text-amber-300 flex items-center gap-1 shrink-0 cursor-pointer"
-                    >
-                      <AlertTriangle className="w-2.5 h-2.5" />
-                      <span>Relocate</span>
-                    </button>
-                  ) : (
-                    <span
-                      className={`font-mono text-[11px] tabular-nums shrink-0 pl-1.5 ${
-                        isSelected ? 'text-white font-semibold' : 'text-neutral-400'
-                      }`}
-                    >
-                      {displayCount}
-                    </span>
-                  )}
-                </div>
-              );
-            })}
+            {treeRoots.map((root) => renderTreeNode(root))}
           </div>
         )}
       </div>

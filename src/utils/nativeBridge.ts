@@ -54,7 +54,7 @@ export interface LumiNativeFsApi {
 
 export interface LumiNativeEditorsApi {
   scan: () => Promise<{ ok: boolean; photoshop: string; lightroom: string }>;
-  browse: (editorKind: 'photoshop' | 'lightroom') => Promise<{
+  browse: (editorKind: 'photoshop' | 'lightroom' | 'custom') => Promise<{
     ok: boolean;
     canceled?: boolean;
     path?: string;
@@ -135,6 +135,7 @@ export interface LumiNativeUpdaterApi {
   checkForUpdates: () => Promise<LumiUpdateStatus>;
   downloadUpdate: () => Promise<{ ok: boolean; error?: string }>;
   installUpdateNow: () => Promise<{ ok: boolean; error?: string }>;
+  setAutoInstallOnQuit?: (enabled: boolean) => Promise<boolean>;
   onStatus: (callback: (status: LumiUpdateStatus) => void) => () => void;
 }
 
@@ -144,6 +145,7 @@ export interface LumiNativeBridge {
   getPathForFile: (file: File) => string;
   openFolderInExplorer: (targetPath: string) => Promise<boolean>;
   revealInExplorer?: (targetPath: string) => Promise<boolean>;
+  openExternal?: (url: string) => Promise<boolean>;
   window: LumiNativeWindowApi;
   fs: LumiNativeFsApi;
   drag: {
@@ -155,6 +157,10 @@ export interface LumiNativeBridge {
   editors: LumiNativeEditorsApi;
   raw?: {
     extractThumb: (filePath: string) => Promise<LumiNativeRawThumbResult>;
+  };
+  cache?: {
+    getSizeBytes: () => Promise<number>;
+    clear: () => Promise<boolean>;
   };
   updater?: LumiNativeUpdaterApi;
   logs?: LumiNativeLogsApi;

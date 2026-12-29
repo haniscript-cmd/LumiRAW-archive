@@ -38,7 +38,7 @@ test('scanExternalEditors and launchExternalEditor fall back safely without nati
   const scan = await scanExternalEditors(DEFAULT_EXTERNAL_EDITORS);
   assert.equal(scan.ok, false);
   assert.equal(scan.isWebPreview, true);
-  assert.ok(scan.message.includes('Windows'));
+  assert.ok(scan.message.includes('desktop app'));
 
   const samplePhoto: PhotoAsset = {
     id: 'p1',

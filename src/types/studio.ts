@@ -518,6 +518,12 @@ export interface ExternalEditorConfig {
   lastScannedAt?: number;
 }
 
+export interface CustomExternalEditor {
+  id: string;
+  name: string;
+  executablePath: string;
+}
+
 export interface StudioSettings {
   /** Active theme ID (preset ID or custom theme ID) */
   themeId: string;
@@ -525,6 +531,20 @@ export interface StudioSettings {
   defaultAutoAdvance: boolean;
   /** Ask for confirmation before deleting rejected/selected photos in bulk */
   confirmBeforeBulkDelete: boolean;
+  /** Auto-save .lumiraw project changes automatically in the desktop app */
+  autoSaveProject?: boolean;
+  /** Check GitHub Releases for app updates on launch */
+  autoCheckUpdatesOnLaunch?: boolean;
+  /** Silently install downloaded updates when closing/restarting the app */
+  silentInstallUpdatesOnRestart?: boolean;
+  /** Enable smooth GPU-accelerated UI animations and transitions */
+  enableUiAnimations?: boolean;
+  /** Show live hover EXIF readout in the bottom status bar */
+  showLiveExifInStatusBar?: boolean;
+  /** Include nested subfolders when filtering in the Folders tree by default */
+  defaultIncludeSubfolders?: boolean;
+  /** Max simultaneous RAW preview extraction workers */
+  rawPreviewConcurrency?: 'auto' | 2 | 4;
   /** Default grid display mode */
   defaultGridDisplayMode: GridDisplayMode;
   /** Default grid sort field */
@@ -549,6 +569,8 @@ export interface StudioSettings {
   fonts?: StudioFontSettings;
   /** Configured external photo editors (Photoshop, Lightroom) */
   externalEditors?: Record<ExternalEditorId, ExternalEditorConfig>;
+  /** User-added custom external photo editors */
+  customEditors?: CustomExternalEditor[];
 }
 
 export interface DiscoveredSubfolder {

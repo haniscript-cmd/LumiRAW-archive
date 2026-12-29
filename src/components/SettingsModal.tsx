@@ -1,11 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Aperture,
   Check,
   Copy,
   Download,
   ExternalLink,
+  FolderKanban,
   FolderOpen,
   Grid,
+  Info,
+  MessageCircle,
   Moon,
   Palette,
   Pencil,
@@ -18,10 +22,11 @@ import {
   Sun,
   Terminal,
   Trash2,
-  Upload,
   X,
 } from 'lucide-react';
+import packageJson from '../../package.json';
 import {
+  CustomExternalEditor,
   CustomThemeDefinition,
   ExternalEditorConfig,
   ExternalEditorId,
@@ -39,7 +44,6 @@ import {
   hslToHex,
   normalizeHex,
 } from '../utils/themeSystem';
-import { DEFAULT_STUDIO_SETTINGS } from '../utils/settingsStore';
 import {
   DEBUG_LOG_CATEGORIES,
   DebugLogCategory,
@@ -52,14 +56,21 @@ import {
   openLogsFolder,
   subscribeLogs,
 } from '../utils/debugLogger';
-
 import {
   browseExternalEditor,
   normalizeExternalEditors,
   scanExternalEditors,
 } from '../utils/externalEditors';
-
 import { getLumiNative, LumiUpdateStatus } from '../utils/nativeBridge';
+import {
+  clearTrueFullResPreviewCache,
+  getTrueFullResCacheSize,
+} from '../utils/rawPreviewCache';
+import {
+  clearContactSheetFullResCache,
+  getFullResCacheSize,
+} from '../utils/contactSheetRenderer';
+import { SlidingIndicator } from './SlidingIndicator';
 
 interface SettingsModalProps {
   open: boolean;
@@ -80,15 +91,57 @@ interface SettingsModalProps {
   defaultProjectsDirFallback?: string;
 }
 
-type SettingsTabId = 'themes' | 'editors' | 'workflow' | 'grid' | 'export' | 'diagnostics';
-const VALID_SETTINGS_TABS: readonly SettingsTabId[] = [
-  'themes',
-  'editors',
-  'workflow',
-  'grid',
-  'export',
-  'diagnostics',
-] as const;
+type SettingsTabId =
+  | 'general'
+  | 'appearance'
+  | 'grid'
+  | 'workflow'
+  | 'export'
+  | 'diagnostics'
+  | 'about';
+
+const LEGACY_TAB_MAP: Record<string, SettingsTabId> = {
+  general: 'general',
+  appearance: 'appearance',
+  themes: 'appearance',
+  grid: 'grid',
+  workflow: 'workflow',
+  editors: 'workflow',
+  export: 'export',
+  diagnostics: 'diagnostics',
+  about: 'about',
+};
+
+const GITHUB_REPO_URL = 'https://github.com/haniscript-cmd/LumiRAW';
+const GITHUB_ISSUES_URL = 'https://github.com/haniscript-cmd/LumiRAW/issues';
+const TELEGRAM_URL = 'https://t.me/Haniasef';
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+async function openExternalUrl(url: string): Promise<void> {
+  const native = getLumiNative();
+  if (native?.openExternal) {
+    try {
+      const ok = await native.openExternal(url);
+      if (ok) return;
+    } catch {
+      // Fallback below
+    }
+  }
+  const a = document.createElement('a');
+  a.href = url;
+  a.target = '_blank';
+  a.rel = 'noopener noreferrer';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
 
 interface ColorWheelPickerProps {
   label: string;
@@ -98,9 +151,6 @@ interface ColorWheelPickerProps {
   testIdPrefix: string;
 }
 
-/**
- * Interactive HSL Color Wheel rendered on HTML5 Canvas + H/S/L sliders & hex input.
- */
 const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
   label,
   sublabel,
@@ -140,7 +190,6 @@ const ColorWheelPicker: React.FC<ColorWheelPickerProps> = ({
         }
         const angleDeg = ((Math.atan2(dy, dx) * 180) / Math.PI + 360) % 360;
         const sat = Math.min(100, (dist / RADIUS) * 100);
-        // Convert HSL(angleDeg, sat, current L) directly to RGB
         const c = (1 - Math.abs((2 * hsl.l) / 100 - 1)) * (sat / 100);
         const hp = angleDeg / 60;
         const xVal = c * (1 - Math.abs((hp % 2) - 1));
@@ -307,8 +356,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onResetSettings,
   onSaveCustomTheme,
   onDeleteCustomTheme,
-  onExportSessionJson,
-  onImportSessionJson,
   initialTab,
   updateStatus,
   onCheckForUpdates,
@@ -316,22 +363,87 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onInstallUpdate,
   defaultProjectsDirFallback = '',
 }) => {
-  const [activeTab, setActiveTab] = useState<SettingsTabId>('themes');
+  const [activeTab, setActiveTab] = useState<SettingsTabId>('general');
   const [builderOpen, setBuilderOpen] = useState(false);
   const [customName, setCustomName] = useState('My Custom Theme');
   const [primaryColor, setPrimaryColor] = useState('#121212');
   const [secondaryColor, setSecondaryColor] = useState('#A6E231');
   const [copiedThemeId, setCopiedThemeId] = useState<string | null>(null);
-  const copyTimerRef = useRef<number | null>(null);
-  const builderRef = useRef<HTMLDivElement | null>(null);
+  const [confirmingReset, setConfirmingReset] = useState(false);
+  const [cacheBytes, setCacheBytes] = useState<number | null>(null);
+  const [cacheEntries, setCacheEntries] = useState<number>(0);
+  const [cacheStatusMsg, setCacheStatusMsg] = useState<string | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
+  const [generalStatusMsg, setGeneralStatusMsg] = useState<string | null>(null);
 
-  // Sync active tab when modal opens with an explicit initialTab (e.g. Ctrl+Shift+D)
+  const copyTimerRef = useRef<number | null>(null);
+  const resetTimerRef = useRef<number | null>(null);
+  const builderRef = useRef<HTMLDivElement | null>(null);
+  const navRef = useRef<HTMLElement | null>(null);
+
+  const appVersion =
+    updateStatus?.currentVersion && updateStatus.currentVersion !== '0.1.0'
+      ? updateStatus.currentVersion
+      : packageJson.version;
+
+  // Sync active tab when modal opens with an explicit initialTab (including legacy aliases)
   useEffect(() => {
     if (!open || !initialTab) return;
-    if ((VALID_SETTINGS_TABS as readonly string[]).includes(initialTab)) {
-      setActiveTab(initialTab as SettingsTabId);
+    const mapped = LEGACY_TAB_MAP[initialTab];
+    if (mapped) {
+      setActiveTab(mapped);
     }
   }, [open, initialTab]);
+
+  // Reset inline confirm state when modal closes
+  useEffect(() => {
+    if (!open) {
+      setConfirmingReset(false);
+      setCacheStatusMsg(null);
+      setGeneralStatusMsg(null);
+    }
+  }, [open]);
+
+  // Read thumbnail/session cache size when opening Export & Performance tab
+  const refreshCacheReadout = useCallback(async () => {
+    const entries = getTrueFullResCacheSize() + getFullResCacheSize();
+    setCacheEntries(entries);
+    const native = getLumiNative();
+    if (native?.cache?.getSizeBytes) {
+      try {
+        const bytes = await native.cache.getSizeBytes();
+        setCacheBytes(typeof bytes === 'number' ? bytes : 0);
+      } catch {
+        setCacheBytes(null);
+      }
+    } else {
+      setCacheBytes(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!open || activeTab !== 'export') return;
+    void refreshCacheReadout();
+  }, [open, activeTab, refreshCacheReadout]);
+
+  const handleClearThumbnailCache = useCallback(async () => {
+    setClearingCache(true);
+    setCacheStatusMsg(null);
+    try {
+      clearTrueFullResPreviewCache();
+      clearContactSheetFullResCache();
+      const native = getLumiNative();
+      if (native?.cache?.clear) {
+        await native.cache.clear();
+      }
+      await refreshCacheReadout();
+      setCacheStatusMsg('Thumbnail and preview caches cleared.');
+    } catch {
+      setCacheStatusMsg('Could not clear all cache layers.');
+    } finally {
+      setClearingCache(false);
+    }
+  }, [refreshCacheReadout]);
 
   // Beta Diagnostics state
   const [logEntries, setLogEntries] = useState<DebugLogEntry[]>(() => getLogEntries());
@@ -393,7 +505,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const handleOpenLogsFolder = useCallback(async () => {
     const ok = await openLogsFolder();
     if (!ok) {
-      setDiagStatusMessage('Log folder is available in the compiled Windows desktop app.');
+      setDiagStatusMessage('Log folder is available in the desktop app.');
     }
   }, []);
 
@@ -403,12 +515,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setDiagStatusMessage('Cleared diagnostics log buffer.');
   }, []);
 
+  // External Editors (Photoshop, Lightroom + Custom Editors)
   const externalEditors = useMemo(
     () => normalizeExternalEditors(settings.externalEditors),
     [settings.externalEditors]
   );
+  const customEditors: CustomExternalEditor[] = useMemo(
+    () => (Array.isArray(settings.customEditors) ? settings.customEditors : []),
+    [settings.customEditors]
+  );
   const [scanningEditors, setScanningEditors] = useState(false);
-  const [browsingEditorId, setBrowsingEditorId] = useState<ExternalEditorId | null>(null);
+  const [browsingEditorId, setBrowsingEditorId] = useState<string | null>(null);
   const [editorStatusMessage, setEditorStatusMessage] = useState<string | null>(null);
   const [editorStatusTone, setEditorStatusTone] = useState<'info' | 'ok' | 'warn'>('info');
 
@@ -496,14 +613,60 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     [externalEditors, onUpdateSettings]
   );
 
+  const handleAddCustomEditor = useCallback(() => {
+    const newEditor: CustomExternalEditor = {
+      id: `custom_ed_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: `Custom Editor ${customEditors.length + 1}`,
+      executablePath: '',
+    };
+    onUpdateSettings({ customEditors: [...customEditors, newEditor] });
+  }, [customEditors, onUpdateSettings]);
+
+  const handleUpdateCustomEditor = useCallback(
+    (id: string, patch: Partial<CustomExternalEditor>) => {
+      onUpdateSettings({
+        customEditors: customEditors.map((ed) => (ed.id === id ? { ...ed, ...patch } : ed)),
+      });
+    },
+    [customEditors, onUpdateSettings]
+  );
+
+  const handleRemoveCustomEditor = useCallback(
+    (id: string) => {
+      onUpdateSettings({
+        customEditors: customEditors.filter((ed) => ed.id !== id),
+      });
+    },
+    [customEditors, onUpdateSettings]
+  );
+
+  const handleBrowseCustomEditor = useCallback(
+    async (id: string) => {
+      setBrowsingEditorId(id);
+      setEditorStatusMessage(null);
+      try {
+        const res = await browseExternalEditor('custom');
+        if (res.canceled) return;
+        if (res.ok && res.path) {
+          handleUpdateCustomEditor(id, { executablePath: res.path });
+          setEditorStatusTone('ok');
+          setEditorStatusMessage(`Linked custom editor to ${res.path}`);
+        } else {
+          setEditorStatusTone(res.isWebPreview ? 'info' : 'warn');
+          if (res.message) setEditorStatusMessage(res.message);
+        }
+      } finally {
+        setBrowsingEditorId(null);
+      }
+    },
+    [handleUpdateCustomEditor]
+  );
+
   useEffect(() => {
     return () => {
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
-      if (diagCopyTimerRef.current !== null) {
-        window.clearTimeout(diagCopyTimerRef.current);
-      }
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      if (diagCopyTimerRef.current !== null) window.clearTimeout(diagCopyTimerRef.current);
+      if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
     };
   }, []);
 
@@ -531,13 +694,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           document.execCommand('copy');
           document.body.removeChild(ta);
         } catch {
-          // ignore clipboard failures in restricted environments
+          // ignore
         }
       }
       setCopiedThemeId(themeId);
-      if (copyTimerRef.current !== null) {
-        window.clearTimeout(copyTimerRef.current);
-      }
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = window.setTimeout(() => {
         setCopiedThemeId((curr) => (curr === themeId ? null : curr));
       }, 1500);
@@ -597,17 +758,46 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setCustomName('My Custom Theme');
   };
 
+  const handleResetClick = () => {
+    if (!confirmingReset) {
+      setConfirmingReset(true);
+      if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
+      resetTimerRef.current = window.setTimeout(() => setConfirmingReset(false), 3500);
+      return;
+    }
+    setConfirmingReset(false);
+    onResetSettings();
+  };
+
+  const tabs: Array<{
+    id: SettingsTabId;
+    label: string;
+    icon: React.FC<{ className?: string }>;
+    badge?: string;
+  }> = [
+    { id: 'general', label: 'General & Projects', icon: FolderKanban },
+    { id: 'appearance', label: 'Appearance', icon: Palette },
+    { id: 'grid', label: 'Grid & Viewer', icon: Grid },
+    { id: 'workflow', label: 'Workflow & Editors', icon: SlidersHorizontal },
+    { id: 'export', label: 'Export & Performance', icon: Download },
+    { id: 'diagnostics', label: 'Diagnostics', icon: Terminal, badge: 'Beta' },
+    { id: 'about', label: 'About', icon: Info },
+  ];
+
+  const effectiveProjectsDir =
+    (settings.defaultProjectsDir || '').trim() || defaultProjectsDirFallback;
+
   return (
     <div
       role="dialog"
       aria-label="Studio Settings"
       data-testid="settings-modal"
       onClick={onClose}
-      className="fixed inset-0 z-[100] bg-black/75 flex items-center justify-center p-4"
+      className="fixed inset-0 z-[100] bg-black/75 flex items-center justify-center p-4 st-backdrop-enter"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-4xl h-[min(84vh,780px)] bg-[#141518] border border-neutral-800/80 rounded-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-4xl h-[min(84vh,780px)] bg-[#141518] border border-neutral-800/80 rounded-2xl flex flex-col overflow-hidden st-modal-enter"
       >
         {/* Header */}
         <div className="px-5 py-3.5 bg-[#0F1012] border-b border-neutral-800/80 flex items-center justify-between gap-4 shrink-0">
@@ -618,7 +808,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div>
               <h2 className="text-sm font-semibold text-white">Studio Settings</h2>
               <p className="text-[11px] text-neutral-400">
-                Themes, external editors, workflow behavior, grid defaults, export rules, and diagnostics
+                Projects, appearance, viewer defaults, external editors, cache, diagnostics, and app info
               </p>
             </div>
           </div>
@@ -635,29 +825,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
         {/* Body */}
         <div className="flex-1 min-h-0 flex flex-col sm:flex-row overflow-hidden">
-          {/* Tab Nav */}
-          <nav className="sm:w-52 shrink-0 bg-[#0F1012] border-b sm:border-b-0 sm:border-r border-neutral-800/80 p-3 flex sm:flex-col gap-1 overflow-x-auto">
-            {(
-              [
-                { id: 'themes', label: 'Themes & Colors', icon: Palette },
-                { id: 'editors', label: 'External Editors', icon: ExternalLink },
-                { id: 'workflow', label: 'Workflow & Tags', icon: SlidersHorizontal },
-                { id: 'grid', label: 'Grid & Viewer', icon: Grid },
-                { id: 'export', label: 'Export & Clipboard', icon: Download },
-                { id: 'diagnostics', label: 'Diagnostics', icon: Terminal, badge: 'Beta' },
-              ] as Array<{ id: SettingsTabId; label: string; icon: React.FC<{ className?: string }>; badge?: string }>
-            ).map(({ id, label, icon: Icon, badge }) => {
+          {/* Tab Nav with Sliding Active Indicator */}
+          <nav
+            ref={navRef}
+            className="relative sm:w-56 shrink-0 bg-[#0F1012] border-b sm:border-b-0 sm:border-r border-neutral-800/80 p-3 flex sm:flex-col gap-1 overflow-x-auto"
+          >
+            <SlidingIndicator
+              containerRef={navRef}
+              activeSelector='[data-active="true"]'
+              dependencyKey={activeTab}
+              className="rounded-lg bg-[#1B1D21] border border-amber-500/35"
+            />
+            {tabs.map(({ id, label, icon: Icon, badge }) => {
               const active = activeTab === id;
               return (
                 <button
                   key={id}
                   type="button"
+                  data-active={active ? 'true' : undefined}
                   data-testid={`settings-tab-${id}`}
                   onClick={() => setActiveTab(id)}
-                  className={`px-3 py-2 rounded-lg text-xs font-medium flex items-center justify-between gap-2 whitespace-nowrap text-left transition-colors cursor-pointer ${
+                  className={`relative z-10 px-3 py-2 rounded-lg text-xs font-medium flex items-center justify-between gap-2 whitespace-nowrap text-left st-seg-btn cursor-pointer ${
                     active
-                      ? 'bg-[#1B1D21] text-amber-300 border border-amber-500/35'
-                      : 'text-neutral-400 hover:text-neutral-100 hover:bg-[#1B1D21]/60 border border-transparent'
+                      ? 'text-amber-300'
+                      : 'text-neutral-400 hover:text-neutral-100 hover:bg-[#1B1D21]/40'
                   }`}
                 >
                   <span className="flex items-center gap-2.5 min-w-0">
@@ -676,8 +867,151 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
           {/* Tab Panel */}
           <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-6 bg-[#141518]">
-            {activeTab === 'themes' && (
-              <div className="space-y-6">
+            {/* 1. General & Projects */}
+            {activeTab === 'general' && (
+              <div data-testid="settings-panel-general" className="space-y-5">
+                <section
+                  data-testid="settings-default-projects-dir"
+                  className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-4 space-y-2.5"
+                >
+                  <div>
+                    <div className="text-xs font-semibold text-neutral-100">
+                      Default Projects Folder
+                    </div>
+                    <div className="text-[11px] text-neutral-500 mt-0.5">
+                      New projects automatically save as <span className="font-mono">.lumiraw</span> files inside this central folder in the desktop app.
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      data-testid="settings-default-projects-dir-input"
+                      value={settings.defaultProjectsDir || ''}
+                      onChange={(e) => onUpdateSettings({ defaultProjectsDir: e.target.value })}
+                      placeholder={
+                        defaultProjectsDirFallback || 'Documents/LumiRAW Projects (default)'
+                      }
+                      className="flex-1 min-w-[180px] h-8 px-2.5 rounded-lg bg-[#141518] border border-neutral-800 text-xs font-mono text-neutral-200 placeholder-neutral-500 focus:outline-none focus:border-[var(--st-accent)]"
+                    />
+                    <button
+                      type="button"
+                      data-testid="settings-default-projects-browse-btn"
+                      onClick={async () => {
+                        const native = getLumiNative();
+                        if (native?.fs?.pickDirectory) {
+                          const picked = await native.fs.pickDirectory(
+                            effectiveProjectsDir || undefined
+                          );
+                          if (picked) onUpdateSettings({ defaultProjectsDir: picked });
+                        } else {
+                          setGeneralStatusMsg('Folder browsing is available in the desktop app.');
+                        }
+                      }}
+                      className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-700 border border-neutral-700/80 text-xs font-medium text-neutral-200 flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer"
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      <span>Browse</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="settings-default-projects-open-btn"
+                      onClick={async () => {
+                        const native = getLumiNative();
+                        if (!native?.openFolderInExplorer) {
+                          setGeneralStatusMsg('Opening folders in Explorer is available in the desktop app.');
+                          return;
+                        }
+                        if (!effectiveProjectsDir) {
+                          setGeneralStatusMsg('Choose a Default Projects Folder first.');
+                          return;
+                        }
+                        const ok = await native.openFolderInExplorer(effectiveProjectsDir);
+                        if (!ok) {
+                          setGeneralStatusMsg('Could not open the projects folder (verify it exists on disk).');
+                        } else {
+                          setGeneralStatusMsg(null);
+                        }
+                      }}
+                      className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-700 border border-neutral-700/80 text-xs font-medium text-neutral-200 flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 text-neutral-300" />
+                      <span>Open Folder</span>
+                    </button>
+                    {settings.defaultProjectsDir && (
+                      <button
+                        type="button"
+                        data-testid="settings-default-projects-reset-btn"
+                        onClick={() => onUpdateSettings({ defaultProjectsDir: '' })}
+                        className="h-8 px-2.5 rounded-lg bg-transparent hover:bg-[#1B1D21] border border-neutral-800 text-[11px] text-neutral-400 hover:text-neutral-200 transition-colors shrink-0 cursor-pointer"
+                      >
+                        Reset
+                      </button>
+                    )}
+                  </div>
+                  {generalStatusMsg && (
+                    <div className="text-[11px] text-amber-300/90">{generalStatusMsg}</div>
+                  )}
+                </section>
+
+                <section className="space-y-1">
+                  <ToggleRow
+                    label="Auto-save .lumiraw project"
+                    description="Automatically save catalog changes, tags, ratings, and selections to your active .lumiraw project file."
+                    checked={settings.autoSaveProject !== false}
+                    onChange={(v) => onUpdateSettings({ autoSaveProject: v })}
+                  />
+                  <ToggleRow
+                    label="Discover subfolders on import"
+                    description="Recursively scan chosen folders for subfolders and prompt which ones to link as child sources."
+                    checked={settings.promptSubfolderDiscovery}
+                    onChange={(v) => onUpdateSettings({ promptSubfolderDiscovery: v })}
+                  />
+                  <ToggleRow
+                    label="Confirm before bulk delete"
+                    description="Show a safety confirmation before permanently deleting multiple selected or rejected photos from catalog."
+                    checked={settings.confirmBeforeBulkDelete}
+                    onChange={(v) => onUpdateSettings({ confirmBeforeBulkDelete: v })}
+                  />
+                </section>
+
+                <section className="rounded-xl bg-[#0F1012] border border-neutral-800/80 px-4 py-2 space-y-1">
+                  <div className="pt-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-neutral-500">
+                    Auto-Updates
+                  </div>
+                  <ToggleRow
+                    label="Check for updates on launch"
+                    description="Silently check GitHub Releases for newer LumiRaw versions when the desktop app starts."
+                    checked={settings.autoCheckUpdatesOnLaunch !== false}
+                    onChange={(v) => onUpdateSettings({ autoCheckUpdatesOnLaunch: v })}
+                  />
+                  <ToggleRow
+                    label="Silent install on restart"
+                    description="Automatically apply downloaded NSIS updates silently when closing or restarting LumiRaw."
+                    checked={settings.silentInstallUpdatesOnRestart !== false}
+                    onChange={(v) => {
+                      onUpdateSettings({ silentInstallUpdatesOnRestart: v });
+                      void getLumiNative()?.updater?.setAutoInstallOnQuit?.(v);
+                    }}
+                    noBorder
+                  />
+                </section>
+              </div>
+            )}
+
+            {/* 2. Appearance */}
+            {activeTab === 'appearance' && (
+              <div data-testid="settings-panel-appearance" className="space-y-6">
+                <section className="rounded-xl bg-[#0F1012] border border-neutral-800/80 px-4 py-1">
+                  <ToggleRow
+                    label="Enable smooth UI animations"
+                    description="Sliding tab indicators, smooth panel collapse, and subtle modal/menu entrances. Turn off to disable all transitions instantly."
+                    checked={settings.enableUiAnimations !== false}
+                    onChange={(v) => onUpdateSettings({ enableUiAnimations: v })}
+                    testId="settings-toggle-ui-animations"
+                    noBorder
+                  />
+                </section>
+
                 {/* Dark Themes */}
                 <section className="space-y-2.5">
                   <div className="flex items-center justify-between">
@@ -734,11 +1068,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                     : 'text-neutral-400 hover:text-neutral-100 hover:bg-neutral-800'
                                 }`}
                               >
-                                {copied ? (
-                                  <Check className="w-3.5 h-3.5" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
-                                )}
+                                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                               </button>
                               <button
                                 type="button"
@@ -767,9 +1097,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             onClick={() => onUpdateSettings({ themeId: preset.id })}
                             className="text-left cursor-pointer"
                           >
-                            <div className="text-xs font-semibold text-neutral-100">
-                              {preset.name}
-                            </div>
+                            <div className="text-xs font-semibold text-neutral-100">{preset.name}</div>
                             <div className="text-[10px] text-neutral-400 leading-snug mt-0.5 line-clamp-2">
                               {preset.description}
                             </div>
@@ -837,11 +1165,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                     : 'text-neutral-400 hover:text-neutral-100 hover:bg-neutral-800'
                                 }`}
                               >
-                                {copied ? (
-                                  <Check className="w-3.5 h-3.5" />
-                                ) : (
-                                  <Copy className="w-3.5 h-3.5" />
-                                )}
+                                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                               </button>
                               <button
                                 type="button"
@@ -870,9 +1194,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             onClick={() => onUpdateSettings({ themeId: preset.id })}
                             className="text-left cursor-pointer"
                           >
-                            <div className="text-xs font-semibold text-neutral-100">
-                              {preset.name}
-                            </div>
+                            <div className="text-xs font-semibold text-neutral-100">{preset.name}</div>
                             <div className="text-[10px] text-neutral-400 leading-snug mt-0.5 line-clamp-2">
                               {preset.description}
                             </div>
@@ -955,11 +1277,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                       : 'text-neutral-400 hover:text-neutral-100 hover:bg-neutral-800'
                                   }`}
                                 >
-                                  {copied ? (
-                                    <Check className="w-3.5 h-3.5" />
-                                  ) : (
-                                    <Copy className="w-3.5 h-3.5" />
-                                  )}
+                                  {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                                 </button>
                                 <button
                                   type="button"
@@ -1005,7 +1323,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div
                       ref={builderRef}
                       data-testid="custom-theme-builder"
-                      className="rounded-xl border border-neutral-700/80 bg-[#0F1012] p-4 space-y-4"
+                      className="rounded-xl border border-neutral-700/80 bg-[#0F1012] p-4 space-y-4 st-modal-enter"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <input
@@ -1054,8 +1372,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         />
                       </div>
 
-                      {/* Derived Swatch Ramp + Live Preview */}
-                      <div className="rounded-lg border border-neutral-800 p-3 flex flex-wrap items-center justify-between gap-3"
+                      <div
+                        className="rounded-lg border border-neutral-800 p-3 flex flex-wrap items-center justify-between gap-3"
                         style={{
                           backgroundColor: previewPalette.cssVars['--st-bg-app'],
                           color: previewPalette.cssVars['--st-text-primary'],
@@ -1082,7 +1400,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             Panel Preview
                           </div>
                         </div>
-
                         <div className="flex items-center gap-1.5">
                           {[
                             ['App', previewPalette.cssVars['--st-bg-app']],
@@ -1126,218 +1443,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            {activeTab === 'editors' && (
-              <div data-testid="settings-panel-editors" className="space-y-5">
-                <section className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-4 space-y-3">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="min-w-0 flex-1">
-                      <h3 className="text-xs font-semibold text-neutral-100">
-                        External Photo Editors
-                      </h3>
-                      <p className="text-[11px] text-neutral-400 mt-1 leading-relaxed">
-                        Link Adobe Photoshop and Adobe Lightroom so you can launch selected photos
-                        directly from right-click menus in Catalog, Loupe, and Fullscreen views.
-                        Auto-detection and native launching run through the compiled Windows{' '}
-                        <span className="font-mono text-neutral-300">LumiRaw.exe</span> bridge.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      data-testid="editors-scan-btn"
-                      onClick={handleScanEditors}
-                      disabled={scanningEditors}
-                      className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-xs font-medium text-neutral-100 inline-flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer disabled:opacity-60"
-                    >
-                      <RefreshCw
-                        className={`w-3.5 h-3.5 text-amber-400 ${scanningEditors ? 'animate-spin' : ''}`}
-                      />
-                      <span>{scanningEditors ? 'Scanning...' : 'Scan Installed'}</span>
-                    </button>
-                  </div>
-
-                  {editorStatusMessage && (
-                    <div
-                      data-testid="editors-status-message"
-                      className={`px-3 py-2 rounded-lg border text-[11px] leading-snug ${
-                        editorStatusTone === 'ok'
-                          ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
-                          : editorStatusTone === 'warn'
-                            ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
-                            : 'bg-[#1B1D21] border-neutral-700/70 text-neutral-300'
-                      }`}
-                    >
-                      {editorStatusMessage}
-                    </div>
-                  )}
-                </section>
-
-                <section className="space-y-3">
-                  {(['photoshop', 'lightroom'] as ExternalEditorId[]).map((editorId) => {
-                    const ed = externalEditors[editorId];
-                    const isDetected = Boolean(ed.detected && ed.executablePath.trim());
-                    const isBrowsing = browsingEditorId === editorId;
-                    const placeholderPath =
-                      editorId === 'photoshop'
-                        ? 'C:\\Program Files\\Adobe\\Adobe Photoshop 2025\\Photoshop.exe'
-                        : 'C:\\Program Files\\Adobe\\Adobe Lightroom Classic\\Lightroom.exe';
-                    const description =
-                      editorId === 'photoshop'
-                        ? 'Used for "Open in Photoshop" and "Open in Camera Raw Filter" (.jsx ExtendScript launch).'
-                        : 'Used for "Open in Lightroom" from Catalog, Loupe, and Fullscreen right-click menus.';
-
-                    return (
-                      <div
-                        key={editorId}
-                        data-testid={`editor-card-${editorId}`}
-                        className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-4 space-y-3"
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <span className="text-xs font-semibold text-neutral-100">
-                                {ed.name}
-                              </span>
-                              <span
-                                data-testid={`editor-status-${editorId}`}
-                                className={`px-2 py-0.5 rounded text-[10px] font-medium border ${
-                                  isDetected
-                                    ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                                    : 'bg-[#1B1D21] text-neutral-400 border-neutral-700/80'
-                                }`}
-                              >
-                                {isDetected ? 'Detected' : 'Not Found'}
-                              </span>
-                            </div>
-                            <p className="text-[11px] text-neutral-500 mt-0.5">{description}</p>
-                          </div>
-
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            <button
-                              type="button"
-                              data-testid={`editor-browse-${editorId}`}
-                              onClick={() => handleBrowseEditor(editorId)}
-                              disabled={isBrowsing}
-                              className="h-7 px-2.5 rounded-md bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-[11px] font-medium text-neutral-200 inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
-                            >
-                              <FolderOpen className="w-3 h-3 text-amber-400" />
-                              <span>{isBrowsing ? 'Opening...' : 'Browse'}</span>
-                            </button>
-                            {ed.executablePath && (
-                              <button
-                                type="button"
-                                data-testid={`editor-clear-${editorId}`}
-                                onClick={() => handleClearEditorPath(editorId)}
-                                className="h-7 px-2 rounded-md bg-[#1B1D21] hover:bg-rose-500/15 border border-neutral-700/80 hover:border-rose-500/40 text-[11px] text-neutral-400 hover:text-rose-300 transition-colors cursor-pointer"
-                                title="Clear path"
-                              >
-                                Clear
-                              </button>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="space-y-1">
-                          <label
-                            htmlFor={`editor-path-${editorId}`}
-                            className="text-[10.5px] font-medium text-neutral-400"
-                          >
-                            Executable Path
-                          </label>
-                          <input
-                            id={`editor-path-${editorId}`}
-                            data-testid={`editor-path-input-${editorId}`}
-                            type="text"
-                            value={ed.executablePath}
-                            onChange={(e) => handleUpdateEditorPath(editorId, e.target.value)}
-                            placeholder={placeholderPath}
-                            className="w-full h-8 px-3 rounded-lg bg-[#141518] border border-neutral-700/80 font-mono text-[11px] text-neutral-200 placeholder:text-neutral-600 focus:outline-none focus:border-amber-500/70"
-                          />
-                        </div>
-                      </div>
-                    );
-                  })}
-                </section>
-              </div>
-            )}
-
-            {activeTab === 'workflow' && (
-              <div className="space-y-4">
-                <ToggleRow
-                  label="Auto-Advance after tagging"
-                  description="Move automatically to the next photo after assigning a tag via quick keys."
-                  checked={settings.defaultAutoAdvance}
-                  onChange={(v) => onUpdateSettings({ defaultAutoAdvance: v })}
-                />
-                <ToggleRow
-                  label="Discover subfolders on folder import"
-                  description="Recursively scan chosen folders for subfolders and prompt which ones to link as child sources."
-                  checked={settings.promptSubfolderDiscovery}
-                  onChange={(v) => onUpdateSettings({ promptSubfolderDiscovery: v })}
-                />
-                <ToggleRow
-                  label="Confirm before bulk delete"
-                  description="Show a safety confirmation before permanently deleting multiple selected or rejected photos from catalog."
-                  checked={settings.confirmBeforeBulkDelete}
-                  onChange={(v) => onUpdateSettings({ confirmBeforeBulkDelete: v })}
-                />
-
-                <div
-                  data-testid="settings-default-projects-dir"
-                  className="pt-4 border-t border-neutral-800/70 space-y-2"
-                >
-                  <div>
-                    <div className="text-xs font-semibold text-neutral-100">
-                      Default Projects Folder
-                    </div>
-                    <div className="text-[11px] text-neutral-500">
-                      New projects automatically save as <span className="font-mono">.lumiraw</span> files inside this central folder in the desktop app.
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      data-testid="settings-default-projects-dir-input"
-                      value={settings.defaultProjectsDir || ''}
-                      onChange={(e) => onUpdateSettings({ defaultProjectsDir: e.target.value })}
-                      placeholder={
-                        defaultProjectsDirFallback || 'Documents/LumiRAW Projects (default)'
-                      }
-                      className="flex-1 min-w-0 h-8 px-2.5 rounded-lg bg-[#0F1012] border border-neutral-800 text-xs font-mono text-neutral-200 placeholder-neutral-500 focus:outline-none focus:border-[var(--st-accent)]"
-                    />
-                    <button
-                      type="button"
-                      data-testid="settings-default-projects-browse-btn"
-                      onClick={async () => {
-                        const native = getLumiNative();
-                        if (native?.fs?.pickDirectory) {
-                          const picked = await native.fs.pickDirectory(
-                            settings.defaultProjectsDir || defaultProjectsDirFallback || undefined
-                          );
-                          if (picked) onUpdateSettings({ defaultProjectsDir: picked });
-                        }
-                      }}
-                      className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-700 border border-neutral-700/80 text-xs font-medium text-neutral-200 flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer"
-                    >
-                      <FolderOpen className="w-3.5 h-3.5" />
-                      <span>Browse</span>
-                    </button>
-                    {settings.defaultProjectsDir && (
-                      <button
-                        type="button"
-                        data-testid="settings-default-projects-reset-btn"
-                        onClick={() => onUpdateSettings({ defaultProjectsDir: '' })}
-                        className="h-8 px-2.5 rounded-lg bg-transparent hover:bg-[#1B1D21] border border-neutral-800 text-[11px] text-neutral-400 hover:text-neutral-200 transition-colors shrink-0 cursor-pointer"
-                      >
-                        Reset
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </div>
-            )}
-
+            {/* 3. Grid & Viewer */}
             {activeTab === 'grid' && (
-              <div className="space-y-5">
+              <div data-testid="settings-panel-grid" className="space-y-4">
                 <div className="flex items-center justify-between gap-4 py-2 border-b border-neutral-800/60">
                   <div>
                     <div className="text-xs font-semibold text-neutral-100">Default Display Mode</div>
@@ -1412,104 +1520,341 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   checked={settings.showHoverMetadataInJustified}
                   onChange={(v) => onUpdateSettings({ showHoverMetadataInJustified: v })}
                 />
+
+                <ToggleRow
+                  label="Show live EXIF in bottom status bar"
+                  description="Display filename, camera, lens focal length, aperture, shutter, ISO, and dimensions while hovering photos."
+                  checked={settings.showLiveExifInStatusBar !== false}
+                  onChange={(v) => onUpdateSettings({ showLiveExifInStatusBar: v })}
+                  testId="settings-toggle-status-exif"
+                  noBorder
+                />
               </div>
             )}
 
-            {activeTab === 'export' && (
-              <div className="space-y-4">
-                <ToggleRow
-                  label="Remember last export directories"
-                  description="Reopen the native file manager directly inside your previously selected output folder for Organizer, Contact Sheets, RAW Converter, and Quick Export."
-                  checked={settings.rememberExportDirectories}
-                  onChange={(v) => onUpdateSettings({ rememberExportDirectories: v })}
-                />
-                <div className="flex items-center justify-between gap-4 py-2 border-b border-neutral-800/60">
-                  <div>
-                    <div className="text-xs font-semibold text-neutral-100">
-                      Quick Export (Ctrl+E) for RAW+JPG Pairs
-                    </div>
-                    <div className="text-[11px] text-neutral-500">
-                      Choose which file(s) are dropped into the destination folder when exporting paired shots.
-                    </div>
-                  </div>
-                  <select
-                    value={settings.quickExportRawPairMode}
-                    onChange={(e) =>
-                      onUpdateSettings({
-                        quickExportRawPairMode: e.target.value as StudioSettings['quickExportRawPairMode'],
-                      })
-                    }
-                    className="h-8 px-2.5 rounded-lg bg-[#0F1012] border border-neutral-700/80 text-xs text-neutral-100 focus:outline-none focus:border-amber-500/70"
-                  >
-                    <option value="both">Both RAW + JPG</option>
-                    <option value="jpg_only">JPG Only</option>
-                    <option value="raw_only">RAW Only</option>
-                  </select>
-                </div>
-                <ToggleRow
-                  label="Also include filename text on Ctrl+C (browser mode)"
-                  description="Off by default — apps like Telegram, Discord & WhatsApp may paste the filename text instead of the image if enabled."
-                  checked={settings.copyIncludesFilenamesText}
-                  onChange={(v) =>
-                    onUpdateSettings({
-                      copyIncludesFilenamesText: v,
-                      ...( { copyTextPrefMigratedV2: true } as any ),
-                    })
-                  }
-                />
+            {/* 4. Workflow & Editors */}
+            {activeTab === 'workflow' && (
+              <div data-testid="settings-panel-workflow" className="space-y-5">
+                <section className="space-y-1">
+                  <ToggleRow
+                    label="Auto-Advance after tagging"
+                    description="Move automatically to the next photo after assigning a tag via quick keys."
+                    checked={settings.defaultAutoAdvance}
+                    onChange={(v) => onUpdateSettings({ defaultAutoAdvance: v })}
+                  />
+                  <ToggleRow
+                    label="Include subfolders by default"
+                    description="Automatically include nested subfolders when clicking a folder node in the Folders tree."
+                    checked={settings.defaultIncludeSubfolders !== false}
+                    onChange={(v) => onUpdateSettings({ defaultIncludeSubfolders: v })}
+                  />
+                </section>
 
-                {(onExportSessionJson || onImportSessionJson) && (
-                  <div
-                    data-testid="settings-session-backup"
-                    className="pt-4 mt-2 border-t border-neutral-800/80 space-y-2.5"
-                  >
-                    <div>
+                {/* External Photo Editors */}
+                <section className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-4 space-y-3">
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
                       <h3 className="text-xs font-semibold text-neutral-100">
-                        Session Backup &amp; Restore (.json)
+                        External Photo Editors
                       </h3>
-                      <p className="text-[11px] text-neutral-500 mt-0.5">
-                        Export your projects, tags, ratings, rotations, and selections as a lightweight JSON backup, or restore a previously saved session.
+                      <p className="text-[11px] text-neutral-400 mt-1 leading-relaxed">
+                        Link Adobe Photoshop, Adobe Lightroom, or custom desktop editors so you can open selected photos or folders directly from right-click menus.
                       </p>
                     </div>
-                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                      {onExportSessionJson && (
-                        <button
-                          type="button"
-                          data-testid="settings-save-session-btn"
-                          onClick={onExportSessionJson}
-                          className="h-8 px-3.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-                        >
-                          <Download className="w-3.5 h-3.5" />
-                          <span>Save Session (.json)</span>
-                        </button>
-                      )}
-                      {onImportSessionJson && (
-                        <label
-                          data-testid="settings-load-session-btn"
-                          className="h-8 px-3.5 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-neutral-100 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-                        >
-                          <Upload className="w-3.5 h-3.5 text-neutral-300" />
-                          <span>Load Session (.json)</span>
-                          <input
-                            type="file"
-                            accept=".json,application/json"
-                            className="hidden"
-                            onChange={(e) => {
-                              const file = e.target.files?.[0];
-                              if (file) {
-                                onImportSessionJson(file);
-                                e.target.value = '';
-                              }
-                            }}
-                          />
-                        </label>
-                      )}
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        data-testid="editors-scan-btn"
+                        onClick={handleScanEditors}
+                        disabled={scanningEditors}
+                        className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-xs font-medium text-neutral-100 inline-flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer disabled:opacity-60"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 text-amber-400 ${scanningEditors ? 'animate-spin' : ''}`}
+                        />
+                        <span>{scanningEditors ? 'Scanning...' : 'Scan Installed'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="editors-add-custom-btn"
+                        onClick={handleAddCustomEditor}
+                        className="h-8 px-3 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors shrink-0 cursor-pointer"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Add Custom Editor</span>
+                      </button>
                     </div>
                   </div>
-                )}
+
+                  {editorStatusMessage && (
+                    <div
+                      data-testid="editors-status-message"
+                      className={`px-3 py-2 rounded-lg border text-[11px] leading-snug ${
+                        editorStatusTone === 'ok'
+                          ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                          : editorStatusTone === 'warn'
+                            ? 'bg-rose-500/10 border-rose-500/30 text-rose-300'
+                            : 'bg-[#1B1D21] border-neutral-700/70 text-neutral-300'
+                      }`}
+                    >
+                      {editorStatusMessage}
+                    </div>
+                  )}
+                </section>
+
+                <section className="space-y-3">
+                  {(['photoshop', 'lightroom'] as ExternalEditorId[]).map((editorId) => {
+                    const ed = externalEditors[editorId];
+                    const isDetected = Boolean(ed.detected && ed.executablePath.trim());
+                    const isBrowsing = browsingEditorId === editorId;
+                    const placeholderPath =
+                      editorId === 'photoshop'
+                        ? 'C:\\Program Files\\Adobe\\Adobe Photoshop 2025\\Photoshop.exe'
+                        : 'C:\\Program Files\\Adobe\\Adobe Lightroom Classic\\Lightroom.exe';
+                    const description =
+                      editorId === 'photoshop'
+                        ? 'Used for "Open in Photoshop" and "Open in Camera Raw Filter" from photo and folder menus.'
+                        : 'Used for "Open in Lightroom" from Catalog, Loupe, Fullscreen, and Folder menus.';
+
+                    return (
+                      <div
+                        key={editorId}
+                        data-testid={`editor-card-${editorId}`}
+                        className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-4 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2">
+                              <span className="text-xs font-semibold text-neutral-100">
+                                {ed.name}
+                              </span>
+                              <span
+                                data-testid={`editor-status-${editorId}`}
+                                className={`px-2 py-0.5 rounded text-[10px] font-medium border ${
+                                  isDetected
+                                    ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                                    : 'bg-[#1B1D21] text-neutral-400 border-neutral-700/80'
+                                }`}
+                              >
+                                {isDetected ? 'Detected' : 'Not Found'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-neutral-500 mt-0.5">{description}</p>
+                          </div>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              data-testid={`editor-browse-${editorId}`}
+                              onClick={() => handleBrowseEditor(editorId)}
+                              disabled={isBrowsing}
+                              className="h-7 px-2.5 rounded-md bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-[11px] font-medium text-neutral-200 inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                            >
+                              <FolderOpen className="w-3 h-3 text-amber-400" />
+                              <span>{isBrowsing ? 'Opening...' : 'Browse'}</span>
+                            </button>
+                            {ed.executablePath && (
+                              <button
+                                type="button"
+                                data-testid={`editor-clear-${editorId}`}
+                                onClick={() => handleClearEditorPath(editorId)}
+                                className="h-7 px-2 rounded-md bg-[#1B1D21] hover:bg-rose-500/15 border border-neutral-700/80 hover:border-rose-500/40 text-[11px] text-neutral-400 hover:text-rose-300 transition-colors cursor-pointer"
+                                title="Clear path"
+                              >
+                                Clear
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="space-y-1">
+                          <label
+                            htmlFor={`editor-path-${editorId}`}
+                            className="text-[10.5px] font-medium text-neutral-400"
+                          >
+                            Executable Path
+                          </label>
+                          <input
+                            id={`editor-path-${editorId}`}
+                            data-testid={`editor-path-input-${editorId}`}
+                            type="text"
+                            value={ed.executablePath}
+                            onChange={(e) => handleUpdateEditorPath(editorId, e.target.value)}
+                            placeholder={placeholderPath}
+                            className="w-full h-8 px-3 rounded-lg bg-[#141518] border border-neutral-700/80 font-mono text-[11px] text-neutral-200 placeholder:text-neutral-600 focus:outline-none focus:border-amber-500/70"
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {/* User-added Custom External Editors */}
+                  {customEditors.map((ce) => (
+                    <div
+                      key={ce.id}
+                      data-testid={`custom-editor-card-${ce.id}`}
+                      className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-4 space-y-2.5"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <input
+                          type="text"
+                          value={ce.name}
+                          onChange={(e) => handleUpdateCustomEditor(ce.id, { name: e.target.value })}
+                          placeholder="Editor name (e.g. Capture One, Affinity Photo)"
+                          aria-label="Custom editor name"
+                          className="h-7 px-2.5 rounded-md bg-[#141518] border border-neutral-700/80 text-xs font-semibold text-neutral-100 w-56 focus:outline-none focus:border-amber-500/70"
+                        />
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => handleBrowseCustomEditor(ce.id)}
+                            disabled={browsingEditorId === ce.id}
+                            className="h-7 px-2.5 rounded-md bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-[11px] font-medium text-neutral-200 inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                          >
+                            <FolderOpen className="w-3 h-3 text-amber-400" />
+                            <span>{browsingEditorId === ce.id ? 'Opening...' : 'Browse'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveCustomEditor(ce.id)}
+                            aria-label={`Remove ${ce.name}`}
+                            className="h-7 px-2 rounded-md bg-[#1B1D21] hover:bg-rose-500/15 border border-neutral-700/80 hover:border-rose-500/40 text-[11px] text-neutral-400 hover:text-rose-300 inline-flex items-center gap-1 transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            <span>Remove</span>
+                          </button>
+                        </div>
+                      </div>
+                      <input
+                        type="text"
+                        value={ce.executablePath}
+                        onChange={(e) =>
+                          handleUpdateCustomEditor(ce.id, { executablePath: e.target.value })
+                        }
+                        placeholder="Path to editor executable (.exe)"
+                        aria-label={`${ce.name} executable path`}
+                        className="w-full h-8 px-3 rounded-lg bg-[#141518] border border-neutral-700/80 font-mono text-[11px] text-neutral-200 placeholder:text-neutral-600 focus:outline-none focus:border-amber-500/70"
+                      />
+                    </div>
+                  ))}
+                </section>
               </div>
             )}
 
+            {/* 5. Export & Performance */}
+            {activeTab === 'export' && (
+              <div data-testid="settings-panel-export" className="space-y-5">
+                <section className="space-y-1">
+                  <ToggleRow
+                    label="Remember last export directories"
+                    description="Reopen the file manager directly inside your previously selected output folder for Organizer, Contact Sheets, RAW Converter, and Quick Export."
+                    checked={settings.rememberExportDirectories}
+                    onChange={(v) => onUpdateSettings({ rememberExportDirectories: v })}
+                  />
+                  <div className="flex items-center justify-between gap-4 py-3 border-b border-neutral-800/60">
+                    <div>
+                      <div className="text-xs font-semibold text-neutral-100">
+                        Quick Export (Ctrl+E) for RAW+JPG Pairs
+                      </div>
+                      <div className="text-[11px] text-neutral-500 mt-0.5">
+                        Choose which file(s) are dropped into the destination folder when exporting paired shots.
+                      </div>
+                    </div>
+                    <select
+                      value={settings.quickExportRawPairMode}
+                      onChange={(e) =>
+                        onUpdateSettings({
+                          quickExportRawPairMode: e.target.value as StudioSettings['quickExportRawPairMode'],
+                        })
+                      }
+                      className="h-8 px-2.5 rounded-lg bg-[#0F1012] border border-neutral-700/80 text-xs text-neutral-100 focus:outline-none focus:border-amber-500/70"
+                    >
+                      <option value="both">Both RAW + JPG</option>
+                      <option value="jpg_only">JPG Only</option>
+                      <option value="raw_only">RAW Only</option>
+                    </select>
+                  </div>
+                </section>
+
+                {/* RAW Engine & Cache Card */}
+                <section
+                  data-testid="settings-raw-engine-cache-card"
+                  className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-4 space-y-4"
+                >
+                  <div>
+                    <h3 className="text-xs font-semibold text-neutral-100">RAW Engine &amp; Cache</h3>
+                    <p className="text-[11px] text-neutral-500 mt-0.5">
+                      Control embedded RAW preview concurrency and reclaim memory/disk used by cached thumbnails.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 py-2 border-y border-neutral-800/60">
+                    <div>
+                      <div className="text-xs font-medium text-neutral-200">
+                        Preview Extraction Concurrency
+                      </div>
+                      <div className="text-[11px] text-neutral-500">
+                        Lower values reduce RAM usage on very large RAW folders.
+                      </div>
+                    </div>
+                    <div
+                      role="group"
+                      aria-label="Preview Extraction Concurrency"
+                      className="flex items-center gap-1 p-0.5 rounded-lg bg-[#141518] border border-neutral-800"
+                    >
+                      {(['auto', 2, 4] as const).map((opt) => {
+                        const active = (settings.rawPreviewConcurrency ?? 'auto') === opt;
+                        return (
+                          <button
+                            key={String(opt)}
+                            type="button"
+                            data-testid={`settings-concurrency-${opt}`}
+                            onClick={() => onUpdateSettings({ rawPreviewConcurrency: opt })}
+                            className={`h-7 px-3 rounded-md text-[11px] font-medium st-seg-btn cursor-pointer ${
+                              active
+                                ? 'bg-[#1B1D21] text-white border border-neutral-700/80'
+                                : 'text-neutral-400 hover:text-neutral-200 border border-transparent'
+                            }`}
+                          >
+                            {opt === 'auto' ? 'Auto' : String(opt)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-medium text-neutral-200">Thumbnail &amp; Preview Cache</div>
+                      <div
+                        data-testid="settings-cache-size-readout"
+                        className="text-[11px] font-mono tabular-nums text-neutral-400 mt-0.5"
+                      >
+                        {cacheBytes !== null
+                          ? `${formatBytes(cacheBytes)} disk cache · ${cacheEntries} in-memory entries`
+                          : `${cacheEntries} in-memory preview entries`}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="settings-clear-cache-btn"
+                      disabled={clearingCache}
+                      onClick={() => void handleClearThumbnailCache()}
+                      className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-xs font-medium text-neutral-100 inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      <Trash2 className="w-3.5 h-3.5 text-neutral-300" />
+                      <span>{clearingCache ? 'Clearing…' : 'Clear Thumbnail Cache'}</span>
+                    </button>
+                  </div>
+
+                  {cacheStatusMsg && (
+                    <div className="text-[11px] text-emerald-300">{cacheStatusMsg}</div>
+                  )}
+                </section>
+              </div>
+            )}
+
+            {/* 6. Diagnostics (intact) */}
             {activeTab === 'diagnostics' && (
               <div
                 data-testid="settings-panel-diagnostics"
@@ -1522,14 +1867,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <h3 className="text-xs font-semibold text-neutral-100">
-                          App Updates
-                        </h3>
+                        <h3 className="text-xs font-semibold text-neutral-100">App Updates</h3>
                         <span
                           data-testid="settings-app-version"
                           className="px-1.5 py-0.5 rounded bg-[#1B1D21] border border-neutral-700/70 text-[10px] font-mono tabular-nums text-neutral-300"
                         >
-                          v{updateStatus?.currentVersion || '0.1.0'}
+                          v{appVersion}
                         </span>
                       </div>
                       <p
@@ -1594,16 +1937,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <h3 className="text-xs font-semibold text-neutral-100">
-                          Diagnostics & Debug Log
+                          Diagnostics &amp; Debug Log
                         </h3>
                         <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold uppercase tracking-wide bg-amber-500/15 text-amber-300 border border-amber-500/30">
                           Beta
                         </span>
                       </div>
                       <p className="text-[11px] text-neutral-400 mt-1 leading-relaxed">
-                        Bounded in-memory buffer (last 800 entries) plus rolling desktop file log
-                        for imports, RAW previews, window state, drag-and-drop, clipboard, and
-                        errors. Shortcut: <span className="font-mono text-neutral-300">Ctrl+Shift+D</span>.
+                        Bounded in-memory buffer (last 800 entries) plus rolling desktop file log for imports, RAW previews, window state, drag-and-drop, clipboard, and errors. Shortcut:{' '}
+                        <span className="font-mono text-neutral-300">Ctrl+Shift+D</span>.
                       </p>
                     </div>
                     <span className="px-2 py-0.5 rounded-md bg-[#1B1D21] border border-neutral-700/70 text-[10.5px] font-mono tabular-nums text-neutral-300 shrink-0">
@@ -1611,7 +1953,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </span>
                   </div>
 
-                  {/* Action Buttons */}
                   <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
@@ -1651,7 +1992,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   </div>
 
-                  {/* Category Filters + Search */}
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-neutral-800/70">
                     <div className="flex flex-wrap items-center gap-1">
                       <button
@@ -1702,7 +2042,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   )}
                 </section>
 
-                {/* Scrollable Monospace Log Viewer */}
                 <div
                   ref={diagListRef}
                   data-testid="diagnostics-log-list"
@@ -1734,9 +2073,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               className="px-2 py-1 rounded-md bg-[#121316] border border-neutral-800/60 hover:border-neutral-700/80 break-words"
                             >
                               <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="text-neutral-500 tabular-nums shrink-0">
-                                  {tsLabel}
-                                </span>
+                                <span className="text-neutral-500 tabular-nums shrink-0">{tsLabel}</span>
                                 <span className="px-1 rounded text-[9px] font-semibold bg-neutral-800 text-neutral-300 border border-neutral-700/70 shrink-0">
                                   {entry.source}
                                 </span>
@@ -1748,9 +2085,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                                 <span className="px-1 rounded text-[9px] uppercase bg-neutral-900 text-neutral-400 border border-neutral-800 shrink-0">
                                   {entry.category}
                                 </span>
-                                <span className="text-neutral-100 min-w-0 flex-1">
-                                  {entry.message}
-                                </span>
+                                <span className="text-neutral-100 min-w-0 flex-1">{entry.message}</span>
                               </div>
                               {entry.detail && (
                                 <div className="text-neutral-400 mt-0.5 pl-1 border-l border-neutral-700/70 text-[10px] whitespace-pre-wrap break-all">
@@ -1765,6 +2100,114 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               </div>
             )}
+
+            {/* 7. About */}
+            {activeTab === 'about' && (
+              <div data-testid="settings-panel-about" className="space-y-5">
+                <section className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-5 space-y-3">
+                  <div className="flex items-center gap-3.5">
+                    <div className="w-12 h-12 rounded-xl bg-[#1B1D21] border border-neutral-700/80 flex items-center justify-center shrink-0">
+                      <Aperture className="w-6 h-6 text-[var(--st-accent)]" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-xl font-brand text-white tracking-tight">LumiRaw</h3>
+                        <span
+                          data-testid="about-version-badge"
+                          className="px-2 py-0.5 rounded bg-[#1B1D21] border border-neutral-700/80 font-mono text-[11px] tabular-nums text-neutral-200"
+                        >
+                          v{appVersion}
+                        </span>
+                      </div>
+                      <p className="text-xs text-neutral-400 mt-0.5 leading-relaxed">
+                        A fast, local-first desktop RAW photo culling, tagging, contact sheet, and batch conversion studio built for photographers.
+                      </p>
+                    </div>
+                  </div>
+                </section>
+
+                {/* Creator & Links Card */}
+                <section
+                  data-testid="about-creator-card"
+                  className="rounded-xl bg-[#0F1012] border border-neutral-800/80 p-4 space-y-3.5"
+                >
+                  <div className="text-[10.5px] font-semibold uppercase tracking-wider text-neutral-500">
+                    Creator &amp; Links
+                  </div>
+
+                  <div className="space-y-2.5 text-xs">
+                    <div className="flex items-center justify-between gap-3 py-1.5 border-b border-neutral-800/60">
+                      <span className="text-neutral-400">Designed &amp; Built by</span>
+                      <span className="font-semibold text-neutral-100">Hani Asef</span>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 py-1.5 border-b border-neutral-800/60">
+                      <span className="text-neutral-400">Open Source (GitHub)</span>
+                      <button
+                        type="button"
+                        data-testid="about-github-link"
+                        onClick={() => void openExternalUrl(GITHUB_REPO_URL)}
+                        className="font-mono text-[11px] text-[var(--st-accent-text)] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <span>haniscript-cmd/LumiRAW</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </button>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-3 py-1.5">
+                      <span className="text-neutral-400">Contact on Telegram</span>
+                      <button
+                        type="button"
+                        data-testid="about-telegram-link"
+                        onClick={() => void openExternalUrl(TELEGRAM_URL)}
+                        className="font-mono text-[11px] text-[var(--st-accent-text)] hover:underline inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <MessageCircle className="w-3 h-3" />
+                        <span>@Haniasef</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="pt-2 flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="about-report-issue-btn"
+                      onClick={() => void openExternalUrl(GITHUB_ISSUES_URL)}
+                      className="h-8 px-3.5 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-xs font-medium text-neutral-100 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5 text-neutral-300" />
+                      <span>Report an Issue</span>
+                    </button>
+                    {onCheckForUpdates && (
+                      <button
+                        type="button"
+                        data-testid="about-check-updates-btn"
+                        disabled={updateStatus?.state === 'checking' || updateStatus?.state === 'downloading'}
+                        onClick={() => onCheckForUpdates()}
+                        className="h-8 px-3.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-60 text-neutral-950 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${updateStatus?.state === 'checking' ? 'animate-spin' : ''}`}
+                        />
+                        <span>
+                          {updateStatus?.state === 'checking' ? 'Checking…' : 'Check for Updates'}
+                        </span>
+                      </button>
+                    )}
+                  </div>
+
+                  {updateStatus?.message && (
+                    <div className="text-[11px] text-neutral-400">{updateStatus.message}</div>
+                  )}
+                </section>
+
+                {/* Credits / Tech Stack Footer */}
+                <div className="px-1 pt-1 text-[11px] text-neutral-500 flex flex-wrap items-center justify-between gap-2">
+                  <span>Powered by Electron, React, and LibRaw.</span>
+                  <span className="font-mono text-[10.5px]">MIT / Open Source</span>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -1773,34 +2216,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           <div className="flex items-center gap-2.5">
             <button
               type="button"
-              onClick={onResetSettings}
-              className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-xs text-neutral-300 inline-flex items-center gap-1.5 cursor-pointer"
+              data-testid="settings-reset-defaults-btn"
+              onClick={handleResetClick}
+              className={`h-8 px-3 rounded-lg border text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                confirmingReset
+                  ? 'bg-rose-500/20 border-rose-500/50 text-rose-200 font-semibold'
+                  : 'bg-[#1B1D21] hover:bg-neutral-800 border-neutral-700/80 text-neutral-300'
+              }`}
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              Reset Defaults ({DEFAULT_STUDIO_SETTINGS.themeId})
+              <span>{confirmingReset ? 'Confirm Reset' : 'Reset Defaults'}</span>
             </button>
             <span className="hidden sm:inline font-mono text-[10.5px] text-neutral-500 tabular-nums">
-              LumiRaw v{updateStatus?.currentVersion || '0.1.0'}
+              LumiRaw v{appVersion}
             </span>
           </div>
           <div className="flex items-center gap-2">
-            {onCheckForUpdates && activeTab !== 'diagnostics' && (
-              <button
-                type="button"
-                data-testid="settings-footer-check-updates-btn"
-                disabled={updateStatus?.state === 'checking' || updateStatus?.state === 'downloading'}
-                onClick={() => {
-                  setActiveTab('diagnostics');
-                  onCheckForUpdates();
-                }}
-                className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 disabled:opacity-60 border border-neutral-700/80 text-xs text-neutral-200 inline-flex items-center gap-1.5 cursor-pointer"
-              >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 ${updateStatus?.state === 'checking' ? 'animate-spin' : ''}`}
-                />
-                <span>Check for Updates</span>
-              </button>
-            )}
             <button
               type="button"
               onClick={onClose}
@@ -1820,8 +2251,14 @@ const ToggleRow: React.FC<{
   description: string;
   checked: boolean;
   onChange: (next: boolean) => void;
-}> = ({ label, description, checked, onChange }) => (
-  <div className="flex items-start justify-between gap-4 py-2.5 border-b border-neutral-800/60">
+  testId?: string;
+  noBorder?: boolean;
+}> = ({ label, description, checked, onChange, testId, noBorder }) => (
+  <div
+    className={`flex items-start justify-between gap-4 py-2.5 ${
+      noBorder ? '' : 'border-b border-neutral-800/60'
+    }`}
+  >
     <div className="min-w-0">
       <div className="text-xs font-semibold text-neutral-100">{label}</div>
       <div className="text-[11px] text-neutral-500 mt-0.5">{description}</div>
@@ -1830,6 +2267,7 @@ const ToggleRow: React.FC<{
       type="button"
       role="switch"
       aria-checked={checked}
+      data-testid={testId}
       onClick={() => onChange(!checked)}
       className={`w-10 h-5.5 rounded-full p-0.5 transition-colors shrink-0 cursor-pointer ${
         checked ? 'bg-amber-500' : 'bg-neutral-700'

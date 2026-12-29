@@ -633,6 +633,42 @@ ipcMain.handle('fs:revealInExplorer', async (_event, targetPath) => {
   }
 });
 
+ipcMain.handle('shell:openExternal', async (_event, rawUrl) => {
+  if (!isNonEmptyString(rawUrl)) return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:' && parsed.protocol !== 'mailto:') {
+      return false;
+    }
+    await shell.openExternal(parsed.toString());
+    return true;
+  } catch {
+    return false;
+  }
+});
+
+ipcMain.handle('cache:getSizeBytes', async () => {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      return await mainWindow.webContents.session.getCacheSize();
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
+});
+
+ipcMain.handle('cache:clear', async () => {
+  try {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      await mainWindow.webContents.session.clearCache();
+    }
+    return true;
+  } catch {
+    return false;
+  }
+});
+
 ipcMain.handle('fs:getDefaultProjectsDir', async () => {
   try {
     return path.join(app.getPath('documents'), 'LumiRAW Projects');
@@ -1012,9 +1048,15 @@ ipcMain.handle('editors:scan', async () => {
 });
 
 ipcMain.handle('editors:browse', async (_event, editorKind) => {
-  const isLr = String(editorKind || '').toLowerCase() === 'lightroom';
+  const kind = String(editorKind || '').toLowerCase();
+  const title =
+    kind === 'lightroom'
+      ? 'Locate Adobe Lightroom executable'
+      : kind === 'photoshop'
+        ? 'Locate Adobe Photoshop executable'
+        : 'Locate external photo editor executable';
   const result = await dialog.showOpenDialog(mainWindow || undefined, {
-    title: isLr ? 'Locate Adobe Lightroom executable' : 'Locate Adobe Photoshop executable',
+    title,
     properties: ['openFile'],
     filters: [{ name: 'Executable Files', extensions: ['exe'] }],
   });
@@ -1340,6 +1382,17 @@ ipcMain.handle('updater:installNow', async () => {
     const msg = err && err.message ? err.message : String(err);
     writeMainLog('error', 'app', '[Updater] quitAndInstall failed', msg);
     return { ok: false, error: msg };
+  }
+});
+
+ipcMain.handle('updater:setAutoInstallOnQuit', async (_event, enabled) => {
+  const updater = getOrInitAutoUpdater();
+  if (!updater) return false;
+  try {
+    updater.autoInstallOnAppQuit = Boolean(enabled);
+    return true;
+  } catch {
+    return false;
   }
 });
 

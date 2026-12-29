@@ -445,7 +445,7 @@
 }
 
 /* ============================================================================
-   Lightweight GPU-Accelerated UI Motion System (150ms-200ms)
+   Lightweight GPU-Accelerated UI Motion System (150ms-220ms)
    Uses ONLY transform, opacity, and CSS grid-template-rows (never JS height).
    Strictly excluded from VirtualPhotoGrid cards to preserve 60fps scrolling.
    ============================================================================ */
@@ -453,7 +453,25 @@
 :root {
   --st-ease-crisp: cubic-bezier(0.2, 0.8, 0.2, 1);
   --st-dur-fast: 150ms;
-  --st-dur-med: 190ms;
+  --st-dur-med: 200ms;
+}
+
+/* Sliding active tab / segmented control indicator */
+.st-slide-indicator {
+  transition:
+    transform var(--st-dur-med) var(--st-ease-crisp),
+    width var(--st-dur-med) var(--st-ease-crisp),
+    height var(--st-dur-med) var(--st-ease-crisp),
+    opacity var(--st-dur-fast) var(--st-ease-crisp);
+  will-change: transform, width, height;
+}
+
+/* Smooth sidebar / inspector drawer width transitions (disabled during active drag resize) */
+.st-sidebar-slide {
+  transition:
+    width var(--st-dur-med) var(--st-ease-crisp),
+    opacity var(--st-dur-fast) var(--st-ease-crisp);
+  will-change: width;
 }
 
 /* Collapsible card & sidebar group reveal via grid-template-rows: 0fr -> 1fr */
@@ -478,11 +496,11 @@
   min-height: 0;
 }
 
-/* Crisp GPU-composited modal, backdrop, and dropdown entrance animations */
+/* Crisp GPU-composited modal, backdrop, menu, banner, and dropdown entrance animations */
 @keyframes stModalEnter {
   from {
     opacity: 0;
-    transform: translate3d(0, 6px, 0) scale(0.985);
+    transform: translate3d(0, 6px, 0) scale(0.97);
   }
   to {
     opacity: 1;
@@ -499,10 +517,32 @@
   }
 }
 
+@keyframes stMenuEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -3px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes stBannerEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, -4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 @keyframes stDropdownEnter {
   from {
     opacity: 0;
-    transform: translate3d(0, -4px, 0) scale(0.98);
+    transform: translate3d(0, -4px, 0) scale(0.97);
   }
   to {
     opacity: 1;
@@ -516,6 +556,14 @@
 
 .st-backdrop-enter {
   animation: stBackdropEnter var(--st-dur-fast) var(--st-ease-crisp) both;
+}
+
+.st-menu-enter {
+  animation: stMenuEnter var(--st-dur-fast) var(--st-ease-crisp) both;
+}
+
+.st-banner-enter {
+  animation: stBannerEnter var(--st-dur-med) var(--st-ease-crisp) both;
 }
 
 .st-dropdown-enter {
@@ -540,17 +588,32 @@
     opacity var(--st-dur-fast) var(--st-ease-crisp);
 }
 
-/* Respect user reduced-motion preferences globally */
+/* App-level instant animation kill-switch toggled from Settings -> Appearance */
+.reduce-motion *,
+.reduce-motion *::before,
+.reduce-motion *::after {
+  transition-duration: 0.001ms !important;
+  animation-duration: 0.001ms !important;
+  animation-delay: 0ms !important;
+  scroll-behavior: auto !important;
+}
+
+/* Respect OS reduced-motion preferences globally */
 @media (prefers-reduced-motion: reduce) {
   .st-collapse,
   .st-chevron,
-  .st-seg-btn {
+  .st-seg-btn,
+  .st-slide-indicator,
+  .st-sidebar-slide {
     transition: none !important;
   }
   .st-modal-enter,
   .st-backdrop-enter,
+  .st-menu-enter,
+  .st-banner-enter,
   .st-dropdown-enter {
     animation: none !important;
   }
 }
+
 

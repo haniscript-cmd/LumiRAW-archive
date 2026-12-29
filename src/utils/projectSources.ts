@@ -255,6 +255,49 @@ export function discoverSubfoldersFromFileList(
 }
 
 /**
+ * Computes a contiguous inclusive range of folder IDs in visible tree order
+ * between `anchorId` and `targetId`. Falls back to `[targetId]` if anchor is missing.
+ */
+export function computeFolderRangeSelection(
+  orderedIds: string[],
+  anchorId: string | null | undefined,
+  targetId: string
+): string[] {
+  if (!anchorId) return [targetId];
+  const aIdx = orderedIds.indexOf(anchorId);
+  const tIdx = orderedIds.indexOf(targetId);
+  if (aIdx === -1 || tIdx === -1) return [targetId];
+  const start = Math.min(aIdx, tIdx);
+  const end = Math.max(aIdx, tIdx);
+  return orderedIds.slice(start, end + 1);
+}
+
+/**
+ * Filters photos to one or more selected folder sources in the Folder Tree.
+ * When `selectedFolderIds` is empty, returns all photos unchanged.
+ * When `includeSubfolders` is true, also includes photos belonging to any descendant source.
+ */
+export function filterPhotosByFolderIds(
+  photos: PhotoAsset[],
+  sources: ProjectSource[],
+  selectedFolderIds: readonly string[],
+  includeSubfolders = true
+): PhotoAsset[] {
+  if (!selectedFolderIds || selectedFolderIds.length === 0) return photos;
+  const allowedIds = new Set<string>();
+  for (const id of selectedFolderIds) {
+    if (!id) continue;
+    allowedIds.add(id);
+    if (includeSubfolders) {
+      const descendants = getDescendantSourceIds(sources, id);
+      for (const descId of descendants) allowedIds.add(descId);
+    }
+  }
+  if (allowedIds.size === 0) return photos;
+  return photos.filter((p) => Boolean(p.sourceId && allowedIds.has(p.sourceId)));
+}
+
+/**
  * Filters photos to a selected folder source in the Folder Tree.
  * When `selectedFolderId` is null/empty, returns all photos unchanged.
  * When `includeSubfolders` is true, also includes photos belonging to any descendant source.
@@ -266,12 +309,7 @@ export function filterPhotosByFolderSelection(
   includeSubfolders = true
 ): PhotoAsset[] {
   if (!selectedFolderId) return photos;
-  const allowedIds = new Set<string>([selectedFolderId]);
-  if (includeSubfolders) {
-    const descendants = getDescendantSourceIds(sources, selectedFolderId);
-    for (const id of descendants) allowedIds.add(id);
-  }
-  return photos.filter((p) => Boolean(p.sourceId && allowedIds.has(p.sourceId)));
+  return filterPhotosByFolderIds(photos, sources, [selectedFolderId], includeSubfolders);
 }
 
 /**

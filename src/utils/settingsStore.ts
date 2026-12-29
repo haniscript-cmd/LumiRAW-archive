@@ -8,6 +8,13 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   themeId: 'dark-lime',
   defaultAutoAdvance: true,
   confirmBeforeBulkDelete: true,
+  autoSaveProject: true,
+  autoCheckUpdatesOnLaunch: true,
+  silentInstallUpdatesOnRestart: true,
+  enableUiAnimations: true,
+  showLiveExifInStatusBar: true,
+  defaultIncludeSubfolders: true,
+  rawPreviewConcurrency: 'auto',
   defaultGridDisplayMode: 'grid',
   defaultGridSortBy: 'filename',
   defaultGridSortDir: 'asc',
@@ -23,6 +30,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
     photoshop: { ...DEFAULT_EXTERNAL_EDITORS.photoshop },
     lightroom: { ...DEFAULT_EXTERNAL_EDITORS.lightroom },
   },
+  customEditors: [],
 };
 
 export function loadStudioSettings(): StudioSettings {

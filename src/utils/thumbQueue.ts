@@ -13,6 +13,7 @@ export interface PrioritizedTask<T> {
 export interface PrioritizedQueueController<T> {
   enqueue: (task: PrioritizedTask<T>) => Promise<T>;
   prioritize: (visibleIds: string[]) => void;
+  setMaxConcurrency: (limit: number) => void;
   cancelAll: () => void;
   getStats: () => { active: number; queued: number; maxConcurrency: number };
 }
@@ -20,7 +21,7 @@ export interface PrioritizedQueueController<T> {
 export function createPrioritizedQueue<T = unknown>(
   maxConcurrency = 4
 ): PrioritizedQueueController<T> {
-  const safeLimit = Math.max(1, Math.min(8, Math.floor(maxConcurrency) || 4));
+  let safeLimit = Math.max(1, Math.min(8, Math.floor(maxConcurrency) || 4));
   const pending: Array<{
     id: string;
     run: (signal: AbortSignal) => Promise<T>;
@@ -108,6 +109,11 @@ export function createPrioritizedQueue<T = unknown>(
         }
         sortPending();
       }
+    },
+
+    setMaxConcurrency(limit) {
+      safeLimit = Math.max(1, Math.min(8, Math.floor(limit) || 4));
+      pump();
     },
 
     cancelAll() {

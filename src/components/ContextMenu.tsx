@@ -73,7 +73,7 @@ const MenuList: React.FC<MenuListProps> = ({
       onWheel={(e) => {
         e.stopPropagation();
       }}
-      className="fixed min-w-[220px] max-w-[296px] max-h-[calc(100vh-16px)] overflow-y-auto overscroll-contain rounded-xl bg-[#141518] border border-neutral-700/80 shadow-2xl py-1 select-none"
+      className="fixed min-w-[220px] max-w-[296px] max-h-[calc(100vh-16px)] overflow-y-auto overscroll-contain rounded-xl bg-[#141518] border border-neutral-700/80 shadow-2xl py-1 select-none st-menu-enter"
     >
       {items.map((item, idx) => {
         if (item.type === 'separator') {

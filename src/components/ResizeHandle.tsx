@@ -5,6 +5,7 @@ interface ResizeHandleProps {
   direction: 'horizontal' | 'vertical';
   onDragDelta: (deltaPx: number, clientPos?: number) => void;
   onReset?: () => void;
+  onDragStateChange?: (dragging: boolean) => void;
   ariaLabel?: string;
   testId?: string;
   className?: string;
@@ -15,6 +16,7 @@ export const ResizeHandle: React.FC<ResizeHandleProps> = React.memo(
     direction,
     onDragDelta,
     onReset,
+    onDragStateChange,
     ariaLabel = 'Resize panel',
     testId,
     className = '',
@@ -25,6 +27,8 @@ export const ResizeHandle: React.FC<ResizeHandleProps> = React.memo(
     const rafIdRef = useRef<number | null>(null);
     const onDragDeltaRef = useRef(onDragDelta);
     onDragDeltaRef.current = onDragDelta;
+    const onDragStateChangeRef = useRef(onDragStateChange);
+    onDragStateChangeRef.current = onDragStateChange;
 
     const handleMouseDown = useCallback(
       (e: React.MouseEvent) => {
@@ -39,6 +43,7 @@ export const ResizeHandle: React.FC<ResizeHandleProps> = React.memo(
     );
 
     useEffect(() => {
+      onDragStateChangeRef.current?.(dragging);
       if (!dragging) return;
 
       const flushDelta = () => {

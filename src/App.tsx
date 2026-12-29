@@ -97,6 +97,7 @@ import {
 } from './utils/xmpSidecar';
 import {
   launchExternalEditor,
+  launchExternalEditorByPath,
   normalizeExternalEditors,
 } from './utils/externalEditors';
 import { ExternalEditorId } from './types/studio';
@@ -157,7 +158,7 @@ import {
   discoverSubfoldersFromFileList,
   ensureProjectSources,
   filterPhotosByEnabledSources,
-  filterPhotosByFolderSelection,
+  filterPhotosByFolderIds,
   findParentSourceForFolder,
   groupScannedEntriesBySubfolder,
   mergeIncomingSourcePhotos,
@@ -182,6 +183,7 @@ import {
 import { GlobalSearchBar } from './components/GlobalSearchBar';
 import { LumiLogo } from './components/LumiLogo';
 import { SettingsModal } from './components/SettingsModal';
+import { SlidingIndicator } from './components/SlidingIndicator';
 import { SubfolderPickerModal } from './components/SubfolderPickerModal';
 import { TagAvatarCropModal } from './components/TagAvatarCropModal';
 import { CompareView } from './components/CompareView';
@@ -283,9 +285,15 @@ export default function App() {
   const [folderName, setFolderName] = useState<string>('Catalog_1');
   const [dirHandle, setDirHandle] = useState<any | null>(null);
   const [projectSources, setProjectSources] = useState<ProjectSource[]>([]);
-  const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
-  const [includeSubfolders, setIncludeSubfolders] = useState<boolean>(true);
+  const [selectedFolderIds, setSelectedFolderIds] = useState<string[]>([]);
+  const selectedFolderId = selectedFolderIds[0] ?? null;
+  const [includeSubfolders, setIncludeSubfolders] = useState<boolean>(
+    () => loadStudioSettings().defaultIncludeSubfolders !== false
+  );
   const [sidebarTopTab, setSidebarTopTab] = useState<'catalog' | 'folders'>('catalog');
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const workspaceNavRef = useRef<HTMLElement | null>(null);
+  const viewModeGroupRef = useRef<HTMLDivElement | null>(null);
   const [offlineSourceIds, setOfflineSourceIds] = useState<Set<string>>(() => new Set());
   const [unseenSourceIds, setUnseenSourceIds] = useState<Set<string>>(() => new Set());
   const [rejectedSubfolders, setRejectedSubfolders] = useState<string[]>([]);
@@ -345,6 +353,13 @@ export default function App() {
   }, [studioSettings.fonts]);
 
   useEffect(() => {
+    document.documentElement.classList.toggle(
+      'reduce-motion',
+      studioSettings.enableUiAnimations === false
+    );
+  }, [studioSettings.enableUiAnimations]);
+
+  useEffect(() => {
     return startNativeBridgeHeartbeat();
   }, []);
 
@@ -378,6 +393,38 @@ export default function App() {
       unsubscribe();
     };
   }, []);
+
+  // Sync silent install-on-quit updater preference with Electron main process
+  useEffect(() => {
+    const native = getLumiNative();
+    if (!native?.updater?.setAutoInstallOnQuit) return;
+    void native.updater
+      .setAutoInstallOnQuit(studioSettings.silentInstallUpdatesOnRestart !== false)
+      .catch(() => {});
+  }, [studioSettings.silentInstallUpdatesOnRestart]);
+
+  // Non-intrusive automatic update check shortly after launch (Electron only)
+  const autoUpdateCheckRanRef = useRef(false);
+  useEffect(() => {
+    if (autoUpdateCheckRanRef.current) return;
+    autoUpdateCheckRanRef.current = true;
+    const native = getLumiNative();
+    if (!native?.updater || studioSettings.autoCheckUpdatesOnLaunch === false) return;
+    const timer = window.setTimeout(() => {
+      void native.updater
+        ?.checkForUpdates()
+        .then((res) => {
+          if (res) {
+            setUpdateStatus(res);
+            if (res.state === 'available' || res.state === 'downloaded') {
+              setUpdateToastDismissed(false);
+            }
+          }
+        })
+        .catch(() => {});
+    }, 3000);
+    return () => window.clearTimeout(timer);
+  }, [studioSettings.autoCheckUpdatesOnLaunch]);
 
   // Resolve Electron default projects directory (<Documents>/LumiRAW Projects)
   useEffect(() => {
@@ -489,6 +536,10 @@ export default function App() {
 
   // Bounded RAW thumbnail queue (strict max concurrency = 4) with viewport prioritization
   const rawThumbQueueRef = useRef(createPrioritizedQueue<void>(4));
+  useEffect(() => {
+    const limit = studioSettings.rawPreviewConcurrency === 2 ? 2 : 4;
+    rawThumbQueueRef.current.setMaxConcurrency(limit);
+  }, [studioSettings.rawPreviewConcurrency]);
   const pendingPhotoDimsRef = useRef<Map<string, { width: number; height: number }>>(new Map());
   const photoDimsFlushTimerRef = useRef<number | null>(null);
 
@@ -968,7 +1019,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!isSessionRestored || isImportingBatch) return;
+    if (!isSessionRestored || isImportingBatch || studioSettings.autoSaveProject === false) return;
 
     let idleId: number | null = null;
     const timer = window.setTimeout(() => {
@@ -1037,6 +1088,7 @@ export default function App() {
     thumbnailSize,
     activeProjectId,
     projects.length,
+    studioSettings.autoSaveProject,
   ]);
 
   // Hide photos belonging to toggled-off sources without deleting their tags or metadata
@@ -1045,16 +1097,16 @@ export default function App() {
     [photos, liveProjectSources]
   );
 
-  // Narrow further by selected node in Folder Tree (combines cleanly with all Catalog & Tag filters)
+  // Narrow further by selected node(s) in Folder Tree (combines cleanly with all Catalog & Tag filters)
   const folderScopedPhotos = useMemo(
     () =>
-      filterPhotosByFolderSelection(
+      filterPhotosByFolderIds(
         visibleSourcePhotos,
         liveProjectSources,
-        selectedFolderId,
+        selectedFolderIds,
         includeSubfolders
       ),
-    [visibleSourcePhotos, liveProjectSources, selectedFolderId, includeSubfolders]
+    [visibleSourcePhotos, liveProjectSources, selectedFolderIds, includeSubfolders]
   );
 
   // Compute visible filtered AND sorted photos (including disabled sources, folder tree, file type, excluded tags, rating & EXIF facets)
@@ -1091,15 +1143,21 @@ export default function App() {
 
   const activeFilterChips = useMemo(() => {
     const chips: Array<{ id: string; label: string; tone?: 'amber' | 'rose' | 'sky'; onRemove: () => void }> = [];
-    if (selectedFolderId) {
-      const folderNode = liveProjectSources.find((s) => s.id === selectedFolderId);
+    if (selectedFolderIds.length === 1) {
+      const folderNode = liveProjectSources.find((s) => s.id === selectedFolderIds[0]);
       if (folderNode) {
         chips.push({
-          id: `folder-${selectedFolderId}`,
+          id: `folder-${selectedFolderIds[0]}`,
           label: `Folder: ${folderNode.name}`,
-          onRemove: () => setSelectedFolderId(null),
+          onRemove: () => setSelectedFolderIds([]),
         });
       }
+    } else if (selectedFolderIds.length > 1) {
+      chips.push({
+        id: 'folders-multi',
+        label: `Folders: ${selectedFolderIds.length} selected`,
+        onRemove: () => setSelectedFolderIds([]),
+      });
     }
     if (filterMode === 'untagged') {
       chips.push({ id: 'mode-untagged', label: 'Untagged', onRemove: () => setFilterMode('all') });
@@ -1173,7 +1231,19 @@ export default function App() {
       });
     }
     return chips;
-  }, [filterMode, ratingFilter, exifFacetFilter, selectedCategoryIds, excludedCategoryIds, formatFilter, searchQuery, categories]);
+  }, [
+    selectedFolderIds,
+    liveProjectSources,
+    filterMode,
+    ratingFilter,
+    exifFacetFilter,
+    fileTypeFilter,
+    selectedCategoryIds,
+    excludedCategoryIds,
+    formatFilter,
+    searchQuery,
+    categories,
+  ]);
 
   // Track previous filteredPhotos so removing a photo from a filtered category advances to the next photo at the same index instead of jumping to index 0
   const prevFilteredPhotosRef = useRef<PhotoAsset[]>(filteredPhotos);
@@ -1259,7 +1329,7 @@ export default function App() {
         setProjectSources(ensured.sources);
         setRejectedSubfolders(target.rejectedSubfolders || []);
         setPendingNewSubfolders([]);
-        setSelectedFolderId(null);
+        setSelectedFolderIds([]);
         setFileTypeFilter({ kind: 'all' });
         setCategories(target.categories);
         setPhotos(ensured.photos);
@@ -1330,7 +1400,7 @@ export default function App() {
         setProjectSources([]);
         setRejectedSubfolders([]);
         setPendingNewSubfolders([]);
-        setSelectedFolderId(null);
+        setSelectedFolderIds([]);
         setFileTypeFilter({ kind: 'all' });
         setCategories(freshCategories);
         setPhotos([]);
@@ -1465,7 +1535,7 @@ export default function App() {
     setProjectSources(hydrated.sources || []);
     setRejectedSubfolders(hydrated.rejectedSubfolders || []);
     setPendingNewSubfolders([]);
-    setSelectedFolderId(null);
+    setSelectedFolderIds([]);
     setFileTypeFilter({ kind: 'all' });
     setCategories(hydrated.categories);
     setPhotos([]);
@@ -3870,12 +3940,10 @@ export default function App() {
       const res = removeProjectSource(projectSources, photos, sourceId);
       setProjectSources(res.nextSources);
       setPhotos(res.nextPhotos);
-      if (selectedFolderId === sourceId) {
-        setSelectedFolderId(null);
-      }
+      setSelectedFolderIds((prev) => prev.filter((id) => id !== sourceId));
       notifyStatus(`Removed folder from project (${res.removedCount} photo${res.removedCount === 1 ? '' : 's'} cleared from catalog).`);
     },
-    [projectSources, photos, selectedFolderId, notifyStatus]
+    [projectSources, photos, notifyStatus]
   );
 
   const handleResyncProjectSource = useCallback(
@@ -4274,7 +4342,7 @@ export default function App() {
   }, []);
   const handleClearAllFilters = useCallback(() => {
     setFilterMode('all');
-    setSelectedFolderId(null);
+    setSelectedFolderIds([]);
     setSelectedCategoryIds([]);
     setExcludedCategoryIds([]);
     setRatingFilter(null);
@@ -4284,17 +4352,24 @@ export default function App() {
     setSearchQuery('');
   }, []);
 
-  const handleSelectFolderWithClearUnseen = useCallback((sourceId: string | null) => {
-    setSelectedFolderId(sourceId);
-    if (sourceId) {
+  const handleSelectFoldersWithClearUnseen = useCallback((sourceIds: string[]) => {
+    setSelectedFolderIds(sourceIds);
+    if (sourceIds.length > 0) {
       setUnseenSourceIds((prev) => {
-        if (!prev.has(sourceId)) return prev;
+        if (sourceIds.every((id) => !prev.has(id))) return prev;
         const next = new Set(prev);
-        next.delete(sourceId);
+        for (const id of sourceIds) next.delete(id);
         return next;
       });
     }
   }, []);
+
+  const handleSelectFolderWithClearUnseen = useCallback(
+    (sourceId: string | null) => {
+      handleSelectFoldersWithClearUnseen(sourceId ? [sourceId] : []);
+    },
+    [handleSelectFoldersWithClearUnseen]
+  );
 
   const handleCreateTagFromFolder = useCallback(
     (source: ProjectSource) => {
@@ -5366,15 +5441,107 @@ export default function App() {
     ]
   );
 
+  const handleCopyFolders = useCallback(
+    async (targetSources: ProjectSource[]) => {
+      const paths = targetSources
+        .map((s) => resolveSourceDiskPath(s, projectSources))
+        .filter((p): p is string => Boolean(p));
+      if (paths.length === 0) {
+        notifyStatus('No on-disk folder path available to copy.');
+        return;
+      }
+      const native = getLumiNative();
+      if (native?.clipboard?.copyFiles) {
+        const res = await native.clipboard.copyFiles(paths);
+        if (res.ok) {
+          notifyStatus(
+            `Copied ${paths.length} folder${paths.length === 1 ? '' : 's'} to clipboard.`
+          );
+          return;
+        }
+      }
+      try {
+        await navigator.clipboard.writeText(paths.join('\n'));
+        notifyStatus(
+          `Copied ${paths.length} folder path${paths.length === 1 ? '' : 's'} to clipboard.`
+        );
+      } catch {
+        notifyStatus('Clipboard copy unavailable in this environment.');
+      }
+    },
+    [projectSources, notifyStatus]
+  );
+
+  const handleLaunchFoldersInEditor = useCallback(
+    async (
+      editor: { name: string; executablePath: string; cameraRawFilter?: boolean },
+      targetSources: ProjectSource[]
+    ) => {
+      const targetIds = targetSources.map((s) => s.id);
+      const scoped = filterPhotosByFolderIds(photos, projectSources, targetIds, includeSubfolders);
+      const photoDiskPaths = scoped
+        .map((p) => resolvePhotoDiskPath(p, 'any'))
+        .filter((p): p is string => typeof p === 'string' && p.length > 0);
+      const folderDiskPaths = targetSources
+        .map((s) => resolveSourceDiskPath(s, projectSources))
+        .filter((p): p is string => Boolean(p));
+      const filesToOpen = photoDiskPaths.length > 0 ? photoDiskPaths : folderDiskPaths;
+      const result = await launchExternalEditorByPath(
+        editor.name,
+        editor.executablePath,
+        filesToOpen,
+        { cameraRawFilter: editor.cameraRawFilter }
+      );
+      notifyStatus(result.message);
+    },
+    [photos, projectSources, includeSubfolders, notifyStatus]
+  );
+
   const openFolderContextMenu = useCallback(
-    (e: React.MouseEvent, source: ProjectSource) => {
+    (e: React.MouseEvent, source: ProjectSource, selectedSources?: ProjectSource[]) => {
       e.preventDefault();
       e.stopPropagation();
+      const targetSources =
+        selectedSources && selectedSources.length > 0 ? selectedSources : [source];
+      const count = targetSources.length;
+      const headerLabel = count > 1 ? `${count} folders selected` : source.name;
+      const editors = normalizeExternalEditors(studioSettings.externalEditors);
+      const customEditors = (studioSettings.customEditors || []).filter(
+        (ed) => ed.executablePath && ed.executablePath.trim().length > 0
+      );
+
+      const editorItems: ContextMenuItem[] = [
+        {
+          id: 'folder-edit-ps',
+          label: 'Open in Photoshop',
+          icon: <ExternalLink className="w-3.5 h-3.5 text-sky-300" />,
+          onSelect: () => {
+            void handleLaunchFoldersInEditor(editors.photoshop, targetSources);
+          },
+        },
+        {
+          id: 'folder-edit-lr',
+          label: 'Open in Lightroom',
+          icon: <ExternalLink className="w-3.5 h-3.5 text-cyan-300" />,
+          onSelect: () => {
+            void handleLaunchFoldersInEditor(editors.lightroom, targetSources);
+          },
+        },
+        ...customEditors.map((ed) => ({
+          id: `folder-edit-custom-${ed.id}`,
+          label: `Open in ${ed.name}`,
+          icon: <Edit3 className="w-3.5 h-3.5 text-neutral-300" />,
+          onSelect: () => {
+            void handleLaunchFoldersInEditor(ed, targetSources);
+          },
+        })),
+      ];
+
       setContextMenu({
         x: e.clientX,
         y: e.clientY,
         items: [
-          { id: 'hdr-folder', type: 'header', label: source.name },
+          { id: 'hdr-folder', type: 'header', label: headerLabel },
           {
             id: 'folder-open-explorer',
             label: 'Open in Explorer',
@@ -5384,11 +5551,22 @@ export default function App() {
             },
           },
           {
+            id: 'folder-copy',
+            label: count > 1 ? `Copy ${count} Folders` : 'Copy',
+            shortcut: 'Ctrl+C',
+            icon: <Copy className="w-3.5 h-3.5 text-neutral-300" />,
+            onSelect: () => {
+              void handleCopyFolders(targetSources);
+            },
+          },
+          {
             id: 'folder-resync',
-            label: 'Resync Folder',
+            label: count > 1 ? 'Resync Selected Folders' : 'Resync Folder',
             icon: <RefreshCw className="w-3.5 h-3.5 text-neutral-300" />,
             onSelect: () => {
-              void handleResyncProjectSource(source.id);
+              for (const s of targetSources) {
+                void handleResyncProjectSource(s.id);
+              }
             },
           },
           {
@@ -5397,19 +5575,29 @@ export default function App() {
             icon: <Tag className="w-3.5 h-3.5 text-neutral-300" />,
             onSelect: () => handleCreateTagFromFolder(source),
           },
+          { id: 'sep-folder-editors', type: 'separator' },
+          ...editorItems,
           { id: 'sep-folder', type: 'separator' },
           {
             id: 'folder-remove-project',
-            label: 'Remove from Project',
+            label: count > 1 ? `Remove ${count} from Project` : 'Remove from Project',
             danger: true,
             icon: <Trash2 className="w-3.5 h-3.5" />,
-            onSelect: () => handleRemoveProjectSource(source.id),
+            onSelect: () => {
+              for (const s of targetSources) {
+                handleRemoveProjectSource(s.id);
+              }
+            },
           },
         ],
       });
     },
     [
+      studioSettings.externalEditors,
+      studioSettings.customEditors,
       handleOpenFolderSourceInExplorer,
+      handleCopyFolders,
+      handleLaunchFoldersInEditor,
       handleResyncProjectSource,
       handleCreateTagFromFolder,
       handleRemoveProjectSource,
@@ -5878,17 +6066,25 @@ export default function App() {
 
   const viewModeSwitcher = (
     <div
+      ref={viewModeGroupRef}
       role="group"
       aria-label="Workspace View Mode Switcher"
-      className="flex items-center bg-[#0F1012] p-0.5 rounded-lg border border-neutral-800/80 shrink-0"
+      className="relative flex items-center bg-[#0F1012] p-0.5 rounded-lg border border-neutral-800/80 shrink-0"
     >
+      <SlidingIndicator
+        containerRef={viewModeGroupRef}
+        activeSelector='[data-active="true"]'
+        dependencyKey={viewMode}
+        className="rounded-md bg-[#1B1D21] border border-neutral-700/70"
+      />
       <button
         type="button"
+        data-active={viewMode === 'grid' ? 'true' : undefined}
         onClick={() => setViewMode('grid')}
-        className={`px-1.5 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
+        className={`relative z-10 px-1.5 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
           viewMode === 'grid'
-            ? 'bg-[#1B1D21] text-white border border-neutral-700/70'
-            : 'text-neutral-400 hover:text-neutral-100 border border-transparent'
+            ? 'text-white'
+            : 'text-neutral-400 hover:text-neutral-100'
         }`}
       >
         <Grid className="w-3 h-3" />
@@ -5896,11 +6092,12 @@ export default function App() {
       </button>
       <button
         type="button"
+        data-active={viewMode === 'loupe' ? 'true' : undefined}
         onClick={() => setViewMode('loupe')}
-        className={`px-1.5 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
+        className={`relative z-10 px-1.5 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
           viewMode === 'loupe'
-            ? 'bg-[#1B1D21] text-white border border-neutral-700/70'
-            : 'text-neutral-400 hover:text-neutral-100 border border-transparent'
+            ? 'text-white'
+            : 'text-neutral-400 hover:text-neutral-100'
         }`}
       >
         <Maximize2 className="w-3 h-3" />
@@ -5908,11 +6105,12 @@ export default function App() {
       </button>
       <button
         type="button"
+        data-active={viewMode === 'split' ? 'true' : undefined}
         onClick={() => setViewMode('split')}
-        className={`px-1.5 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
+        className={`relative z-10 px-1.5 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
           viewMode === 'split'
-            ? 'bg-[#1B1D21] text-white border border-neutral-700/70'
-            : 'text-neutral-400 hover:text-neutral-100 border border-transparent'
+            ? 'text-white'
+            : 'text-neutral-400 hover:text-neutral-100'
         }`}
       >
         <Columns className="w-3 h-3" />
@@ -5921,6 +6119,7 @@ export default function App() {
       <button
         type="button"
         data-testid="view-mode-compare-btn"
+        data-active={viewMode === 'compare' ? 'true' : undefined}
         onClick={() => {
           if (viewMode === 'compare') {
             setViewMode(prevViewModeBeforeCompareRef.current || 'loupe');
@@ -5935,10 +6134,10 @@ export default function App() {
           setViewMode('compare');
         }}
         title="Multi-Slot Compare (C)"
-        className={`px-1.5 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 st-seg-btn whitespace-nowrap cursor-pointer ${
+        className={`relative z-10 px-1.5 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap cursor-pointer ${
           viewMode === 'compare'
-            ? 'bg-[#1B1D21] text-white border border-neutral-700/70'
-            : 'text-neutral-400 hover:text-neutral-100 border border-transparent'
+            ? 'text-white'
+            : 'text-neutral-400 hover:text-neutral-100'
         }`}
       >
         <Columns2 className="w-3 h-3" />
@@ -6113,19 +6312,26 @@ export default function App() {
 
         {/* Center: Segmented Workspace Switcher (Mathematically centered to full top bar) */}
         <nav
+          ref={workspaceNavRef}
           aria-label="Workspace Switcher"
           data-testid="workspace-switcher"
-          className="hidden md:flex md:justify-self-center items-center gap-0.5 p-0.5 rounded-lg bg-[#0F1012] border border-neutral-800 shrink-0 app-no-drag"
+          className="relative hidden md:flex md:justify-self-center items-center gap-0.5 p-0.5 rounded-lg bg-[#0F1012] border border-neutral-800 shrink-0 app-no-drag"
         >
+          <SlidingIndicator
+            containerRef={workspaceNavRef}
+            activeSelector='[aria-pressed="true"]'
+            dependencyKey={activeWorkspace}
+            className="rounded-md bg-[#1B1D21] border border-neutral-700/80"
+          />
           <button
             type="button"
             data-testid="workspace-tab-catalog"
             aria-pressed={activeWorkspace === 'catalog'}
             onClick={() => setActiveWorkspace('catalog')}
-            className={`h-7 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+            className={`relative z-10 h-7 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               activeWorkspace === 'catalog'
-                ? 'bg-[#1B1D21] text-white border border-neutral-700/80'
-                : 'text-neutral-400 hover:text-neutral-200 border border-transparent'
+                ? 'text-white'
+                : 'text-neutral-400 hover:text-neutral-200'
             }`}
           >
             Catalog
@@ -6159,12 +6365,12 @@ export default function App() {
               clearActiveDraggedPhotoIds();
               if (ids.length > 0) handleOpenSelectionInContactSheet(ids);
             }}
-            className={`h-7 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
+            className={`relative z-10 h-7 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
               navDropTarget === 'sheet'
-                ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400 border border-transparent'
+                ? 'bg-amber-500/20 text-amber-200 ring-1 ring-amber-400'
                 : activeWorkspace === 'contact-sheet'
-                ? 'bg-[#1B1D21] text-white border border-neutral-700/80'
-                : 'text-neutral-400 hover:text-neutral-200 border border-transparent'
+                ? 'text-white'
+                : 'text-neutral-400 hover:text-neutral-200'
             }`}
           >
             <span>Contact Sheets</span>
@@ -6203,12 +6409,12 @@ export default function App() {
               clearActiveDraggedPhotoIds();
               if (ids.length > 0) handleDropPhotosToRawQueue(ids);
             }}
-            className={`h-7 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
+            className={`relative z-10 h-7 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
               navDropTarget === 'raw'
-                ? 'bg-sky-500/20 text-sky-100 ring-1 ring-sky-400 border border-transparent'
+                ? 'bg-sky-500/20 text-sky-100 ring-1 ring-sky-400'
                 : activeWorkspace === 'raw-converter'
-                ? 'bg-[#1B1D21] text-white border border-neutral-700/80'
-                : 'text-neutral-400 hover:text-neutral-200 border border-transparent'
+                ? 'text-white'
+                : 'text-neutral-400 hover:text-neutral-200'
             }`}
           >
             <span>RAW Converter</span>
@@ -6256,12 +6462,12 @@ export default function App() {
               clearActiveDraggedPhotoIds();
               if (ids.length > 0) handleOpenSelectionInOrganizer(ids);
             }}
-            className={`h-7 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
+            className={`relative z-10 h-7 px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 inline-flex items-center gap-1.5 cursor-pointer ${
               navDropTarget === 'org'
-                ? 'bg-emerald-500/20 text-emerald-100 ring-1 ring-emerald-400 border border-transparent'
+                ? 'bg-emerald-500/20 text-emerald-100 ring-1 ring-emerald-400'
                 : activeWorkspace === 'file-organizer'
-                ? 'bg-[#1B1D21] text-white border border-neutral-700/80'
-                : 'text-neutral-400 hover:text-neutral-200 border border-transparent'
+                ? 'text-white'
+                : 'text-neutral-400 hover:text-neutral-200'
             }`}
           >
             <span>File Organizer</span>
@@ -6591,8 +6797,8 @@ export default function App() {
           data-testid="left-sidebar-column"
           style={sidebarCollapsed ? undefined : { width: `${panelSizes.sidebarWidth}px` }}
           className={`flex flex-col min-h-0 h-full shrink-0 bg-[#0F1012] ${
-            sidebarCollapsed ? 'w-12 border-r border-neutral-800/80' : ''
-          }`}
+            !isResizingSidebar ? 'st-sidebar-slide' : ''
+          } ${sidebarCollapsed ? 'w-12 border-r border-neutral-800/80' : ''}`}
         >
           <CategorySidebar
             collapsed={sidebarCollapsed}
@@ -6642,7 +6848,10 @@ export default function App() {
             onSidebarEmptyContextMenu={openSidebarEmptyContextMenu}
             sources={liveProjectSources}
             selectedFolderId={selectedFolderId}
+            selectedFolderIds={selectedFolderIds}
             onSelectFolder={handleSelectFolderWithClearUnseen}
+            onSelectFolders={handleSelectFoldersWithClearUnseen}
+            onCopyFolders={(list) => void handleCopyFolders(list)}
             includeSubfolders={includeSubfolders}
             onToggleIncludeSubfolders={() => setIncludeSubfolders((v) => !v)}
             offlineSourceIds={offlineSourceIds}
@@ -6670,11 +6879,13 @@ export default function App() {
             testId="resize-sidebar-divider"
             ariaLabel="Resize left sidebar width (drag far left to collapse)"
             onDragDelta={handleResizeSidebar}
+            onDragStateChange={setIsResizingSidebar}
             onReset={handleResetSidebar}
           />
         )}
 
-        {/* Zone 2: Center Main Viewport (Grid View 'G', Single Loupe View 'L', or Resizable Split View 'S') */}
+        {/* Zone 2: Center Main Viewport + Flush Bottom EXIF/Selection Status Bar (aligned with sidebar footer) */}
+        <div className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden">
         <div className="flex-1 min-h-0 min-w-0 flex overflow-hidden relative">
           {viewMode === 'grid' && (
             <div className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden">
@@ -6953,6 +7164,44 @@ export default function App() {
             )}
         </div>
 
+        {/* Flush Center Workspace Status Bar (exact h-8 matching left sidebar footer) */}
+        <footer
+          data-testid="unified-bottom-status-bar"
+          className="h-8 px-3 bg-[#0F1012] border-t border-neutral-800/80 flex items-center justify-between gap-3 shrink-0 select-none text-[11px] text-neutral-400"
+        >
+          {selectedPhotoIds.size >= 2 ? (
+            <div className="flex items-center gap-2 min-w-0">
+              <span
+                data-testid="status-bar-selection-count"
+                className="font-mono text-[11px] text-neutral-300 tabular-nums"
+              >
+                {selectedPhotoIds.size} photos selected
+              </span>
+              <button
+                type="button"
+                data-testid="status-bar-clear-selection"
+                onClick={() => {
+                  userClearedSelectionRef.current = true;
+                  setSelectedPhotoIds(new Set());
+                }}
+                className="text-[11px] text-neutral-500 hover:text-neutral-200 underline underline-offset-2 cursor-pointer"
+              >
+                Clear
+              </button>
+            </div>
+          ) : (
+            <span
+              data-testid="status-bar-exif-readout"
+              className="font-mono text-[11px] text-neutral-400 truncate tabular-nums"
+            >
+              {studioSettings.showLiveExifInStatusBar !== false && hoveredPhotoId
+                ? formatHoverExifReadout(photos.find((p) => p.id === hoveredPhotoId))
+                : ''}
+            </span>
+          )}
+        </footer>
+        </div>
+
         {/* Drag & Drop Full-Screen Overlay (external OS files only) */}
         {isDraggingOver && (
           <div
@@ -7053,43 +7302,6 @@ export default function App() {
           />
         )}
       </main>
-
-      {/* Unified Flush Bottom Status Bar: Live Hover EXIF (0/1 selected) or Clean Selection Count (2+ selected) */}
-      <footer
-        data-testid="unified-bottom-status-bar"
-        className="h-7 px-3 bg-[#0F1012] border-t border-neutral-800/80 flex items-center justify-between gap-3 shrink-0 select-none text-[11px] text-neutral-400"
-      >
-        {selectedPhotoIds.size >= 2 ? (
-          <div className="flex items-center gap-2 min-w-0">
-            <span
-              data-testid="status-bar-selection-count"
-              className="font-mono text-[11px] text-neutral-300 tabular-nums"
-            >
-              {selectedPhotoIds.size} photos selected
-            </span>
-            <button
-              type="button"
-              data-testid="status-bar-clear-selection"
-              onClick={() => {
-                userClearedSelectionRef.current = true;
-                setSelectedPhotoIds(new Set());
-              }}
-              className="text-[11px] text-neutral-500 hover:text-neutral-200 underline underline-offset-2 cursor-pointer"
-            >
-              Clear
-            </button>
-          </div>
-        ) : (
-          <span
-            data-testid="status-bar-exif-readout"
-            className="font-mono text-[11px] text-neutral-400 truncate tabular-nums"
-          >
-            {hoveredPhotoId
-              ? formatHoverExifReadout(photos.find((p) => p.id === hoveredPhotoId))
-              : ''}
-          </span>
-        )}
-      </footer>
 
       {/* Floating Rapid Hold-to-Tag HUD Overlay (Alt hold, Usage/Recency Ranked, Live Prefix Search, Alt+Shift Freeze) */}
       <HoldToTagHud

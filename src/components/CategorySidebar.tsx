@@ -57,6 +57,7 @@ import {
 import { ResizeHandle } from './ResizeHandle';
 import { TagAvatar } from './TagAvatar';
 import { FolderTreePanel } from './FolderTreePanel';
+import { SlidingIndicator } from './SlidingIndicator';
 
 export interface ProjectTagSource {
   id: string;
@@ -112,7 +113,10 @@ interface CategorySidebarProps {
   onSidebarEmptyContextMenu?: (e: React.MouseEvent) => void;
   sources?: ProjectSource[];
   selectedFolderId?: string | null;
+  selectedFolderIds?: string[];
   onSelectFolder?: (sourceId: string | null) => void;
+  onSelectFolders?: (sourceIds: string[]) => void;
+  onCopyFolders?: (sources: ProjectSource[]) => void;
   includeSubfolders?: boolean;
   onToggleIncludeSubfolders?: () => void;
   offlineSourceIds?: Set<string>;
@@ -127,7 +131,7 @@ interface CategorySidebarProps {
   onAddFilesSource?: () => void;
   onResyncAllSources?: () => void;
   onRelocateSource?: (sourceId: string) => void;
-  onFolderContextMenu?: (e: React.MouseEvent, source: ProjectSource) => void;
+  onFolderContextMenu?: (e: React.MouseEvent, source: ProjectSource, selectedSources?: ProjectSource[]) => void;
   activeTopTab?: 'catalog' | 'folders';
   onChangeTopTab?: (tab: 'catalog' | 'folders') => void;
 }
@@ -180,7 +184,10 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
   onSidebarEmptyContextMenu,
   sources = [],
   selectedFolderId = null,
+  selectedFolderIds,
   onSelectFolder,
+  onSelectFolders,
+  onCopyFolders,
   includeSubfolders = true,
   onToggleIncludeSubfolders,
   offlineSourceIds,
@@ -200,6 +207,7 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
   onChangeTopTab,
 }) => {
   const [internalTopTab, setInternalTopTab] = useState<'catalog' | 'folders'>('catalog');
+  const topTabListRef = useRef<HTMLDivElement>(null);
   const activeTopTab = controlledTopTab ?? internalTopTab;
   const setActiveTopTab = (next: 'catalog' | 'folders') => {
     setInternalTopTab(next);
@@ -467,19 +475,26 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
       {/* Sidebar Header: Compact 2-Tab Segmented Switch (Catalog | Folders) flush under PROJECTS bar */}
       <div className="h-10 px-2 bg-[#141518] border-b border-neutral-800/80 flex items-center justify-between gap-1.5 shrink-0">
         <div
+          ref={topTabListRef}
           role="tablist"
           aria-label="Sidebar Top Section"
-          className="flex-1 min-w-0 grid grid-cols-2 gap-0.5 p-0.5 rounded-md bg-[#0F1012] border border-neutral-800/90"
+          className="relative flex-1 min-w-0 grid grid-cols-2 gap-0.5 p-0.5 rounded-md bg-[#0F1012] border border-neutral-800/90"
         >
+          <SlidingIndicator
+            containerRef={topTabListRef}
+            activeSelector='[aria-selected="true"]'
+            dependencyKey={activeTopTab}
+            className="rounded bg-[#1B1D21] border border-neutral-700/70"
+          />
           <button
             type="button"
             role="tab"
             aria-selected={activeTopTab === 'catalog'}
             data-testid="sidebar-tab-catalog"
             onClick={() => setActiveTopTab('catalog')}
-            className={`h-6 px-2 rounded text-[11px] font-medium transition-colors truncate cursor-pointer ${
+            className={`relative z-10 h-6 px-2 rounded text-[11px] font-medium st-seg-btn truncate cursor-pointer ${
               activeTopTab === 'catalog'
-                ? 'bg-[#1B1D21] text-white'
+                ? 'text-white'
                 : 'text-neutral-400 hover:text-neutral-200'
             }`}
           >
@@ -491,9 +506,9 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
             aria-selected={activeTopTab === 'folders'}
             data-testid="sidebar-tab-folders"
             onClick={() => setActiveTopTab('folders')}
-            className={`h-6 px-2 rounded text-[11px] font-medium transition-colors truncate cursor-pointer flex items-center justify-center gap-1 ${
+            className={`relative z-10 h-6 px-2 rounded text-[11px] font-medium st-seg-btn truncate cursor-pointer flex items-center justify-center gap-1 ${
               activeTopTab === 'folders'
-                ? 'bg-[#1B1D21] text-white'
+                ? 'text-white'
                 : 'text-neutral-400 hover:text-neutral-200'
             }`}
           >
@@ -527,7 +542,10 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
               sources={sources}
               photos={photos}
               selectedFolderId={selectedFolderId}
+              selectedFolderIds={selectedFolderIds}
               onSelectFolder={(id) => onSelectFolder?.(id)}
+              onSelectFolders={onSelectFolders}
+              onCopyFolders={onCopyFolders}
               includeSubfolders={includeSubfolders}
               onToggleIncludeSubfolders={() => onToggleIncludeSubfolders?.()}
               offlineSourceIds={offlineSourceIds}
@@ -1679,10 +1697,10 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
           })
         )}
       </div>
-      {/* Single muted one-line status hint beneath People & Tags (leaves room to grow) */}
+      {/* Fixed h-8 footer aligned flush with center workspace bottom EXIF status bar */}
       <div
         data-testid="sidebar-tags-hint"
-        className="px-3.5 py-1.5 border-t border-neutral-800/60 text-[10px] text-neutral-500 tabular-nums shrink-0"
+        className="h-8 px-3.5 border-t border-neutral-800/80 bg-[#0F1012] flex items-center text-[10.5px] text-neutral-500 tabular-nums shrink-0 truncate"
       >
         {categories.length} {categories.length === 1 ? 'tag' : 'tags'} • Alt+Ctrl to add
       </div>

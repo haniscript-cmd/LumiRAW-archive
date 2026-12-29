@@ -16,6 +16,7 @@ contextBridge.exposeInMainWorld('lumiNative', Object.freeze({
   },
   openFolderInExplorer: (targetPath) => ipcRenderer.invoke('fs:openFolderInExplorer', targetPath),
   revealInExplorer: (targetPath) => ipcRenderer.invoke('fs:revealInExplorer', targetPath),
+  openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
   window: Object.freeze({
     minimize: () => ipcRenderer.invoke('window:minimize'),
     maximize: () => ipcRenderer.invoke('window:maximize'),
@@ -78,11 +79,16 @@ contextBridge.exposeInMainWorld('lumiNative', Object.freeze({
   raw: Object.freeze({
     extractThumb: (filePath) => ipcRenderer.invoke('raw:extractThumb', filePath),
   }),
+  cache: Object.freeze({
+    getSizeBytes: () => ipcRenderer.invoke('cache:getSizeBytes'),
+    clear: () => ipcRenderer.invoke('cache:clear'),
+  }),
   updater: Object.freeze({
     getVersion: () => ipcRenderer.invoke('updater:getVersion'),
     checkForUpdates: () => ipcRenderer.invoke('updater:check'),
     downloadUpdate: () => ipcRenderer.invoke('updater:download'),
     installUpdateNow: () => ipcRenderer.invoke('updater:installNow'),
+    setAutoInstallOnQuit: (enabled) => ipcRenderer.invoke('updater:setAutoInstallOnQuit', Boolean(enabled)),
     onStatus: (callback) => {
       if (typeof callback !== 'function') return () => {};
       const listener = (_event, payload) => callback(payload);

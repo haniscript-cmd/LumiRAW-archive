@@ -12,6 +12,7 @@ import {
   matchesFileTypeFilter,
   readJpegDimensionsFromBytes,
 } from './releasePolish';
+import { computeFolderRangeSelection, filterPhotosByFolderIds } from './projectSources';
 import type { Category, PhotoAsset, ProjectSource } from '../types/studio';
 
 function makePhoto(overrides: Partial<PhotoAsset> & { id: string; displayFilename: string }): PhotoAsset {
@@ -301,5 +302,38 @@ describe('releasePolish helpers', () => {
   it('joins Windows and POSIX target file paths accurately', () => {
     assert.equal(joinTargetFilePath('D:\\Photos\\Wedding\\', 'IMG_001.JPG'), 'D:\\Photos\\Wedding\\IMG_001.JPG');
     assert.equal(joinTargetFilePath('/photos/wedding/', 'IMG_001.JPG'), '/photos/wedding/IMG_001.JPG');
+  });
+
+  it('computes multi-folder Shift range selection forward, backward, and with missing anchor', () => {
+    const order = ['a', 'b', 'c', 'd', 'e'];
+    assert.deepEqual(computeFolderRangeSelection(order, 'b', 'd'), ['b', 'c', 'd']);
+    assert.deepEqual(computeFolderRangeSelection(order, 'd', 'b'), ['b', 'c', 'd']);
+    assert.deepEqual(computeFolderRangeSelection(order, 'missing', 'c'), ['c']);
+    assert.deepEqual(computeFolderRangeSelection(order, null, 'e'), ['e']);
+  });
+
+  it('filters photos by multiple selected folder IDs and includeSubfolders flag', () => {
+    const sources: ProjectSource[] = [
+      { id: 'root1', name: 'Day 1', kind: 'folder', enabled: true, photoCount: 1, addedAt: 1 },
+      { id: 'sub1', name: 'Ceremony', kind: 'folder', enabled: true, photoCount: 1, addedAt: 1, parentSourceId: 'root1' },
+      { id: 'root2', name: 'Day 2', kind: 'folder', enabled: true, photoCount: 1, addedAt: 1 },
+      { id: 'root3', name: 'Day 3', kind: 'folder', enabled: true, photoCount: 1, addedAt: 1 },
+    ];
+    const photos = [
+      makePhoto({ id: 'p1', displayFilename: '1.JPG', sourceId: 'root1' }),
+      makePhoto({ id: 'p2', displayFilename: '2.JPG', sourceId: 'sub1' }),
+      makePhoto({ id: 'p3', displayFilename: '3.JPG', sourceId: 'root2' }),
+      makePhoto({ id: 'p4', displayFilename: '4.JPG', sourceId: 'root3' }),
+    ];
+
+    assert.equal(filterPhotosByFolderIds(photos, sources, [], true).length, 4);
+    assert.deepEqual(
+      filterPhotosByFolderIds(photos, sources, ['root1', 'root2'], false).map((p) => p.id),
+      ['p1', 'p3']
+    );
+    assert.deepEqual(
+      filterPhotosByFolderIds(photos, sources, ['root1', 'root2'], true).map((p) => p.id),
+      ['p1', 'p2', 'p3']
+    );
   });
 });
