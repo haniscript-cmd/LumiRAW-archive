@@ -11,8 +11,10 @@ import {
   Link2,
   Loader2,
   Maximize2,
+  Minimize2,
   Pin,
   PinOff,
+  Repeat2,
   Rows2,
   SlidersHorizontal,
   Star,
@@ -59,6 +61,8 @@ interface CompareViewProps {
   topBarLeftSlot?: React.ReactNode;
   showPreviewSourceBadge?: boolean;
   forceTrueRaw?: boolean;
+  isFullscreen?: boolean;
+  onToggleFullscreen?: () => void;
 }
 
 const DEFAULT_TF: ComparePaneTransform = { zoom: 1, pan: { x: 0, y: 0 } };
@@ -79,10 +83,13 @@ export const CompareView: React.FC<CompareViewProps> = ({
   topBarLeftSlot,
   showPreviewSourceBadge = false,
   forceTrueRaw = false,
+  isFullscreen = false,
+  onToggleFullscreen,
 }) => {
   const [slotCount, setSlotCount] = useState<CompareSlotCount>(2);
   const [displayMode, setDisplayMode] = useState<CompareDisplayMode>('side-by-side');
   const [orientation, setOrientation] = useState<CompareOrientation>('horizontal');
+  const [abFlipSlot, setAbFlipSlot] = useState<0 | 1>(0);
   const [syncZoomPan, setSyncZoomPan] = useState(true);
   const [pinFirst, setPinFirst] = useState(true);
   const [activeSlotIdx, setActiveSlotIdx] = useState<number>(0);
@@ -406,6 +413,23 @@ export const CompareView: React.FC<CompareViewProps> = ({
         return;
       }
 
+      if (
+        effectiveDisplayMode === 'ab-flip' &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        (e.code === 'Space' || e.key === ' ' || e.key === 'Tab' || e.key === '\\')
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        setAbFlipSlot((prev) => {
+          const next: 0 | 1 = prev === 0 ? 1 : 0;
+          setActiveSlotIdx(next);
+          return next;
+        });
+        return;
+      }
+
       if (e.key.toLowerCase() === 'z' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         if (e.repeat || zRestoreRef.current) return;
         zRestoreRef.current = transforms.map((t) => ({ zoom: t.zoom, pan: { ...t.pan } }));
@@ -462,6 +486,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
     slotCount,
     activeSlotIdx,
     transforms,
+    effectiveDisplayMode,
     handleResetAllTransforms,
     stepSlotPhoto,
   ]);
@@ -679,6 +704,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
                         <img
                           src={cand.thumbnailUrl || cand.fullResUrl}
                           alt=""
+                          style={{ imageOrientation: 'from-image' }}
                           className="w-7 h-7 rounded object-cover shrink-0 bg-neutral-900"
                         />
                         <div className="min-w-0 flex-1">
@@ -871,6 +897,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
                 }
               }}
               style={{
+                imageOrientation: 'from-image',
                 transform:
                   tf.pan.x === 0 && tf.pan.y === 0 && tf.zoom === 1 && rot === 0
                     ? undefined
@@ -981,6 +1008,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
               decoding={tfB.zoom > 1.01 || isZHeld ? 'sync' : 'async'}
               draggable={false}
               style={{
+                imageOrientation: 'from-image',
                 transform:
                   tfB.pan.x === 0 && tfB.pan.y === 0 && tfB.zoom === 1 && rotB === 0
                     ? undefined
@@ -1007,6 +1035,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
                 decoding={tfA.zoom > 1.01 || isZHeld ? 'sync' : 'async'}
                 draggable={false}
                 style={{
+                  imageOrientation: 'from-image',
                   transform:
                     tfA.pan.x === 0 && tfA.pan.y === 0 && tfA.zoom === 1 && rotA === 0
                       ? undefined
@@ -1056,12 +1085,139 @@ export const CompareView: React.FC<CompareViewProps> = ({
     );
   };
 
+  const renderAbFlipStage = () => {
+    const activeIdx = abFlipSlot;
+    const photo = slotPhotos[activeIdx];
+    const tf = transforms[activeIdx] || DEFAULT_TF;
+    const rot = ((photo?.rotation || 0) % 360 + 360) % 360;
+    const src = getSlotImageSrc(photo, tf);
+    const labelLetter = activeIdx === 0 ? 'A' : 'B';
+
+    const toggleFlip = () => {
+      const next: 0 | 1 = activeIdx === 0 ? 1 : 0;
+      setAbFlipSlot(next);
+      setActiveSlotIdx(next);
+    };
+
+    return (
+      <div
+        data-testid="compare-ab-flip-stage"
+        className="flex-1 min-w-0 min-h-0 flex flex-col bg-[#0B0C0F] overflow-hidden border border-neutral-800/80"
+      >
+        <div
+          onWheel={(e) => handleWheelOnSlot(activeIdx, e)}
+          onMouseDown={(e) => handleMouseDownOnSlot(activeIdx, e)}
+          onMouseMove={(e) => handleMouseMoveOnSlot(activeIdx, e)}
+          onMouseUp={handleMouseUp}
+          onMouseLeave={handleMouseUp}
+          onDoubleClick={() => {
+            if (tf.zoom > 1.02) {
+              handleResetAllTransforms();
+            } else {
+              setTransforms((prev) =>
+                applyCompareTransformDelta(
+                  prev,
+                  activeIdx,
+                  { zoom: 2.5, pan: { x: 0, y: 0 } },
+                  syncZoomPan,
+                  false
+                )
+              );
+            }
+          }}
+          className={`flex-1 min-h-0 min-w-0 relative overflow-hidden flex items-center justify-center p-2 ${
+            tf.zoom > 1 ? 'cursor-grab active:cursor-grabbing' : 'cursor-pointer'
+          }`}
+        >
+          {photo && src ? (
+            <img
+              src={src}
+              alt={photo.displayFilename}
+              decoding={tf.zoom > 1.01 || isZHeld ? 'sync' : 'async'}
+              draggable={false}
+              style={{
+                imageOrientation: 'from-image',
+                transform:
+                  tf.pan.x === 0 && tf.pan.y === 0 && tf.zoom === 1 && rot === 0
+                    ? undefined
+                    : `translate(${Math.round(tf.pan.x)}px, ${Math.round(tf.pan.y)}px) scale(${tf.zoom}) rotate(${rot}deg)`,
+                transformOrigin: 'center center',
+              }}
+              className="max-w-full max-h-full w-auto h-auto object-contain select-none pointer-events-none"
+            />
+          ) : (
+            <span className="text-xs text-neutral-500">Select two photos to compare</span>
+          )}
+
+          {/* Subtle A/B Filename Pill + Instant Flip Button */}
+          <div className="absolute top-3 left-3 flex items-center gap-1.5 z-20">
+            <button
+              type="button"
+              data-testid="compare-ab-flip-toggle-pill"
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleFlip();
+              }}
+              title="Click or press Space / Tab / \\ to blink-compare A and B"
+              className="h-7 px-2.5 rounded-full bg-black/80 hover:bg-black/95 border border-white/20 text-neutral-100 text-[11px] font-mono flex items-center gap-2 shadow-lg cursor-pointer st-seg-btn"
+            >
+              <span
+                className={`w-4 h-4 rounded-full text-[10px] font-bold flex items-center justify-center ${
+                  activeIdx === 0
+                    ? 'bg-[var(--st-accent)] text-neutral-950'
+                    : 'bg-sky-400 text-neutral-950'
+                }`}
+              >
+                {labelLetter}
+              </span>
+              <span className="max-w-[220px] truncate">{photo?.displayFilename || '—'}</span>
+              <Repeat2 className="w-3 h-3 text-neutral-400" />
+              <span className="text-[9.5px] text-neutral-400 hidden sm:inline">Space / Tab</span>
+            </button>
+          </div>
+
+          {/* Direct A | B Quick Selector in top-right */}
+          <div className="absolute top-3 right-3 flex items-center gap-1 z-20">
+            {[0, 1].map((idx) => (
+              <button
+                key={idx}
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setAbFlipSlot(idx as 0 | 1);
+                  setActiveSlotIdx(idx);
+                }}
+                className={`h-6 px-2 rounded-md font-mono text-[10px] font-bold border cursor-pointer st-seg-btn ${
+                  activeIdx === idx
+                    ? 'bg-[var(--st-accent)] text-neutral-950 border-[var(--st-accent)]'
+                    : 'bg-black/75 text-neutral-300 border-white/15 hover:bg-black/90'
+                }`}
+              >
+                {idx === 0 ? 'A' : 'B'}
+              </button>
+            ))}
+            {(tf.zoom > 1.01 || isZHeld) && (
+              <span className="px-1.5 py-0.5 rounded bg-black/75 border border-neutral-700/80 font-mono text-[10px] text-neutral-200 tabular-nums">
+                {isZHeld ? '100% Hold Z' : `${Math.round(tf.zoom * 100)}%`}
+              </span>
+            )}
+          </div>
+        </div>
+
+        {renderSlotFooter(photo)}
+      </div>
+    );
+  };
+
   const isOverlayDisabled = slotCount !== 2;
+  const rootClassName = isFullscreen
+    ? 'fixed inset-0 z-[110] bg-black flex flex-col h-screen w-screen overflow-hidden select-none'
+    : 'flex-1 min-h-0 min-w-0 h-full w-full flex flex-col bg-[#08090C] overflow-hidden select-none';
 
   return (
     <div
-      data-testid="compare-view"
-      className="flex-1 min-h-0 min-w-0 h-full w-full flex flex-col bg-[#08090C] overflow-hidden select-none"
+      data-testid={isFullscreen ? 'compare-fullscreen-view' : 'compare-view'}
+      className={rootClassName}
     >
       {/* Compact Uncluttered Compare Toolbar */}
       <div className="h-10 px-2.5 bg-[#141518] border-b border-neutral-800/80 flex items-center justify-between gap-2 shrink-0 overflow-x-auto">
@@ -1072,7 +1228,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
             </div>
           )}
 
-          {/* Compare Mode: Side-by-Side vs Overlay Slider (strictly 2-photo mode) */}
+          {/* Compare Mode: Side-by-Side vs Overlay Slider vs A/B Flip (2-photo mode) */}
           <div
             role="group"
             aria-label="Compare display mode"
@@ -1113,6 +1269,29 @@ export const CompareView: React.FC<CompareViewProps> = ({
             >
               <SlidersHorizontal className="w-3 h-3" />
               <span>Overlay</span>
+            </button>
+            <button
+              type="button"
+              data-testid="compare-mode-ab-flip"
+              disabled={isOverlayDisabled}
+              title={
+                isOverlayDisabled
+                  ? 'A/B Flip is only available in 2-photo mode'
+                  : 'Instant blink-compare A/B Flip (Space / Tab / \\)'
+              }
+              onClick={() => {
+                if (!isOverlayDisabled) setDisplayMode('ab-flip');
+              }}
+              className={`h-6 px-2 rounded text-[10.5px] font-medium flex items-center gap-1 st-seg-btn ${
+                isOverlayDisabled
+                  ? 'text-neutral-600 cursor-not-allowed opacity-50 border border-transparent'
+                  : effectiveDisplayMode === 'ab-flip'
+                    ? 'bg-[#1B1D21] text-white border border-neutral-700/80 cursor-pointer'
+                    : 'text-neutral-400 hover:text-neutral-200 border border-transparent cursor-pointer'
+              }`}
+            >
+              <Repeat2 className="w-3 h-3" />
+              <span>A/B Flip</span>
             </button>
           </div>
 
@@ -1244,6 +1423,19 @@ export const CompareView: React.FC<CompareViewProps> = ({
             <span>Strip</span>
           </button>
 
+          {onToggleFullscreen && (
+            <button
+              type="button"
+              data-testid="compare-fullscreen-btn"
+              onClick={onToggleFullscreen}
+              title={isFullscreen ? 'Exit Fullscreen (Shift+F)' : 'Enter Fullscreen (Shift+F)'}
+              aria-label={isFullscreen ? 'Exit fullscreen compare view' : 'Enter fullscreen compare view'}
+              className="h-7 px-1.5 rounded-md bg-[#0F1012] hover:bg-[#1B1D21] border border-neutral-800 text-neutral-300 hover:text-amber-300 cursor-pointer st-seg-btn"
+            >
+              {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            </button>
+          )}
+
           <button
             type="button"
             data-testid="compare-close-btn"
@@ -1258,7 +1450,11 @@ export const CompareView: React.FC<CompareViewProps> = ({
       </div>
 
       {/* Main Compare Stage */}
-      {effectiveDisplayMode === 'overlay' ? (
+      {effectiveDisplayMode === 'ab-flip' ? (
+        <div className="flex-1 min-h-0 min-w-0 flex overflow-hidden p-1">
+          {renderAbFlipStage()}
+        </div>
+      ) : effectiveDisplayMode === 'overlay' ? (
         <div className="flex-1 min-h-0 min-w-0 flex overflow-hidden p-1">
           {renderOverlaySliderStage()}
         </div>
@@ -1311,6 +1507,7 @@ export const CompareView: React.FC<CompareViewProps> = ({
                   src={p.thumbnailUrl || p.fullResUrl}
                   alt={p.displayFilename}
                   draggable={false}
+                  style={{ imageOrientation: 'from-image' }}
                   className="w-full h-full object-cover pointer-events-none"
                 />
                 {assignedSlots.length > 0 && (

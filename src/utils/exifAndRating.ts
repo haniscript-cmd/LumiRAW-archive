@@ -330,7 +330,7 @@ export function resolveComparePair(
   return { leftId: anchorId, rightId: visibleIds[rightIdx] || anchorId };
 }
 
-export type CompareDisplayMode = 'side-by-side' | 'overlay';
+export type CompareDisplayMode = 'side-by-side' | 'overlay' | 'ab-flip';
 export type CompareOrientation = 'horizontal' | 'vertical';
 export type CompareSlotCount = 2 | 3 | 4;
 
@@ -340,7 +340,7 @@ export interface ComparePaneTransform {
 }
 
 /**
- * Restricts Overlay Slider mode strictly to 2-photo mode.
+ * Restricts Overlay Slider and A/B Flip modes strictly to 2-photo mode.
  * When 3 or 4 slots are active, always returns 'side-by-side'.
  */
 export function sanitizeCompareDisplayMode(
@@ -348,6 +348,27 @@ export function sanitizeCompareDisplayMode(
   slotCount: CompareSlotCount
 ): CompareDisplayMode {
   return slotCount === 2 ? mode : 'side-by-side';
+}
+
+/**
+ * Computes the next zoom factor for scrubby Drag-to-Zoom gestures in Loupe.
+ * Dragging right (+dx) or up (-dy) zooms in smoothly up to maxZoom;
+ * dragging left (-dx) or down (+dy) zooms back out toward minZoom.
+ */
+export function computeDragToZoomScale(
+  startZoom: number,
+  dx: number,
+  dy: number,
+  options?: { minZoom?: number; maxZoom?: number; sensitivity?: number }
+): number {
+  const minZoom = options?.minZoom ?? 1;
+  const maxZoom = options?.maxZoom ?? 8;
+  const sensitivity = options?.sensitivity ?? 0.0065;
+  const delta = dx - dy;
+  const factor = Math.exp(delta * sensitivity);
+  const raw = startZoom * factor;
+  const clamped = Math.max(minZoom, Math.min(maxZoom, raw));
+  return Number(clamped.toFixed(3));
 }
 
 /**

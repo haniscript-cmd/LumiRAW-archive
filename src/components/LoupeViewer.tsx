@@ -16,19 +16,14 @@ import {
 } from 'lucide-react';
 import { Category, LoupeFitMode, PhotoAsset, ProjectSource } from '../types/studio';
 import { getCategoryQuickKey } from '../utils/cullingLogic';
+import { computeDragToZoomScale } from '../utils/exifAndRating';
 import { useHorizontalWheelScroll } from '../utils/useHorizontalWheelScroll';
 import {
   computeCompareCropAlignmentTransform,
   formatEditSummaryLabel,
   isPhotoEdited,
 } from '../utils/xmpSidecar';
-import {
-  buildLumiMediaUrl,
-  isElectronEnvironment,
-  logDiskPathFailure,
-  resolvePhotoDiskPath,
-  tryStartElectronNativeDrag,
-} from '../utils/nativeBridge';
+import { buildLumiMediaUrl } from '../utils/nativeBridge';
 import {
   computeCrispImageSizing,
   decodeImageOffThread,
@@ -87,6 +82,11 @@ interface LoupeViewerProps {
   onPrevPhoto: () => void;
   onNextPhoto: () => void;
   onSelectPhotoById?: (photoId: string) => void;
+  selectedIds?: Set<string>;
+  onSelectPhoto?: (
+    photoId: string,
+    modifiers: { ctrlKey?: boolean; metaKey?: boolean; shiftKey?: boolean }
+  ) => void;
   onToggleCategoryOnPhoto: (photoId: string, categoryId: string) => void;
   onToggleReject: (photoId: string) => void;
   onDeletePhoto: (photoId: string) => void;
@@ -96,7 +96,8 @@ interface LoupeViewerProps {
   onPhotoContextMenu?: (
     e: React.MouseEvent,
     photo: PhotoAsset,
-    loupeActions?: LoupeContextMenuActions
+    loupeActions?: LoupeContextMenuActions,
+    options?: { preserveFocus?: boolean }
   ) => void;
   onHoverPhotoChange?: (photoId: string | null) => void;
   topBarLeftSlot?: React.ReactNode;
@@ -137,6 +138,8 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
     onPrevPhoto,
     onNextPhoto,
     onSelectPhotoById,
+    selectedIds,
+    onSelectPhoto,
     onToggleCategoryOnPhoto,
     onToggleReject,
     onDeletePhoto,
@@ -151,6 +154,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
   }) => {
     const lastLoggedFullResRef = useRef<string>('');
     const viewportRef = useRef<HTMLDivElement>(null);
+    const filmstripElRef = useRef<HTMLDivElement | null>(null);
     const filmstripScrollRef = useHorizontalWheelScroll<HTMLDivElement>();
     const quickTagScrollRef = useHorizontalWheelScroll<HTMLDivElement>();
 
@@ -158,7 +162,11 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
     const [fitMode, setFitMode] = useState<LoupeFitMode>('fit');
     const [pan, setPan] = useState({ x: 0, y: 0 });
     const [isDragging, setIsDragging] = useState(false);
+    const [isDragZooming, setIsDragZooming] = useState(false);
     const [showFilmstrip, setShowFilmstrip] = useState(true);
+    const [filmstripScrollLeft, setFilmstripScrollLeft] = useState(0);
+    const [filmstripViewportW, setFilmstripViewportW] = useState(1200);
+    const suppressFilmstripAutoScrollRef = useRef(false);
     const [fullResSettledPhotoId, setFullResSettledPhotoId] = useState<string | null>(null);
     const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
     const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -191,6 +199,16 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
     const [failedSrcs, setFailedSrcs] = useState<Set<string>>(() => new Set());
 
     const dragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
+    const dragZoomRef = useRef<{
+      clientX: number;
+      clientY: number;
+      relX: number;
+      relY: number;
+      startZoom: number;
+      active: boolean;
+      moved: boolean;
+    } | null>(null);
+    const suppressNextDoubleClickRef = useRef(false);
     const panRafRef = useRef<number | null>(null);
     const pendingPanRef = useRef<{ x: number; y: number } | null>(null);
     const cursorPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
@@ -576,15 +594,46 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       };
     }, [allVisiblePhotos, photoIndex]);
 
-    // Compute filmstrip window of up to 15 nearby frames around the current photo
-    const filmstripSlice = React.useMemo(() => {
-      if (!photo || allVisiblePhotos.length <= 1) return [];
-      if (!isFullscreen && !showFilmstrip) return [];
-      const half = 7;
-      const start = Math.max(0, Math.min(photoIndex - half, allVisiblePhotos.length - 15));
-      const end = Math.min(allVisiblePhotos.length, start + 15);
-      return allVisiblePhotos.slice(start, end);
-    }, [photo, showFilmstrip, isFullscreen, allVisiblePhotos, photoIndex]);
+    // Track filmstrip width so horizontal virtualization fills 100% of available strip width
+    useEffect(() => {
+      const el = filmstripElRef.current;
+      if (!el) return;
+      const measure = () => {
+        const w = el.clientWidth;
+        if (w > 0) setFilmstripViewportW(w);
+      };
+      measure();
+      if (typeof ResizeObserver === 'undefined') return;
+      const ro = new ResizeObserver(measure);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }, [showFilmstrip, isFullscreen, allVisiblePhotos.length]);
+
+    // Gently keep active photo visible inside filmstrip ONLY on photo navigation (never on right-click)
+    const lastAutoScrolledPhotoIdRef = useRef<string | null>(null);
+    useEffect(() => {
+      if (!photo || (!showFilmstrip && !isFullscreen)) return;
+      if (lastAutoScrolledPhotoIdRef.current === photo.id) return;
+      lastAutoScrolledPhotoIdRef.current = photo.id;
+      if (suppressFilmstripAutoScrollRef.current) {
+        suppressFilmstripAutoScrollRef.current = false;
+        return;
+      }
+      const el = filmstripElRef.current;
+      if (!el || photoIndex < 0) return;
+      const thumbH = Math.max(36, (isFullscreen ? 68 : filmstripHeight) - 16);
+      const thumbW = Math.round(thumbH * 1.32);
+      const step = thumbW + 6;
+      const itemLeft = 12 + photoIndex * step;
+      const itemRight = itemLeft + thumbW;
+      const viewLeft = el.scrollLeft;
+      const viewRight = viewLeft + el.clientWidth;
+      if (itemLeft < viewLeft + 24) {
+        el.scrollLeft = Math.max(0, itemLeft - 24);
+      } else if (itemRight > viewRight - 24) {
+        el.scrollLeft = Math.max(0, itemRight - el.clientWidth + 24);
+      }
+    }, [photo?.id, photoIndex, showFilmstrip, isFullscreen, filmstripHeight]);
 
     // Global drag tracking for compare slider so dragging outside the line stays buttery
     const updateCompareSplitFromClientX = useCallback((clientX: number) => {
@@ -836,6 +885,19 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         setIsDraggingCompare(true);
         return;
       }
+      if (!canPan && fitMode === 'fit' && viewportRef.current) {
+        const rect = viewportRef.current.getBoundingClientRect();
+        dragZoomRef.current = {
+          clientX: e.clientX,
+          clientY: e.clientY,
+          relX: e.clientX - (rect.left + rect.width / 2),
+          relY: e.clientY - (rect.top + rect.height / 2),
+          startZoom: zoomRef.current,
+          active: true,
+          moved: false,
+        };
+        return;
+      }
       setIsDragging(true);
       dragStartRef.current = {
         x: e.clientX,
@@ -865,6 +927,32 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         }
       }
 
+      if (dragZoomRef.current?.active) {
+        const dz = dragZoomRef.current;
+        const dx = e.clientX - dz.clientX;
+        const dy = e.clientY - dz.clientY;
+        if (!dz.moved && Math.hypot(dx, dy) < 5) return;
+        dz.moved = true;
+        if (!isDragZooming) setIsDragZooming(true);
+        const nextZoom = computeDragToZoomScale(dz.startZoom, dx, dy, { minZoom: 1, maxZoom: 8 });
+        if (nextZoom <= 1.005) {
+          setZoom(1);
+          setPan({ x: 0, y: 0 });
+        } else {
+          const nextPan = clampPanForMode(
+            {
+              x: -dz.relX * (nextZoom - 1),
+              y: -dz.relY * (nextZoom - 1),
+            },
+            'fit',
+            nextZoom
+          );
+          setZoom(nextZoom);
+          setPan(nextPan);
+        }
+        return;
+      }
+
       if (!isDragging) return;
       const dx = e.clientX - dragStartRef.current.x;
       const dy = e.clientY - dragStartRef.current.y;
@@ -887,10 +975,24 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
     };
 
     const handleMouseUp = () => {
+      if (dragZoomRef.current?.active) {
+        if (dragZoomRef.current.moved) {
+          suppressNextDoubleClickRef.current = true;
+          window.setTimeout(() => {
+            suppressNextDoubleClickRef.current = false;
+          }, 180);
+        }
+        dragZoomRef.current = null;
+        setIsDragZooming(false);
+      }
       setIsDragging(false);
     };
 
     const handleViewportMouseLeave = () => {
+      if (dragZoomRef.current?.active) {
+        dragZoomRef.current = null;
+        setIsDragZooming(false);
+      }
       setIsDragging(false);
       if (isFullscreen) {
         setFsRevealLeft(false);
@@ -913,6 +1015,10 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
 
     const handleDoubleClick = () => {
       if (activeCompare) return;
+      if (suppressNextDoubleClickRef.current) {
+        suppressNextDoubleClickRef.current = false;
+        return;
+      }
       if (zoom > 1 || fitMode !== 'fit') {
         handleResetZoom();
       } else {
@@ -1051,10 +1157,11 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       }
 
       const style: React.CSSProperties = {
+        imageOrientation: 'from-image',
         transform: isIdentityTransform ? undefined : transformParts.join(' '),
         transformOrigin: 'center center',
         transition:
-          isDragging || sizing.usesExplicitSize || (zoom === 1 && fitMode === 'fit')
+          isDragging || isDragZooming || sizing.usesExplicitSize || (zoom === 1 && fitMode === 'fit')
             ? 'none'
             : 'transform 65ms ease-out',
         ...(extra?.filter ? { filter: extra.filter } : {}),
@@ -1096,99 +1203,153 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
               ? `${Math.round(zoom * 100)}%`
               : null;
 
-    const filmstripContent = (isFsOverlay: boolean) => (
-      <div
-        ref={filmstripScrollRef}
-        data-testid={isFsOverlay ? 'loupe-fullscreen-filmstrip' : 'loupe-filmstrip'}
-        style={{ height: `${isFsOverlay ? 72 : filmstripHeight}px` }}
-        className={
-          isFsOverlay
-            ? 'px-3 py-1.5 rounded-xl bg-[#0F1012]/94 border border-white/10 flex items-center gap-1.5 overflow-x-auto max-w-[92vw]'
-            : 'px-3 bg-[#0A0C10] flex items-center gap-1.5 overflow-x-auto shrink-0'
-        }
-      >
-        {filmstripSlice.map((item) => {
-          const isActive = item.id === photo.id;
-          const itemRot = ((item.rotation || 0) % 360 + 360) % 360;
-          const thumbH = Math.max(36, (isFsOverlay ? 68 : filmstripHeight) - 16);
-          const thumbW = Math.round(thumbH * 1.32);
-          return (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => onSelectPhotoById?.(item.id)}
-              onMouseEnter={() => onHoverPhotoChange?.(item.id)}
-              onMouseLeave={() => onHoverPhotoChange?.(null)}
-              onContextMenu={(e) => {
-                if (onPhotoContextMenu) {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onPhotoContextMenu(e, item, loupeContextActions);
-                }
-              }}
-              onMouseUp={(e) => e.currentTarget.blur()}
-              title={item.displayFilename}
-              style={{ height: `${thumbH}px`, width: `${thumbW}px`, contain: 'layout style paint' }}
-              className={`relative rounded overflow-hidden border transition-colors shrink-0 bg-[#07080B] flex items-center justify-center cursor-pointer ${
-                isActive
-                  ? 'border-amber-400 ring-1 ring-amber-400/60 z-10'
-                  : 'border-neutral-800 opacity-65 hover:opacity-100'
-              }`}
-            >
-              {item.thumbnailUrl ? (
-                <img
-                  src={item.thumbnailUrl}
-                  alt={item.displayFilename}
-                  decoding="async"
-                  style={
-                    itemRot === 90 || itemRot === 270
-                      ? {
-                          maxWidth: `${Math.max(16, thumbH - 4)}px`,
-                          maxHeight: `${Math.max(16, thumbW - 4)}px`,
-                          transform: `rotate(${itemRot}deg)`,
-                        }
-                      : itemRot !== 0
-                        ? { transform: `rotate(${itemRot}deg)` }
-                        : undefined
-                  }
-                  className="max-w-full max-h-full w-auto h-auto object-contain shrink-0"
-                  draggable={false}
-                />
-              ) : (
-                <div className="w-full h-full bg-neutral-900 flex items-center justify-center text-[9px] font-mono text-neutral-500">
-                  RAW
-                </div>
-              )}
-              {(item.rating || 0) > 0 && (
-                <span
-                  title={`${item.rating} stars`}
-                  className="absolute top-0.5 right-0.5 px-1 rounded bg-black/80 text-amber-400 font-mono text-[8px] font-bold leading-tight pointer-events-none"
+    const filmstripContent = (isFsOverlay: boolean) => {
+      const stripH = isFsOverlay ? 72 : filmstripHeight;
+      const thumbH = Math.max(36, (isFsOverlay ? 68 : filmstripHeight) - 16);
+      const thumbW = Math.round(thumbH * 1.32);
+      const gap = 6;
+      const padX = 12;
+      const step = thumbW + gap;
+      const total = allVisiblePhotos.length;
+      const trackW = total > 0 ? padX * 2 + total * step - gap : 0;
+      const overscan = 6;
+      const visibleStart = Math.max(0, Math.floor((filmstripScrollLeft - padX) / step) - overscan);
+      const visibleEnd = Math.min(
+        total,
+        Math.ceil((filmstripScrollLeft + Math.max(320, filmstripViewportW)) / step) + overscan
+      );
+      const renderedSlice = allVisiblePhotos.slice(visibleStart, visibleEnd);
+
+      return (
+        <div
+          ref={(node) => {
+            filmstripElRef.current = node;
+            filmstripScrollRef(node);
+          }}
+          data-testid={isFsOverlay ? 'loupe-fullscreen-filmstrip' : 'loupe-filmstrip'}
+          onScroll={(e) => setFilmstripScrollLeft(e.currentTarget.scrollLeft)}
+          style={{ height: `${stripH}px` }}
+          className={
+            isFsOverlay
+              ? 'relative rounded-xl bg-[#0F1012]/94 border border-white/10 overflow-x-auto overflow-y-hidden w-full max-w-[94vw]'
+              : 'relative w-full min-w-full bg-[#0A0C10] overflow-x-auto overflow-y-hidden shrink-0'
+          }
+        >
+          <div
+            className="relative h-full min-w-full flex items-center"
+            style={{ width: `${Math.max(filmstripViewportW, trackW)}px` }}
+          >
+            {renderedSlice.map((item, offsetIdx) => {
+              const absIdx = visibleStart + offsetIdx;
+              const isActive = item.id === photo.id;
+              const isSelected = Boolean(selectedIds?.has(item.id));
+              const itemRot = ((item.rotation || 0) % 360 + 360) % 360;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-testid={`filmstrip-item-${item.id}`}
+                  data-selected={isSelected || isActive ? 'true' : 'false'}
+                  onClick={(e) => {
+                    if (onSelectPhoto && (e.ctrlKey || e.metaKey || e.shiftKey)) {
+                      onSelectPhoto(item.id, {
+                        ctrlKey: e.ctrlKey,
+                        metaKey: e.metaKey,
+                        shiftKey: e.shiftKey,
+                      });
+                    } else if (onSelectPhoto) {
+                      onSelectPhoto(item.id, { ctrlKey: false, metaKey: false, shiftKey: false });
+                    } else {
+                      onSelectPhotoById?.(item.id);
+                    }
+                  }}
+                  onMouseEnter={() => onHoverPhotoChange?.(item.id)}
+                  onMouseLeave={() => onHoverPhotoChange?.(null)}
+                  onContextMenu={(e) => {
+                    if (onPhotoContextMenu) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      suppressFilmstripAutoScrollRef.current = true;
+                      onPhotoContextMenu(e, item, loupeContextActions, { preserveFocus: true });
+                    }
+                  }}
+                  onMouseUp={(e) => e.currentTarget.blur()}
+                  title={item.displayFilename}
+                  style={{
+                    position: 'absolute',
+                    left: `${padX + absIdx * step}px`,
+                    top: '50%',
+                    transform: 'translateY(-50%)',
+                    height: `${thumbH}px`,
+                    width: `${thumbW}px`,
+                    contain: 'layout style paint',
+                  }}
+                  className={`rounded overflow-hidden border transition-colors shrink-0 bg-[#07080B] flex items-center justify-center cursor-pointer ${
+                    isActive
+                      ? 'border-amber-400 ring-1 ring-amber-400/70 z-10'
+                      : isSelected
+                        ? 'border-[var(--st-accent)] ring-1 ring-[var(--st-accent)]/50 opacity-100 z-[5]'
+                        : 'border-neutral-800 opacity-65 hover:opacity-100'
+                  }`}
                 >
-                  ★{item.rating}
-                </span>
-              )}
-              {isPhotoEdited(item) && (
-                <span
-                  title="Edited (XMP / rendered edit)"
-                  className="absolute top-0.5 left-0.5 w-1.5 h-1.5 rounded-full bg-emerald-400 pointer-events-none"
-                />
-              )}
-              {item.categoryIds.length > 0 && (
-                <div className="absolute bottom-0.5 left-0.5 right-0.5 flex gap-0.5 justify-center">
-                  {item.categoryIds.slice(0, 3).map((cid) => (
-                    <span
-                      key={cid}
-                      className="w-1.5 h-1.5 rounded-full"
-                      style={{ backgroundColor: categoryColorMap.get(cid) || '#F59E0B' }}
+                  {item.thumbnailUrl ? (
+                    <img
+                      src={item.thumbnailUrl}
+                      alt={item.displayFilename}
+                      decoding="async"
+                      style={
+                        itemRot === 90 || itemRot === 270
+                          ? {
+                              imageOrientation: 'from-image',
+                              maxWidth: `${Math.max(16, thumbH - 4)}px`,
+                              maxHeight: `${Math.max(16, thumbW - 4)}px`,
+                              transform: `rotate(${itemRot}deg)`,
+                            }
+                          : {
+                              imageOrientation: 'from-image',
+                              ...(itemRot !== 0 ? { transform: `rotate(${itemRot}deg)` } : {}),
+                            }
+                      }
+                      className="max-w-full max-h-full w-auto h-auto object-contain shrink-0"
+                      draggable={false}
                     />
-                  ))}
-                </div>
-              )}
-            </button>
-          );
-        })}
-      </div>
-    );
+                  ) : (
+                    <div className="w-full h-full bg-neutral-900 flex items-center justify-center text-[9px] font-mono text-neutral-500">
+                      RAW
+                    </div>
+                  )}
+                  {(item.rating || 0) > 0 && (
+                    <span
+                      title={`${item.rating} stars`}
+                      className="absolute top-0.5 right-0.5 px-1 rounded bg-black/80 text-amber-400 font-mono text-[8px] font-bold leading-tight pointer-events-none"
+                    >
+                      ★{item.rating}
+                    </span>
+                  )}
+                  {isPhotoEdited(item) && (
+                    <span
+                      title="Edited (XMP / rendered edit)"
+                      className="absolute top-0.5 left-0.5 w-1.5 h-1.5 rounded-full bg-emerald-400 pointer-events-none"
+                    />
+                  )}
+                  {item.categoryIds.length > 0 && (
+                    <div className="absolute bottom-0.5 left-0.5 right-0.5 flex gap-0.5 justify-center">
+                      {item.categoryIds.slice(0, 3).map((cid) => (
+                        <span
+                          key={cid}
+                          className="w-1.5 h-1.5 rounded-full"
+                          style={{ backgroundColor: categoryColorMap.get(cid) || '#F59E0B' }}
+                        />
+                      ))}
+                    </div>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      );
+    };
 
     const rootClassName = isFullscreen
       ? 'fixed inset-0 z-[110] bg-black flex flex-col h-screen w-screen overflow-hidden select-none'
@@ -1443,16 +1604,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
             onHoverPhotoChange?.(null);
           }}
           onDoubleClick={handleDoubleClick}
-          draggable={isElectronEnvironment() && !canPan && !activeCompare && Boolean(resolvePhotoDiskPath(photo, 'any', projectSources))}
-          onDragStart={(e) => {
-            if (!isElectronEnvironment() || canPan || activeCompare) return;
-            const diskPath = resolvePhotoDiskPath(photo, 'jpg', projectSources) || resolvePhotoDiskPath(photo, 'any', projectSources);
-            if (diskPath && tryStartElectronNativeDrag([diskPath])) {
-              e.preventDefault();
-            } else {
-              logDiskPathFailure('Loupe native drag', photo, projectSources, diskPath, 'empty or unresolvable disk path');
-            }
-          }}
+          draggable={false}
           onContextMenu={(e) => {
             if (onPhotoContextMenu) {
               e.preventDefault();
@@ -1469,7 +1621,9 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
                 : 'cursor-grab'
               : activeCompare
                 ? 'cursor-ew-resize'
-                : 'cursor-zoom-in'
+                : isDragZooming
+                  ? 'cursor-ew-resize'
+                  : 'cursor-zoom-in'
           }`}
         >
           {/* Main Photo Layer (Single or Synchronized Compare) */}
@@ -1765,7 +1919,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
               }`}
               onMouseDown={(e) => e.stopPropagation()}
             >
-              {filmstripSlice.length > 1 && filmstripContent(true)}
+              {allVisiblePhotos.length > 1 && filmstripContent(true)}
               <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-[#0F1012]/94 border border-white/10 text-[11px] text-neutral-300">
                 <span className="font-mono text-neutral-200">{photo.displayFilename}</span>
                 <span className="text-neutral-600">·</span>
@@ -1795,7 +1949,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         </div>
 
         {/* Normal Docked Filmstrip Bar — Hidden in frameless fullscreen mode */}
-        {!isFullscreen && showFilmstrip && filmstripSlice.length > 1 && (
+        {!isFullscreen && showFilmstrip && allVisiblePhotos.length > 1 && (
           <>
             {onResizeFilmstrip && (
               <ResizeHandle

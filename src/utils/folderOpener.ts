@@ -138,6 +138,54 @@ export function startNativeBridgeHeartbeat(): () => void {
  * when running inside the standalone Windows `.EXE`.
  * In standard Web browsers, returns `false` immediately without opening a misleading "Choose Folder" dialog.
  */
+/**
+ * Normalizes a candidate folder path for native Explorer opening.
+ * Strips file:// prefixes, collapses mixed slashes, removes bogus leading
+ * single-slash relative fragments like "/folder", and trims trailing slashes.
+ */
+export function normalizeFolderTargetPath(rawTarget: string, platform: 'win32' | 'posix' = 'win32'): string {
+  if (!rawTarget || typeof rawTarget !== 'string') return '';
+  let trimmed = rawTarget.trim();
+  if (!trimmed) return '';
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      trimmed = decodeURIComponent(parsed.pathname);
+      if (platform === 'win32' && /^\/[a-zA-Z]:/.test(trimmed)) {
+        trimmed = trimmed.slice(1);
+      }
+    } catch {
+      trimmed = trimmed.replace(/^file:\/+/i, '');
+    }
+  }
+  trimmed = trimmed.replace(/\0/g, '').trim();
+  if (!trimmed) return '';
+  if (platform === 'win32') {
+    trimmed = trimmed.replace(/\//g, '\\');
+    if (/^\\[^\\]/.test(trimmed)) {
+      trimmed = trimmed.replace(/^\\+/, '');
+    }
+    if (/^[a-zA-Z]:\\+$/.test(trimmed)) {
+      return `${trimmed[0]}:\\`;
+    }
+    return trimmed.replace(/\\+$/, '');
+  }
+  return trimmed === '/' ? '/' : trimmed.replace(/\/+$/, '');
+}
+
+/**
+ * Splits a list of file paths into safe batches for external editor CLI launches
+ * (avoids Windows ~32-file argument limits in Photoshop).
+ */
+export function chunkFileList<T>(items: T[], chunkSize = 16): T[][] {
+  const size = Math.max(1, Math.min(20, Math.floor(chunkSize) || 16));
+  const result: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    result.push(items.slice(i, i + size));
+  }
+  return result;
+}
+
 export async function tryOpenNativeFolderInExe(folderLabel: string): Promise<boolean> {
   if (!folderLabel || !folderLabel.trim()) return false;
   const native = getLumiNative();

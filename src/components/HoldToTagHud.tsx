@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   Lock,
   Pin,
   PinOff,
@@ -15,7 +16,15 @@ import {
   filterCategoriesByPrefix,
   getCategoryQuickKey,
 } from '../utils/cullingLogic';
+import { RapidTagPlacementMode } from '../utils/cullingHistory';
 import { TagAvatar } from './TagAvatar';
+
+interface RectBox {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
 
 interface HoldToTagHudProps {
   visible: boolean;
@@ -29,6 +38,9 @@ interface HoldToTagHudProps {
   stagedPhotoCategories?: Record<string, string[]> | null;
   modifiedDuringHold: boolean;
   autoAdvance: boolean;
+  placementMode?: RapidTagPlacementMode;
+  splitGridElRef?: React.RefObject<HTMLDivElement | null>;
+  splitLoupeElRef?: React.RefObject<HTMLDivElement | null>;
   onToggleCategory: (categoryId: string) => void;
   onToggleFreeze?: () => void;
   onCommitFrozenStay: () => void;
@@ -50,6 +62,9 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
   stagedPhotoCategories,
   modifiedDuringHold,
   autoAdvance,
+  placementMode = 'workspace-center',
+  splitGridElRef,
+  splitLoupeElRef,
   onToggleCategory,
   onToggleFreeze,
   onCommitFrozenStay,
@@ -61,11 +76,46 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const [splitRects, setSplitRects] = useState<{
+    grid: RectBox | null;
+    loupe: RectBox | null;
+    vw: number;
+    vh: number;
+  }>({ grid: null, loupe: null, vw: 1440, vh: 900 });
 
   const filteredCategories = useMemo(
     () => (visible ? filterCategoriesByPrefix(categories, searchQuery) : []),
     [visible, categories, searchQuery]
   );
+
+  // Measure Split Grid & Loupe rects dynamically so Rapid Tag centers over Grid
+  // and keeps the Loupe pane completely sharp, unblurred, and unobstructed.
+  useLayoutEffect(() => {
+    if (!visible || placementMode !== 'split-grid-center') return;
+    const measure = () => {
+      const g = splitGridElRef?.current?.getBoundingClientRect();
+      const l = splitLoupeElRef?.current?.getBoundingClientRect();
+      setSplitRects({
+        grid:
+          g && g.width > 40 && g.height > 40
+            ? { left: g.left, top: g.top, width: g.width, height: g.height }
+            : null,
+        loupe:
+          l && l.width > 40 && l.height > 40
+            ? { left: l.left, top: l.top, width: l.width, height: l.height }
+            : null,
+        vw: window.innerWidth,
+        vh: window.innerHeight,
+      });
+    };
+    measure();
+    window.addEventListener('resize', measure);
+    const raf = window.requestAnimationFrame(measure);
+    return () => {
+      window.removeEventListener('resize', measure);
+      window.cancelAnimationFrame(raf);
+    };
+  }, [visible, placementMode, splitGridElRef, splitLoupeElRef]);
 
   // Allow mouse wheel anywhere on the page while HUD is visible to scroll the tag list smoothly
   useEffect(() => {
@@ -117,328 +167,462 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
     ? singlePhoto.displayFilename
     : `${targetPhotos.length} Photos`;
 
+  const hasSplitCutout =
+    placementMode === 'split-grid-center' &&
+    Boolean(splitRects.grid) &&
+    Boolean(splitRects.loupe);
+
+  // Compute exact card positioning style for Cases A, B, and C
+  let cardWrapperStyle: React.CSSProperties | undefined;
+  let cardWrapperClass = '';
+
+  if (placementMode === 'split-grid-center' && splitRects.grid) {
+    const g = splitRects.grid;
+    const centerX = Math.max(
+      200,
+      Math.min(splitRects.vw - 200, g.left + g.width / 2)
+    );
+    const centerY = Math.max(
+      140,
+      Math.min(splitRects.vh - 140, g.top + g.height / 2)
+    );
+    cardWrapperClass = 'fixed z-[162] -translate-x-1/2 -translate-y-1/2 pointer-events-auto';
+    cardWrapperStyle = {
+      left: `${Math.round(centerX)}px`,
+      top: `${Math.round(centerY)}px`,
+    };
+  } else if (placementMode === 'loupe-left-edge') {
+    cardWrapperClass = 'fixed left-5 top-1/2 -translate-y-1/2 z-[162] pointer-events-auto';
+  } else {
+    cardWrapperClass =
+      'fixed left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 z-[162] pointer-events-auto';
+  }
+
+  const handleBackdropMouseDown = (e: React.MouseEvent) => {
+    if (!frozen) return;
+    e.preventDefault();
+    e.stopPropagation();
+    onCancelFrozen();
+  };
+
+  const renderSelectiveBackdrops = () => {
+    // Case A: Split view with 1 photo -> selectively dim/blur everything EXCEPT the Loupe pane
+    if (hasSplitCutout && splitRects.loupe) {
+      const l = splitRects.loupe;
+      const dimClass = frozen
+        ? 'fixed z-[160] bg-black/48 backdrop-blur-[3px] pointer-events-auto st-backdrop-enter'
+        : 'fixed z-[160] bg-black/28 backdrop-blur-[2px] pointer-events-none st-backdrop-enter';
+      return (
+        <>
+          {/* Left region: Sidebar + Split Grid column */}
+          {l.left > 0 && (
+            <div
+              data-testid="hud-backdrop-left"
+              onMouseDown={handleBackdropMouseDown}
+              className={dimClass}
+              style={{ left: 0, top: 0, width: `${Math.ceil(l.left)}px`, height: '100vh' }}
+            />
+          )}
+          {/* Top bar above Loupe */}
+          {l.top > 0 && (
+            <div
+              data-testid="hud-backdrop-top"
+              onMouseDown={handleBackdropMouseDown}
+              className={dimClass}
+              style={{
+                left: `${Math.ceil(l.left)}px`,
+                top: 0,
+                width: `${Math.max(0, Math.ceil(splitRects.vw - l.left))}px`,
+                height: `${Math.ceil(l.top)}px`,
+              }}
+            />
+          )}
+          {/* Bottom strip below Loupe (status bar if present) */}
+          {l.top + l.height < splitRects.vh - 1 && (
+            <div
+              data-testid="hud-backdrop-bottom"
+              onMouseDown={handleBackdropMouseDown}
+              className={dimClass}
+              style={{
+                left: `${Math.ceil(l.left)}px`,
+                top: `${Math.floor(l.top + l.height)}px`,
+                width: `${Math.max(0, Math.ceil(splitRects.vw - l.left))}px`,
+                height: `${Math.max(0, Math.ceil(splitRects.vh - (l.top + l.height)))}px`,
+              }}
+            />
+          )}
+          {/* Right edge past Loupe (if any) */}
+          {l.left + l.width < splitRects.vw - 1 && (
+            <div
+              onMouseDown={handleBackdropMouseDown}
+              className={dimClass}
+              style={{
+                left: `${Math.floor(l.left + l.width)}px`,
+                top: `${Math.ceil(l.top)}px`,
+                width: `${Math.max(0, Math.ceil(splitRects.vw - (l.left + l.width)))}px`,
+                height: `${Math.ceil(l.height)}px`,
+              }}
+            />
+          )}
+        </>
+      );
+    }
+
+    // Case C: Full-width Loupe or Fullscreen -> keep center of photo crystal clear (no heavy blur!)
+    if (placementMode === 'loupe-left-edge') {
+      if (!frozen) return null;
+      return (
+        <div
+          data-testid="hud-backdrop-light"
+          onMouseDown={handleBackdropMouseDown}
+          className="fixed inset-0 z-[160] bg-black/15 pointer-events-auto st-backdrop-enter"
+        />
+      );
+    }
+
+    // Case B: Pure Grid, Compare, or Multi-Selection -> standard workspace dim/blur
+    return (
+      <div
+        data-testid="hud-backdrop-standard"
+        onMouseDown={handleBackdropMouseDown}
+        className={`fixed inset-0 z-[160] st-backdrop-enter ${
+          frozen
+            ? 'pointer-events-auto bg-black/48 backdrop-blur-[3px]'
+            : 'pointer-events-none bg-black/22 backdrop-blur-[1.5px]'
+        }`}
+      />
+    );
+  };
+
   return (
     <div
       role="dialog"
       aria-label="Rapid Tag Quick Categorization HUD"
       data-testid="hold-to-tag-hud"
       data-frozen={frozen ? 'true' : 'false'}
-      onMouseDown={(e) => {
-        if (frozen && e.target === e.currentTarget) {
-          e.preventDefault();
-          e.stopPropagation();
-          onCancelFrozen();
-        }
-      }}
-      className={`fixed inset-0 z-[160] flex items-center justify-center ${
-        frozen ? 'pointer-events-auto bg-black/50' : 'pointer-events-none'
-      }`}
+      data-placement={placementMode}
+      className="fixed inset-0 z-[160] pointer-events-none"
     >
-      <div
-        data-testid="hold-to-tag-hud-card"
-        onMouseDown={(e) => e.stopPropagation()}
-        className={`pointer-events-auto w-full max-w-[680px] mx-4 rounded-xl bg-[#141518] shadow-2xl p-4 select-none flex flex-col max-h-[82vh] border ${
-          frozen
-            ? 'border-sky-400/60 ring-1 ring-sky-400/20'
-            : 'border-neutral-800'
-        }`}
-      >
-        {/* Header: "Rapid Tag" + count pill */}
-        <div className="flex items-center justify-between pb-3 shrink-0 gap-2">
-          <div className="flex items-center gap-2 min-w-0">
-            <span
-              className={`w-6 h-6 rounded-md flex items-center justify-center shrink-0 border ${
-                frozen
-                  ? 'bg-sky-500/15 border-sky-400/40 text-sky-300'
-                  : 'bg-[#1B1D21] border-neutral-700/80 text-neutral-200'
-              }`}
-            >
-              {frozen ? (
-                <Snowflake className="w-3.5 h-3.5" />
-              ) : (
-                <Tag className="w-3.5 h-3.5" />
-              )}
-            </span>
-            <h3 className="text-sm font-semibold text-white tracking-tight truncate">
-              Rapid Tag
-            </h3>
-            {frozen && (
+      {renderSelectiveBackdrops()}
+
+      <div className={cardWrapperClass} style={cardWrapperStyle}>
+        <div
+          data-testid="hold-to-tag-hud-card"
+          onMouseDown={(e) => e.stopPropagation()}
+          className="st-modal-enter w-[380px] max-w-[calc(100vw-32px)] max-h-[75vh] rounded-xl bg-[var(--st-bg-panel,#141518)] shadow-2xl p-3.5 select-none flex flex-col border"
+          style={{
+            borderColor: frozen ? 'var(--st-accent)' : 'var(--st-border-strong, var(--st-border))',
+          }}
+        >
+          {/* Compact Header */}
+          <div className="flex items-center justify-between pb-2.5 shrink-0 gap-2">
+            <div className="flex items-center gap-1.5 min-w-0">
               <span
-                data-testid="hud-frozen-indicator"
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-sky-500/15 border border-sky-400/35 text-[10px] font-mono font-semibold text-sky-300 uppercase tracking-wider shrink-0"
+                className="w-6 h-6 rounded-md flex items-center justify-center shrink-0 border"
+                style={{
+                  backgroundColor: frozen
+                    ? 'color-mix(in srgb, var(--st-accent) 16%, var(--st-bg-elevated))'
+                    : 'var(--st-bg-elevated)',
+                  borderColor: frozen ? 'var(--st-accent)' : 'var(--st-border)',
+                  color: frozen ? 'var(--st-accent)' : 'var(--st-text-secondary)',
+                }}
               >
-                <Lock className="w-2.5 h-2.5" />
-                Frozen
+                {frozen ? (
+                  <Snowflake className="w-3.5 h-3.5" />
+                ) : (
+                  <Tag className="w-3.5 h-3.5" />
+                )}
               </span>
-            )}
-          </div>
+              <h3 className="text-[13px] font-semibold text-[var(--st-text-primary)] tracking-tight whitespace-nowrap">
+                Rapid Tag
+              </h3>
+              {frozen && (
+                <span
+                  data-testid="hud-frozen-indicator"
+                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9.5px] font-mono font-semibold uppercase tracking-wider shrink-0 border"
+                  style={{
+                    backgroundColor: 'color-mix(in srgb, var(--st-accent) 14%, transparent)',
+                    borderColor: 'color-mix(in srgb, var(--st-accent) 45%, transparent)',
+                    color: 'var(--st-accent)',
+                  }}
+                >
+                  <Lock className="w-2.5 h-2.5" />
+                  Pin
+                </span>
+              )}
+            </div>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            {onToggleFreeze && (
-              <button
-                type="button"
-                data-testid="hud-freeze-toggle-btn"
-                onClick={onToggleFreeze}
-                aria-pressed={frozen}
-                aria-label={frozen ? 'Unpin Rapid Tag HUD' : 'Freeze / Pin Rapid Tag HUD (Tab or F)'}
-                title={
-                  frozen
-                    ? 'Frozen — click to unpin & apply (Space stay / Enter next / Esc cancel)'
-                    : 'Freeze / Pin HUD open without holding Alt (Tab or F)'
-                }
-                className={`h-6 px-2 rounded-md border text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0 ${
-                  frozen
-                    ? 'bg-sky-500/15 border-sky-400/45 text-sky-300 hover:bg-sky-500/25'
-                    : 'bg-[#1B1D21] border-neutral-700/80 text-neutral-300 hover:text-white hover:bg-neutral-800'
-                }`}
+            <div className="flex items-center gap-1 shrink-0 min-w-0">
+              <span
+                data-testid="hud-photo-count-pill"
+                title={photoCountLabel}
+                className="px-1.5 py-0.5 rounded border border-[var(--st-border)] bg-[var(--st-bg-elevated)] font-mono text-[10px] font-medium text-[var(--st-text-secondary)] truncate max-w-[130px]"
               >
-                {frozen ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
-                <span>{frozen ? 'Pinned' : 'Pin'}</span>
-              </button>
-            )}
-            <span
-              data-testid="hud-photo-count-pill"
-              className={`px-2 py-0.5 rounded-md border font-mono text-[11px] font-medium truncate max-w-[180px] ${
-                frozen
-                  ? 'bg-sky-500/10 border-sky-400/30 text-sky-300'
-                  : 'bg-[#1B1D21] border-neutral-800 text-neutral-300'
-              }`}
-            >
-              {photoCountLabel}
-            </span>
-            {frozen && (
-              <button
-                type="button"
-                data-testid="hud-cancel-frozen-btn"
-                onClick={onCancelFrozen}
-                aria-label="Cancel Frozen Quick-Tag HUD without applying"
-                title="Cancel without applying (Esc)"
-                className="p-1 rounded-md text-neutral-400 hover:text-rose-300 hover:bg-neutral-800 shrink-0 cursor-pointer transition-colors"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-        </div>
-
-        {/* Search Input: "Search tags... (/)" */}
-        <div className="pb-3 shrink-0">
-          <div className="relative flex items-center">
-            <Search className="w-3.5 h-3.5 absolute left-3 pointer-events-none text-neutral-500" />
-            <input
-              ref={searchInputRef}
-              type="text"
-              data-testid="hud-prefix-search-input"
-              value={searchQuery}
-              onChange={(e) => onSearchQueryChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Escape') {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  if (searchQuery) {
-                    onSearchQueryChange('');
-                  } else if (frozen) {
-                    onCancelFrozen();
-                  }
-                } else if (frozen && e.key === 'Enter') {
-                  e.preventDefault();
-                  e.stopPropagation();
-                  onCommitFrozenAdvance();
-                }
-              }}
-              placeholder="Search tags... (/)"
-              aria-label="Search tags"
-              className={`w-full h-9 pl-9 pr-16 text-xs rounded-lg bg-[#0F1012] border text-white placeholder-neutral-500 focus:outline-none transition-colors ${
-                frozen
-                  ? 'border-neutral-800 focus:border-sky-400/70'
-                  : 'border-neutral-800 focus:border-amber-500/70'
-              }`}
-            />
-            <div className="absolute right-2.5 flex items-center gap-1.5">
-              <span className="font-mono text-[10px] text-neutral-500 tabular-nums">
-                {filteredCategories.length}/{categories.length}
+                {photoCountLabel}
               </span>
-              {searchQuery && (
+              {onToggleFreeze && (
                 <button
                   type="button"
-                  data-testid="hud-clear-search-btn"
-                  onClick={() => onSearchQueryChange('')}
-                  aria-label="Clear tag search"
-                  className="p-0.5 rounded text-neutral-400 hover:text-white hover:bg-neutral-800 cursor-pointer"
+                  data-testid="hud-freeze-toggle-btn"
+                  onClick={onToggleFreeze}
+                  aria-pressed={frozen}
+                  aria-label={frozen ? 'Unpin Rapid Tag HUD' : 'Freeze / Pin Rapid Tag HUD (Tab or F)'}
+                  title={
+                    frozen
+                      ? 'Pinned — click to unpin (Space stay / Enter next / Esc cancel)'
+                      : 'Pin HUD open without holding Alt (Tab or F)'
+                  }
+                  className="h-6 w-6 rounded-md border flex items-center justify-center transition-colors cursor-pointer shrink-0"
+                  style={{
+                    backgroundColor: frozen
+                      ? 'color-mix(in srgb, var(--st-accent) 16%, var(--st-bg-elevated))'
+                      : 'var(--st-bg-elevated)',
+                    borderColor: frozen ? 'var(--st-accent)' : 'var(--st-border)',
+                    color: frozen ? 'var(--st-accent)' : 'var(--st-text-muted)',
+                  }}
                 >
-                  <X className="w-3 h-3" />
+                  {frozen ? <PinOff className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
+                </button>
+              )}
+              {frozen && (
+                <button
+                  type="button"
+                  data-testid="hud-cancel-frozen-btn"
+                  onClick={onCancelFrozen}
+                  aria-label="Cancel Frozen Quick-Tag HUD without applying"
+                  title="Cancel without applying (Esc)"
+                  className="h-6 w-6 rounded-md flex items-center justify-center text-[var(--st-text-muted)] hover:text-rose-400 hover:bg-[var(--st-bg-hover)] shrink-0 cursor-pointer transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
                 </button>
               )}
             </div>
           </div>
-        </div>
 
-        {/* 2-Column Tag List with Keycap + Avatar + Minimal Pill Toggle Switch */}
-        <div
-          ref={scrollContainerRef}
-          data-testid="hud-tags-scroll-area"
-          className="flex-1 min-h-[120px] max-h-[340px] overflow-y-auto pr-0.5 py-0.5"
-        >
-          {filteredCategories.length === 0 ? (
-            <div className="py-10 text-center space-y-2.5">
-              <p className="text-xs text-neutral-400">
-                {categories.length === 0
-                  ? 'No tags in this project yet.'
-                  : `No tags starting with "${searchQuery}"`}
-              </p>
-              <button
-                type="button"
-                onClick={onOpenQuickCreateTag}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/40 text-amber-300 text-xs font-medium transition-colors cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Create Tag{searchQuery.trim() ? ` "${searchQuery.trim()}"` : ''}</span>
-              </button>
-            </div>
-          ) : (
-            <div className="grid grid-cols-2 gap-1.5">
-              {filteredCategories.map((cat, idx) => {
-                const quickKey = isSearching
-                  ? getCategoryQuickKey(idx, 0)
-                  : getCategoryQuickKey(idx, activeBank);
-
-                const allHave = targetPhotos.every((p) =>
-                  getEffectiveCategoryIds(p).includes(cat.id)
-                );
-                const someHave =
-                  !allHave &&
-                  targetPhotos.some((p) => getEffectiveCategoryIds(p).includes(cat.id));
-
-                return (
+          {/* Search Input */}
+          <div className="pb-2.5 shrink-0">
+            <div className="relative flex items-center">
+              <Search className="w-3.5 h-3.5 absolute left-2.5 pointer-events-none text-[var(--st-text-muted)]" />
+              <input
+                ref={searchInputRef}
+                type="text"
+                data-testid="hud-prefix-search-input"
+                value={searchQuery}
+                onChange={(e) => onSearchQueryChange(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    if (searchQuery) {
+                      onSearchQueryChange('');
+                    } else if (frozen) {
+                      onCancelFrozen();
+                    }
+                  } else if (frozen && e.key === 'Enter') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onCommitFrozenAdvance();
+                  }
+                }}
+                placeholder="Search tags... (/)"
+                aria-label="Search tags"
+                className="w-full h-8 pl-8 pr-14 text-xs rounded-lg bg-[var(--st-bg-input,#0F1012)] border border-[var(--st-border)] text-[var(--st-text-primary)] placeholder-[var(--st-text-muted)] focus:outline-none focus:border-[var(--st-accent)] transition-colors"
+              />
+              <div className="absolute right-2 flex items-center gap-1">
+                <span className="font-mono text-[9.5px] text-[var(--st-text-muted)] tabular-nums">
+                  {filteredCategories.length}/{categories.length}
+                </span>
+                {searchQuery && (
                   <button
-                    key={cat.id}
                     type="button"
-                    role="switch"
-                    aria-checked={allHave ? true : someHave ? 'mixed' : false}
-                    data-testid={`hud-tag-btn-${cat.id}`}
-                    onClick={() => onToggleCategory(cat.id)}
-                    className={`flex items-center justify-between px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer ${
-                      allHave
-                        ? frozen
-                          ? 'bg-sky-500/10 border-sky-400/50 text-white'
-                          : 'bg-white/10 border-white/40 text-white'
-                        : someHave
-                        ? frozen
-                          ? 'bg-[#1B1D21] border-sky-500/35 text-neutral-100'
-                          : 'bg-[#1B1D21] border-white/25 text-neutral-100'
-                        : 'bg-[#1B1D21]/60 border-neutral-800/80 text-neutral-300 hover:bg-[#1B1D21] hover:border-neutral-700'
-                    }`}
+                    data-testid="hud-clear-search-btn"
+                    onClick={() => onSearchQueryChange('')}
+                    aria-label="Clear tag search"
+                    className="p-0.5 rounded text-[var(--st-text-muted)] hover:text-[var(--st-text-primary)] hover:bg-[var(--st-bg-hover)] cursor-pointer"
                   >
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span
-                        className={`w-5 h-5 rounded bg-[#0F1012] border border-neutral-700/80 font-mono text-[10px] font-semibold flex items-center justify-center shrink-0 tabular-nums ${
-                          quickKey !== null
-                            ? allHave
-                              ? frozen
-                                ? 'text-sky-300 border-sky-400/40'
-                                : 'text-white border-white/40'
-                              : 'text-neutral-300'
-                            : 'text-neutral-500'
-                        }`}
-                      >
-                        {quickKey !== null ? quickKey : idx + 1}
-                      </span>
-                      <TagAvatar category={cat} size="sm" shape="circle" />
-                      <span className="text-xs font-medium truncate">{cat.name}</span>
-                    </div>
-
-                    {/* Minimal Pill Toggle Switch (OFF / MIX / ON) */}
-                    <span
-                      aria-hidden="true"
-                      className={`relative inline-block w-8 h-4 rounded-full shrink-0 ml-2 transition-colors border ${
-                        allHave
-                          ? frozen
-                            ? 'bg-sky-400 border-sky-400'
-                            : 'bg-white border-white'
-                          : someHave
-                          ? frozen
-                            ? 'bg-sky-500/35 border-sky-400/50'
-                            : 'bg-white/30 border-white/50'
-                          : 'bg-[#0F1012] border-neutral-700/90'
-                      }`}
-                    >
-                      <span
-                        className={`block absolute left-0 top-[2px] w-2.5 h-2.5 rounded-full transition-transform duration-150 ${
-                          allHave
-                            ? frozen
-                              ? 'translate-x-[17px] bg-white shadow-xs'
-                              : 'translate-x-[17px] bg-neutral-950 shadow-xs'
-                            : someHave
-                            ? 'translate-x-[9px] bg-white'
-                            : 'translate-x-[2px] bg-neutral-400'
-                        }`}
-                      />
-                    </span>
+                    <X className="w-3 h-3" />
                   </button>
-                );
-              })}
+                )}
+              </div>
             </div>
-          )}
-        </div>
+          </div>
 
-        {/* Footer Actions matching Stage 2 Image 5 */}
-        <div className="pt-3 mt-3 border-t border-neutral-800/80 flex items-center justify-between gap-2 text-xs shrink-0 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          <div className="flex items-center gap-1.5 shrink-0">
+          {/* Single-Column Vertical Tag List (Zero Toggle Switches — Full Tactile Row Cards) */}
+          <div
+            ref={scrollContainerRef}
+            data-testid="hud-tags-scroll-area"
+            className="flex-1 min-h-[100px] overflow-y-auto pr-0.5 py-0.5"
+          >
+            {filteredCategories.length === 0 ? (
+              <div className="py-8 text-center space-y-2.5">
+                <p className="text-xs text-[var(--st-text-muted)]">
+                  {categories.length === 0
+                    ? 'No tags in this project yet.'
+                    : `No tags starting with "${searchQuery}"`}
+                </p>
+                <button
+                  type="button"
+                  onClick={onOpenQuickCreateTag}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer"
+                  style={{
+                    backgroundColor: 'color-mix(in srgb, var(--st-accent) 14%, transparent)',
+                    borderColor: 'color-mix(in srgb, var(--st-accent) 45%, transparent)',
+                    color: 'var(--st-accent)',
+                  }}
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Create Tag{searchQuery.trim() ? ` "${searchQuery.trim()}"` : ''}</span>
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1" data-testid="hud-single-column-list">
+                {filteredCategories.map((cat, idx) => {
+                  const quickKey = isSearching
+                    ? getCategoryQuickKey(idx, 0)
+                    : getCategoryQuickKey(idx, activeBank);
+
+                  const allHave = targetPhotos.every((p) =>
+                    getEffectiveCategoryIds(p).includes(cat.id)
+                  );
+                  const someHave =
+                    !allHave &&
+                    targetPhotos.some((p) => getEffectiveCategoryIds(p).includes(cat.id));
+
+                  const rowStyle: React.CSSProperties = allHave
+                    ? {
+                        backgroundColor: 'color-mix(in srgb, var(--st-accent) 13%, var(--st-bg-elevated))',
+                        borderColor: 'var(--st-accent)',
+                        color: 'var(--st-text-primary)',
+                      }
+                    : someHave
+                      ? {
+                          backgroundColor: 'color-mix(in srgb, var(--st-accent) 6%, var(--st-bg-elevated))',
+                          borderColor: 'color-mix(in srgb, var(--st-accent) 55%, transparent)',
+                          color: 'var(--st-text-primary)',
+                        }
+                      : {
+                          backgroundColor: 'color-mix(in srgb, var(--st-bg-elevated) 62%, transparent)',
+                          borderColor: 'var(--st-border)',
+                          color: 'var(--st-text-secondary)',
+                        };
+
+                  return (
+                    <button
+                      key={cat.id}
+                      type="button"
+                      aria-pressed={allHave}
+                      data-active={allHave ? 'true' : someHave ? 'mixed' : 'false'}
+                      data-testid={`hud-tag-btn-${cat.id}`}
+                      onClick={() => onToggleCategory(cat.id)}
+                      style={rowStyle}
+                      className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer hover:border-[var(--st-border-strong)]"
+                    >
+                      <div className="flex items-center gap-2 min-w-0 flex-1">
+                        <span
+                          className="w-5 h-5 rounded bg-[var(--st-bg-input,#0F1012)] border font-mono text-[10px] font-semibold flex items-center justify-center shrink-0 tabular-nums"
+                          style={{
+                            borderColor: allHave ? 'var(--st-accent)' : 'var(--st-border)',
+                            color: allHave
+                              ? 'var(--st-accent)'
+                              : quickKey !== null
+                                ? 'var(--st-text-primary)'
+                                : 'var(--st-text-muted)',
+                          }}
+                        >
+                          {quickKey !== null ? quickKey : idx + 1}
+                        </span>
+                        <TagAvatar category={cat} size="sm" shape="circle" />
+                        <span className="text-xs font-medium leading-snug break-words min-w-0 flex-1">
+                          {cat.name}
+                        </span>
+                      </div>
+
+                      {allHave ? (
+                        <span
+                          aria-hidden="true"
+                          className="w-4 h-4 rounded-full flex items-center justify-center shrink-0"
+                          style={{
+                            backgroundColor: 'var(--st-accent)',
+                            color: 'var(--st-accent-contrast, #0F1012)',
+                          }}
+                        >
+                          <Check className="w-2.5 h-2.5 stroke-[3]" />
+                        </span>
+                      ) : someHave ? (
+                        <span
+                          aria-hidden="true"
+                          className="w-2 h-2 rounded-full shrink-0 mr-1"
+                          style={{ backgroundColor: 'var(--st-accent)' }}
+                        />
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Compact Footer: Full-width Primary Apply & Next + Secondary Action Row */}
+          <div className="pt-2.5 mt-2.5 border-t border-[var(--st-border)] flex flex-col gap-1.5 shrink-0">
             <button
               type="button"
               data-testid={frozen ? 'hud-frozen-apply-next-btn' : 'hud-apply-next-btn'}
               onClick={handlePrimaryApplyNext}
-              className="px-2.5 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 font-semibold text-[11px] flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+              className="w-full h-8 px-3 rounded-lg font-semibold text-xs flex items-center justify-center gap-1.5 transition-opacity hover:opacity-90 cursor-pointer"
+              style={{
+                backgroundColor: 'var(--st-accent)',
+                color: 'var(--st-accent-contrast, #0F1012)',
+              }}
             >
-              <Plus className="w-3.5 h-3.5 stroke-[2.5]" />
+              <Check className="w-3.5 h-3.5 stroke-[2.5]" />
               <span>Apply &amp; Next (Enter)</span>
             </button>
 
-            {frozen && (
+            <div className="flex items-center gap-1.5">
+              {frozen && (
+                <button
+                  type="button"
+                  data-testid="hud-frozen-apply-stay-btn"
+                  onClick={onCommitFrozenStay}
+                  className="flex-1 h-7 px-2 rounded-md bg-[var(--st-bg-elevated)] hover:bg-[var(--st-bg-hover)] border border-[var(--st-border)] text-[var(--st-text-primary)] font-medium text-[11px] transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  Apply &amp; Stay
+                </button>
+              )}
+
+              {onAddToRawQueue && (
+                <button
+                  type="button"
+                  data-testid="hud-add-raw-queue-btn"
+                  onClick={onAddToRawQueue}
+                  title="Add selected photo(s) to Batch RAW → JPEG Converter queue"
+                  className="flex-1 h-7 px-2 rounded-md bg-[var(--st-bg-elevated)] hover:bg-[var(--st-bg-hover)] border border-[var(--st-border)] text-[var(--st-text-secondary)] hover:text-[var(--st-text-primary)] font-medium text-[11px] flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Zap className="w-3 h-3 text-sky-400 shrink-0" />
+                  <span>
+                    RAW Queue{targetPhotos.length > 1 ? ` (${targetPhotos.length})` : ''}
+                  </span>
+                </button>
+              )}
+
               <button
                 type="button"
-                data-testid="hud-frozen-apply-stay-btn"
-                onClick={onCommitFrozenStay}
-                className="px-2.5 py-1.5 rounded-lg bg-[#1B1D21] hover:bg-neutral-700 border border-neutral-700/80 text-neutral-200 font-medium text-[11px] transition-colors cursor-pointer whitespace-nowrap"
+                data-testid="hud-new-tag-btn"
+                onClick={onOpenQuickCreateTag}
+                title="Create new tag & assign immediately (Ctrl+N or Alt+Ctrl)"
+                className="flex-1 h-7 px-2 rounded-md bg-[var(--st-bg-elevated)] hover:bg-[var(--st-bg-hover)] border border-[var(--st-border)] text-[var(--st-text-secondary)] hover:text-[var(--st-text-primary)] font-medium text-[11px] flex items-center justify-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
               >
-                Apply &amp; Stay
+                <Plus className="w-3 h-3 shrink-0" />
+                <span>New Tag (Ctrl+N)</span>
               </button>
-            )}
+            </div>
 
-            {onAddToRawQueue && (
-              <button
-                type="button"
-                data-testid="hud-add-raw-queue-btn"
-                onClick={onAddToRawQueue}
-                title="Add selected photo(s) to Batch RAW → JPEG Converter queue"
-                className="px-2.5 py-1.5 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-neutral-200 hover:text-white font-medium text-[11px] flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <Zap className="w-3 h-3 text-sky-400" />
-                <span>
-                  RAW Queue{targetPhotos.length > 1 ? ` (${targetPhotos.length})` : ''}
-                </span>
-              </button>
+            {!frozen && autoAdvance && targetPhotos.length === 1 && modifiedDuringHold && (
+              <div className="text-[10px] text-center text-[var(--st-text-muted)] font-mono">
+                Release Alt to advance
+              </div>
             )}
-
-            <button
-              type="button"
-              data-testid="hud-new-tag-btn"
-              onClick={onOpenQuickCreateTag}
-              title="Create new tag & assign immediately (Ctrl+N or Alt+Ctrl)"
-              className="px-2.5 py-1.5 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-neutral-300 hover:text-amber-300 font-medium text-[11px] flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <Plus className="w-3 h-3" />
-              <span>New Tag (Ctrl+N)</span>
-            </button>
           </div>
-
-          <span className="text-[11px] text-neutral-500 font-mono tabular-nums whitespace-nowrap shrink-0">
-            {frozen
-              ? `${targetPhotos.length} selected · Esc cancel`
-              : autoAdvance && targetPhotos.length === 1 && modifiedDuringHold
-              ? 'Release Alt to advance'
-              : `${targetPhotos.length} ${targetPhotos.length === 1 ? 'photo' : 'photos'} selected`}
-          </span>
         </div>
       </div>
     </div>

@@ -164,12 +164,25 @@ function getLogFilePath() {
   return path.join(getLogsDir(), 'lumiraw-debug.log');
 }
 
+function formatLocalTimestamp(ts) {
+  const d = new Date(ts);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const pad3 = (n) => String(n).padStart(3, '0');
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${pad3(d.getMilliseconds())}`;
+}
+
+function formatLocalFileStamp(ts = Date.now()) {
+  const d = new Date(ts);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}_${pad2(d.getHours())}-${pad2(d.getMinutes())}-${pad2(d.getSeconds())}`;
+}
+
 function formatMainLogLine(entry) {
-  const iso = new Date(entry.ts).toISOString();
+  const localTs = formatLocalTimestamp(entry.ts);
   const lvl = String(entry.level || 'info').toUpperCase().padEnd(5, ' ');
   const src = String(entry.source || 'MAIN').padEnd(8, ' ');
   const cat = String(entry.category || 'app').toUpperCase().padEnd(9, ' ');
-  const base = `[${iso}] [${src}] [${lvl}] [${cat}] ${entry.message}`;
+  const base = `[${localTs}] [${src}] [${lvl}] [${cat}] ${entry.message}`;
   return entry.detail ? `${base} | ${String(entry.detail).replace(/\s+/g, ' ').trim()}` : base;
 }
 
@@ -639,7 +652,7 @@ ipcMain.handle('logs:openFolder', async () => {
 });
 
 ipcMain.handle('logs:export', async (_event, content) => {
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const stamp = formatLocalFileStamp();
   const opts = {
     title: 'Export LumiRaw Diagnostics Log',
     defaultPath: path.join(app.getPath('desktop'), `lumiraw-diagnostics-${stamp}.txt`),
@@ -692,24 +705,67 @@ ipcMain.handle('fs:pickFiles', async (_event, options) => {
   return result.filePaths;
 });
 
+function normalizeFolderTargetPath(rawTarget) {
+  if (typeof rawTarget !== 'string') return '';
+  let trimmed = rawTarget.trim();
+  if (!trimmed) return '';
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      trimmed = decodeURIComponent(parsed.pathname);
+      if (process.platform === 'win32' && /^\/[a-zA-Z]:/.test(trimmed)) {
+        trimmed = trimmed.slice(1);
+      }
+    } catch {
+      trimmed = trimmed.replace(/^file:\/+/i, '');
+    }
+  }
+  trimmed = trimmed.replace(/\0/g, '').trim();
+  if (!trimmed) return '';
+  // Strip trailing slashes while preserving drive roots like C:\ or /
+  if (process.platform === 'win32') {
+    trimmed = trimmed.replace(/\//g, '\\');
+    // Guard against bogus leading single-slash relative fragments like "\folder"
+    if (/^\\[^\\]/.test(trimmed)) {
+      trimmed = trimmed.replace(/^\\+/, '');
+    }
+    trimmed = /^[a-zA-Z]:\\+$/.test(trimmed) ? `${trimmed[0]}:\\` : trimmed.replace(/\\+$/, '');
+  } else {
+    trimmed = trimmed === '/' ? '/' : trimmed.replace(/\/+$/, '');
+  }
+  return trimmed;
+}
+
 function resolveCandidateFolderPath(targetPath) {
-  let trimmed = targetPath.trim().replace(/[\\/]+$/, '');
-  if (!trimmed) return null;
-  if (/^browser downloads$/i.test(trimmed) || /^downloads$/i.test(trimmed)) {
-    return app.getPath('downloads');
+  const normalizedInput = normalizeFolderTargetPath(targetPath);
+  if (!normalizedInput) return null;
+
+  if (/^browser downloads$/i.test(normalizedInput) || /^downloads$/i.test(normalizedInput)) {
+    return path.resolve(path.normalize(app.getPath('downloads')));
   }
-  if (/^downloads[\\/]/i.test(trimmed)) {
-    const rel = trimmed.replace(/^downloads[\\/]/i, '');
-    const joined = path.join(app.getPath('downloads'), rel);
-    if (fs.existsSync(joined)) return path.resolve(joined);
-    return app.getPath('downloads');
+  if (/^downloads[\\/]/i.test(normalizedInput)) {
+    const rel = normalizedInput.replace(/^downloads[\\/]/i, '');
+    const joined = path.resolve(path.normalize(path.join(app.getPath('downloads'), rel)));
+    if (fs.existsSync(joined)) return joined;
+    return path.resolve(path.normalize(app.getPath('downloads')));
   }
-  if (path.isAbsolute(trimmed) && fs.existsSync(trimmed)) {
-    return path.resolve(trimmed);
+
+  // Strictly normalize Windows/native absolute path
+  const isWinDrivePath = process.platform === 'win32' && /^[a-zA-Z]:\\/.test(normalizedInput);
+  const isUncPath = process.platform === 'win32' && /^\\\\/.test(normalizedInput);
+  if (isWinDrivePath || isUncPath || (process.platform !== 'win32' && path.isAbsolute(normalizedInput))) {
+    const resolvedAbs = path.resolve(path.normalize(normalizedInput));
+    if (fs.existsSync(resolvedAbs)) return resolvedAbs;
+    const parentAbs = path.dirname(resolvedAbs);
+    if (parentAbs && parentAbs !== resolvedAbs && fs.existsSync(parentAbs)) {
+      return parentAbs;
+    }
+    return null;
   }
-  // If a bare folder label (e.g. "Contact_Sheets" or "Converted_JPEGs") is passed,
-  // search common user export roots cleanly before giving up.
-  const safeBase = path.basename(trimmed);
+
+  // Bare folder label (e.g. "Contact_Sheets" or "Converted_JPEGs") or stripped "/folder" fragment
+  const stripped = normalizedInput.replace(/^[/\\]+/, '');
+  const safeBase = path.basename(stripped);
   const searchRoots = [
     app.getPath('downloads'),
     app.getPath('pictures'),
@@ -718,11 +774,11 @@ function resolveCandidateFolderPath(targetPath) {
     app.getPath('userData'),
   ];
   for (const root of searchRoots) {
-    const direct = path.join(root, trimmed);
-    if (fs.existsSync(direct)) return path.resolve(direct);
-    if (safeBase && safeBase !== trimmed) {
-      const byBase = path.join(root, safeBase);
-      if (fs.existsSync(byBase)) return path.resolve(byBase);
+    const direct = path.resolve(path.normalize(path.join(root, stripped)));
+    if (fs.existsSync(direct)) return direct;
+    if (safeBase && safeBase !== stripped) {
+      const byBase = path.resolve(path.normalize(path.join(root, safeBase)));
+      if (fs.existsSync(byBase)) return byBase;
     }
   }
   return null;
@@ -731,16 +787,42 @@ function resolveCandidateFolderPath(targetPath) {
 ipcMain.handle('fs:openFolderInExplorer', async (_event, targetPath) => {
   if (!isNonEmptyString(targetPath)) return false;
   const resolved = resolveCandidateFolderPath(targetPath);
-  if (!resolved) return false;
+  if (!resolved) {
+    writeMainLog('warn', 'app', 'openFolderInExplorer could not resolve path on disk', {
+      rawTarget: targetPath,
+    });
+    return false;
+  }
   try {
-    const stat = fs.statSync(resolved);
+    const normalized = path.resolve(path.normalize(resolved));
+    if (!fs.existsSync(normalized)) {
+      writeMainLog('warn', 'app', 'openFolderInExplorer resolved path missing on disk', {
+        resolvedPath: normalized,
+      });
+      return false;
+    }
+    const stat = fs.statSync(normalized);
     if (stat.isFile()) {
-      shell.showItemInFolder(resolved);
+      const parentDir = path.dirname(normalized);
+      const errMsg = await shell.openPath(parentDir);
+      if (errMsg === '') return true;
+      shell.showItemInFolder(normalized);
       return true;
     }
-    const errMsg = await shell.openPath(resolved);
-    return errMsg === '';
-  } catch {
+    const errMsg = await shell.openPath(normalized);
+    if (errMsg === '') return true;
+    writeMainLog('warn', 'app', 'shell.openPath returned error, falling back to showItemInFolder', {
+      resolvedPath: normalized,
+      error: errMsg,
+    });
+    shell.showItemInFolder(normalized);
+    return true;
+  } catch (err) {
+    writeMainLog('warn', 'app', 'openFolderInExplorer failed', {
+      rawTarget: targetPath,
+      resolvedPath: resolved,
+      error: err?.message || String(err),
+    });
     return false;
   }
 });
@@ -1396,6 +1478,27 @@ ipcMain.handle('editors:launch', async (_event, payload) => {
     return { ok: false, error: 'No readable photo files found to open.' };
   }
 
+  const spawnFilesInBatches = async (files, chunkSize = 16, delayMs = 250) => {
+    const safeSize = Math.max(1, Math.min(20, chunkSize));
+    const chunks = [];
+    for (let i = 0; i < files.length; i += safeSize) {
+      chunks.push(files.slice(i, i + safeSize));
+    }
+    for (let idx = 0; idx < chunks.length; idx++) {
+      const batch = chunks[idx];
+      const child = spawn(exePath, batch, { detached: true, stdio: 'ignore', shell: false });
+      child.unref();
+      if (idx < chunks.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+      }
+    }
+    writeMainLog('info', 'app', `Launched external editor with ${files.length} file(s) in ${chunks.length} batch(es)`, {
+      executablePath: exePath,
+      batchSize: safeSize,
+      totalFiles: files.length,
+    });
+  };
+
   const cameraRawFilter = Boolean(payload.cameraRawFilter);
   if (cameraRawFilter) {
     try {
@@ -1421,14 +1524,12 @@ ipcMain.handle('editors:launch', async (_event, payload) => {
       child.unref();
       return { ok: true, fallback: false };
     } catch {
-      const child = spawn(exePath, validFiles, { detached: true, stdio: 'ignore', shell: false });
-      child.unref();
+      await spawnFilesInBatches(validFiles, 16, 250);
       return { ok: true, fallback: true };
     }
   }
 
-  const child = spawn(exePath, validFiles, { detached: true, stdio: 'ignore', shell: false });
-  child.unref();
+  await spawnFilesInBatches(validFiles, 16, 250);
   return { ok: true, fallback: false };
 });
 

@@ -249,12 +249,25 @@ export async function clearLogs(): Promise<void> {
   }
 }
 
+export function formatLocalTimestamp(ts: number = Date.now()): string {
+  const d = new Date(ts);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const pad3 = (n: number) => String(n).padStart(3, '0');
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${pad3(d.getMilliseconds())}`;
+}
+
+export function formatLocalFileStamp(ts: number = Date.now()): string {
+  const d = new Date(ts);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}_${pad2(d.getHours())}-${pad2(d.getMinutes())}-${pad2(d.getSeconds())}`;
+}
+
 export function formatLogLine(entry: DebugLogEntry): string {
-  const iso = new Date(entry.ts).toISOString();
+  const localTs = formatLocalTimestamp(entry.ts);
   const lvl = entry.level.toUpperCase().padEnd(5, ' ');
   const src = entry.source.padEnd(8, ' ');
   const cat = entry.category.toUpperCase().padEnd(9, ' ');
-  const base = `[${iso}] [${src}] [${lvl}] [${cat}] ${entry.message}`;
+  const base = `[${localTs}] [${src}] [${lvl}] [${cat}] ${entry.message}`;
   return entry.detail ? `${base} | ${entry.detail.replace(/\s+/g, ' ').trim()}` : base;
 }
 
@@ -262,7 +275,7 @@ export function formatLogsAsText(entries?: DebugLogEntry[]): string {
   const list = entries ?? ringBuffer.getAll();
   const header = [
     'LumiRaw Beta Diagnostics Log',
-    `Generated: ${new Date().toISOString()}`,
+    `Generated: ${formatLocalTimestamp()}`,
     `Entries: ${list.length}`,
     `Platform: ${typeof navigator !== 'undefined' ? navigator.userAgent : 'Node'}`,
     '------------------------------------------------------------',
@@ -320,7 +333,7 @@ export async function exportLogsToTxt(entries?: DebugLogEntry[]): Promise<{
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const stamp = formatLocalFileStamp();
     a.download = `lumiraw-diagnostics-${stamp}.txt`;
     document.body.appendChild(a);
     a.click();

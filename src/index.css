@@ -473,6 +473,15 @@
   will-change: width;
 }
 
+/* Smooth Grid / Loupe / Split workspace pane transitions matching sidebar motion */
+.st-view-pane-slide {
+  transition:
+    flex-basis var(--st-dur-med) var(--st-ease-crisp),
+    flex-grow var(--st-dur-med) var(--st-ease-crisp),
+    opacity var(--st-dur-fast) var(--st-ease-crisp);
+  will-change: flex-basis, opacity;
+}
+
 /* Collapsible card & sidebar group reveal via grid-template-rows: 0fr -> 1fr */
 .st-collapse {
   display: grid;
@@ -631,6 +640,7 @@
   .st-seg-btn,
   .st-slide-indicator,
   .st-sidebar-slide,
+  .st-view-pane-slide,
   .st-tab-expand-label {
     transition: none !important;
   }

@@ -97,6 +97,18 @@ import {
   partitionMediaAndSidecars,
 } from './utils/xmpSidecar';
 import {
+  applyHistoryCommand,
+  arraysEqualString,
+  CullingHistoryCommand,
+  CullingHistoryMap,
+  formatHistoryFeedback,
+  popRedoCommand,
+  popUndoCommand,
+  pushHistoryCommand,
+  resolveRapidTagPlacement,
+  stripBlobsFromPhoto,
+} from './utils/cullingHistory';
+import {
   launchExternalEditor,
   launchExternalEditorByPath,
   normalizeExternalEditors,
@@ -756,6 +768,11 @@ export default function App() {
   // Resizable Panel Layout Sizes (persisted in localStorage)
   const [panelSizes, setPanelSizes] = useState<PanelLayoutSizes>(loadPanelLayoutSizes);
   const splitContainerRef = useRef<HTMLDivElement>(null);
+  const splitGridElRef = useRef<HTMLDivElement | null>(null);
+  const splitLoupeElRef = useRef<HTMLDivElement | null>(null);
+  const [isResizingSplit, setIsResizingSplit] = useState(false);
+  const cullingHistoryRef = useRef<CullingHistoryMap>({});
+  const [cullingHistoryTick, setCullingHistoryTick] = useState(0);
 
   useEffect(() => {
     const t = window.setTimeout(() => savePanelLayoutSizes(panelSizes), 220);
@@ -2123,6 +2140,16 @@ export default function App() {
     setSelectedPhotoIds(new Set([photoId]));
   }, []);
 
+  // Helper: record a lightweight per-project culling history command
+  const recordCullingCommand = useCallback(
+    (command: CullingHistoryCommand) => {
+      const pid = activeProjectId || 'default';
+      cullingHistoryRef.current = pushHistoryCommand(cullingHistoryRef.current, pid, command);
+      setCullingHistoryTick((t) => t + 1);
+    },
+    [activeProjectId]
+  );
+
   // Rotate selected photo(s) or a specific photo by +90 (E) or -90 (Q) degrees (stable identity)
   const handleRotatePhotos = useCallback(
     (deltaDegrees: 90 | -90, specificPhotoId?: string) => {
@@ -2130,6 +2157,24 @@ export default function App() {
         ? [specificPhotoId]
         : targetPhotosForTaggingRef.current.map((p) => p.id);
       if (targetIds.length === 0) return;
+      const idSet = new Set(targetIds);
+      const beforeMap = new Map<string, number>();
+      for (const p of photosRef.current) {
+        if (idSet.has(p.id)) beforeMap.set(p.id, p.rotation || 0);
+      }
+      const nextEntries = Array.from(beforeMap.entries()).map(([photoId, before]) => ({
+        photoId,
+        before,
+        after: ((before + deltaDegrees) % 360 + 360) % 360,
+      }));
+      if (nextEntries.length > 0) {
+        recordCullingCommand({
+          type: 'rotate',
+          entries: nextEntries,
+          deltaDegrees,
+          timestamp: Date.now(),
+        });
+      }
 
       setPhotos((prev) => rotatePhotos(prev, targetIds, deltaDegrees));
       notifyStatus(
@@ -2138,7 +2183,7 @@ export default function App() {
         }`
       );
     },
-    [notifyStatus]
+    [notifyStatus, recordCullingCommand]
   );
 
   const handleRotatePhotoById = useCallback(
@@ -2224,11 +2269,35 @@ export default function App() {
       if (targetIds.length === 0) return;
 
       const isAdding = !targets.every((p) => p.categoryIds.includes(categoryId));
+      const catName = categories.find((c) => c.id === categoryId)?.name;
 
-      setPhotos((prev) => {
-        const { updatedPhotos } = toggleCategoryOnPhotos(prev, targetIds, categoryId);
-        return updatedPhotos;
-      });
+      // Capture lean tag diff for instant Undo/Redo (defer history push if inside alt-hold? No, record per toggle unless frozen)
+      const currentPhotos = photosRef.current;
+      const idSet = new Set(targetIds);
+      const { updatedPhotos } = toggleCategoryOnPhotos(currentPhotos, targetIds, categoryId);
+      const tagEntries: Array<{ photoId: string; before: string[]; after: string[] }> = [];
+      for (let i = 0; i < currentPhotos.length; i++) {
+        const beforeP = currentPhotos[i];
+        if (!idSet.has(beforeP.id)) continue;
+        const afterP = updatedPhotos[i];
+        if (afterP && !arraysEqualString(beforeP.categoryIds, afterP.categoryIds)) {
+          tagEntries.push({
+            photoId: beforeP.id,
+            before: [...beforeP.categoryIds],
+            after: [...afterP.categoryIds],
+          });
+        }
+      }
+      if (tagEntries.length > 0 && !markHoldModified) {
+        recordCullingCommand({
+          type: 'tag',
+          entries: tagEntries,
+          tagName: catName,
+          timestamp: Date.now(),
+        });
+      }
+
+      setPhotos(updatedPhotos);
 
       if (markHoldModified) {
         setModifiedDuringHold(true);
@@ -2240,7 +2309,7 @@ export default function App() {
         recordCategoryUsage([categoryId]);
       }
     },
-    [recordCategoryUsage]
+    [recordCategoryUsage, categories, recordCullingCommand]
   );
 
   const handleAssignCategoryFromSidebar = useCallback(
@@ -2251,19 +2320,34 @@ export default function App() {
   // Toggle category on a specific photo ID
   const handleToggleCategoryOnPhotoId = useCallback(
     (photoId: string, categoryId: string) => {
-      const targetPhoto = photosRef.current.find((p) => p.id === photoId);
+      const currentPhotos = photosRef.current;
+      const targetPhoto = currentPhotos.find((p) => p.id === photoId);
       const isAdding = targetPhoto ? !targetPhoto.categoryIds.includes(categoryId) : false;
+      const catName = categories.find((c) => c.id === categoryId)?.name;
 
-      setPhotos((prev) => {
-        const { updatedPhotos } = toggleCategoryOnPhotos(prev, [photoId], categoryId);
-        return updatedPhotos;
-      });
+      const { updatedPhotos } = toggleCategoryOnPhotos(currentPhotos, [photoId], categoryId);
+      const afterPhoto = updatedPhotos.find((p) => p.id === photoId);
+      if (targetPhoto && afterPhoto && !arraysEqualString(targetPhoto.categoryIds, afterPhoto.categoryIds)) {
+        recordCullingCommand({
+          type: 'tag',
+          entries: [
+            {
+              photoId,
+              before: [...targetPhoto.categoryIds],
+              after: [...afterPhoto.categoryIds],
+            },
+          ],
+          tagName: catName,
+          timestamp: Date.now(),
+        });
+      }
+      setPhotos(updatedPhotos);
 
       if (isAdding) {
         recordCategoryUsage([categoryId]);
       }
     },
-    [recordCategoryUsage]
+    [recordCategoryUsage, categories, recordCullingCommand]
   );
 
   // Toggle Reject flag ('X') optimistically on the immediate frame and advance selection
@@ -2276,6 +2360,24 @@ export default function App() {
     const ids = new Set(targetList);
 
     const currentPhotos = photosRef.current;
+    const rejectEntries: Array<{ photoId: string; before: boolean; after: boolean }> = [];
+    for (const p of currentPhotos) {
+      if (ids.has(p.id)) {
+        rejectEntries.push({
+          photoId: p.id,
+          before: Boolean(p.rejected),
+          after: !p.rejected,
+        });
+      }
+    }
+    if (rejectEntries.length > 0) {
+      recordCullingCommand({
+        type: 'reject',
+        entries: rejectEntries,
+        timestamp: Date.now(),
+      });
+    }
+
     const transitioningToRejected =
       targetList.length === 1 &&
       Boolean(currentPhotos.find((p) => p.id === targetList[0] && !p.rejected));
@@ -2304,7 +2406,7 @@ export default function App() {
         }
       }
     }
-  }, []);
+  }, [recordCullingCommand]);
 
   // Set star rating (0..5) on selected photos or explicit photo IDs (repeat same rating clears to 0)
   const handleSetRating = useCallback(
@@ -2315,13 +2417,35 @@ export default function App() {
           : new Set(targetPhotosForTaggingRef.current.map((p) => p.id));
       if (ids.size === 0) return;
 
+      const currentPhotos = photosRef.current;
       const { updatedPhotos, appliedRating } = setRatingOnPhotos(
-        photosRef.current,
+        currentPhotos,
         ids,
         desiredRating,
         true
       );
-      if (updatedPhotos !== photosRef.current) {
+      if (updatedPhotos !== currentPhotos) {
+        const ratingEntries: Array<{ photoId: string; before: number; after: number }> = [];
+        for (let i = 0; i < currentPhotos.length; i++) {
+          const bp = currentPhotos[i];
+          if (!ids.has(bp.id)) continue;
+          const ap = updatedPhotos[i];
+          if (ap && (bp.rating || 0) !== (ap.rating || 0)) {
+            ratingEntries.push({
+              photoId: bp.id,
+              before: bp.rating || 0,
+              after: ap.rating || 0,
+            });
+          }
+        }
+        if (ratingEntries.length > 0) {
+          recordCullingCommand({
+            type: 'rating',
+            entries: ratingEntries,
+            appliedRating,
+            timestamp: Date.now(),
+          });
+        }
         setPhotos(updatedPhotos);
       }
       const countLabel = ids.size > 1 ? ` (${ids.size} photos)` : '';
@@ -2331,7 +2455,7 @@ export default function App() {
           : `Cleared star rating${countLabel}`
       );
     },
-    [notifyStatus]
+    [notifyStatus, recordCullingCommand]
   );
 
   const handleSetRatingOnPhoto = useCallback(
@@ -2356,6 +2480,11 @@ export default function App() {
       );
       if (deletedPhotos.length === 0) return;
 
+      recordCullingCommand({
+        type: 'delete',
+        snapshots: deletedPhotos.map(stripBlobsFromPhoto),
+        timestamp: Date.now(),
+      });
       setDeletedBatches((prev) => [...prev, deletedPhotos]);
       setPhotos(remainingPhotos);
       setFocusedPhotoId(nextFocusedId);
@@ -2367,7 +2496,7 @@ export default function App() {
           : `Deleted ${deletedPhotos.length} photos from catalog.`
       );
     },
-    [notifyStatus]
+    [notifyStatus, recordCullingCommand]
   );
 
   // Purge all Rejected (X) photos from Catalog (stable identity)
@@ -2383,15 +2512,66 @@ export default function App() {
     );
     if (deletedPhotos.length === 0) return;
 
+    recordCullingCommand({
+      type: 'delete',
+      snapshots: deletedPhotos.map(stripBlobsFromPhoto),
+      timestamp: Date.now(),
+    });
     setDeletedBatches((prev) => [...prev, deletedPhotos]);
     setPhotos(remainingPhotos);
     setFocusedPhotoId(nextFocusedId);
     setSelectedPhotoIds(nextFocusedId ? new Set([nextFocusedId]) : new Set());
     notifyStatus(`Removed ${deletedPhotos.length} rejected photo(s) from catalog.`);
-  }, [notifyStatus]);
+  }, [notifyStatus, recordCullingCommand]);
 
-  // Undo last catalog deletion
+  // Unified Undo (Ctrl+Z) for Culling Operations (Reject, Rating, Rotate, Tag, Delete)
+  const handleUndoCulling = useCallback(() => {
+    const pid = activeProjectId || 'default';
+    const { nextMap, command } = popUndoCommand(cullingHistoryRef.current, pid);
+    if (!command) return;
+    cullingHistoryRef.current = nextMap;
+    setCullingHistoryTick((t) => t + 1);
+
+    const { updatedPhotos, affectedIds, cannotRestoreOsDeleted } = applyHistoryCommand(
+      photosRef.current,
+      command,
+      'undo'
+    );
+    if (!cannotRestoreOsDeleted && updatedPhotos !== photosRef.current) {
+      setPhotos(updatedPhotos);
+      if (command.type === 'delete') {
+        setDeletedBatches((prev) => prev.slice(0, -1));
+      }
+      if (affectedIds.length > 0 && (command.type === 'delete' || command.type === 'reject')) {
+        setFocusedPhotoId(affectedIds[0]);
+        setSelectedPhotoIds(new Set(affectedIds));
+      }
+    }
+    notifyStatus(formatHistoryFeedback(command, 'undo'));
+  }, [activeProjectId, notifyStatus]);
+
+  // Unified Redo (Ctrl+Y / Ctrl+Shift+Z) for Culling Operations
+  const handleRedoCulling = useCallback(() => {
+    const pid = activeProjectId || 'default';
+    const { nextMap, command } = popRedoCommand(cullingHistoryRef.current, pid);
+    if (!command) return;
+    cullingHistoryRef.current = nextMap;
+    setCullingHistoryTick((t) => t + 1);
+
+    const { updatedPhotos } = applyHistoryCommand(photosRef.current, command, 'redo');
+    if (updatedPhotos !== photosRef.current) {
+      setPhotos(updatedPhotos);
+    }
+    notifyStatus(formatHistoryFeedback(command, 'redo'));
+  }, [activeProjectId, notifyStatus]);
+
+  // Undo last catalog deletion (delegates cleanly to unified culling undo stack)
   const handleUndoLastDelete = useCallback(() => {
+    const pid = activeProjectId || 'default';
+    if (cullingHistoryRef.current[pid]?.undoStack?.length) {
+      handleUndoCulling();
+      return;
+    }
     if (deletedBatches.length === 0) return;
     const lastBatch = deletedBatches[deletedBatches.length - 1];
     setDeletedBatches((prev) => prev.slice(0, -1));
@@ -2407,7 +2587,7 @@ export default function App() {
       setSelectedPhotoIds(new Set(lastBatch.map((p) => p.id)));
     }
     notifyStatus(`Restored ${lastBatch.length} deleted photo(s) to catalog.`);
-  }, [deletedBatches, notifyStatus]);
+  }, [activeProjectId, handleUndoCulling, deletedBatches, notifyStatus]);
 
   // Snapshot target photo categories for Freeze mode staging
   const buildTargetCategorySnapshot = useCallback((): Record<string, string[]> => {
@@ -2466,18 +2646,38 @@ export default function App() {
     (advanceToNext: boolean) => {
       const newlyUsedIds = new Set<string>(pendingHoldUsageIdsRef.current);
       if (stagedPhotoCategories) {
-        const stagedMap = stagedPhotoCategories;
         const preSnap = preHoldPhotoCategoriesRef.current;
+        const stagedMap = stagedPhotoCategories;
+        const stagedEntries: Array<{ photoId: string; before: string[]; after: string[] }> = [];
         for (const [pid, nextCatIds] of Object.entries(stagedMap)) {
           const beforeIds =
             preSnap?.[pid] ||
             photosRef.current.find((p) => p.id === pid)?.categoryIds ||
             [];
+          if (!arraysEqualString(beforeIds, nextCatIds)) {
+            stagedEntries.push({
+              photoId: pid,
+              before: [...beforeIds],
+              after: [...nextCatIds],
+            });
+          }
           for (const cid of nextCatIds) {
             if (!beforeIds.includes(cid)) {
               newlyUsedIds.add(cid);
             }
           }
+        }
+        if (stagedEntries.length > 0) {
+          const singleNewTag =
+            newlyUsedIds.size === 1
+              ? categories.find((c) => c.id === Array.from(newlyUsedIds)[0])?.name
+              : undefined;
+          recordCullingCommand({
+            type: 'tag',
+            entries: stagedEntries,
+            tagName: singleNewTag,
+            timestamp: Date.now(),
+          });
         }
         setPhotos((prev) =>
           prev.map((p) =>
@@ -2504,7 +2704,7 @@ export default function App() {
         navigateRelative(1);
       }
     },
-    [stagedPhotoCategories, navigateRelative, recordCategoryUsage]
+    [stagedPhotoCategories, navigateRelative, recordCategoryUsage, categories, recordCullingCommand]
   );
 
   // Cancel Freeze mode WITHOUT applying staged tags (and revert any changes made during the same hold before freezing)
@@ -2538,6 +2738,34 @@ export default function App() {
       !focusAlreadyChangedByFilter &&
       (viewMode === 'loupe' || viewMode === 'split' || targetPhotosForTagging.length === 1);
 
+    // Record a single lean Undo/Redo diff for the entire Alt-hold session
+    const preSnap = preHoldPhotoCategoriesRef.current;
+    if (preSnap && modifiedDuringHold) {
+      const holdEntries: Array<{ photoId: string; before: string[]; after: string[] }> = [];
+      for (const [pid, beforeIds] of Object.entries(preSnap)) {
+        const cur = photosRef.current.find((p) => p.id === pid);
+        if (cur && !arraysEqualString(beforeIds, cur.categoryIds)) {
+          holdEntries.push({
+            photoId: pid,
+            before: [...beforeIds],
+            after: [...cur.categoryIds],
+          });
+        }
+      }
+      if (holdEntries.length > 0) {
+        const singleTag =
+          pendingHoldUsageIdsRef.current.size === 1
+            ? categories.find((c) => c.id === Array.from(pendingHoldUsageIdsRef.current)[0])?.name
+            : undefined;
+        recordCullingCommand({
+          type: 'tag',
+          entries: holdEntries,
+          tagName: singleTag,
+          timestamp: Date.now(),
+        });
+      }
+    }
+
     if (pendingHoldUsageIdsRef.current.size > 0) {
       const usedIds = Array.from(pendingHoldUsageIdsRef.current);
       pendingHoldUsageIdsRef.current.clear();
@@ -2564,6 +2792,8 @@ export default function App() {
     targetPhotosForTagging.length,
     navigateRelative,
     recordCategoryUsage,
+    categories,
+    recordCullingCommand,
   ]);
 
   // Open Quick-Create Tag Modal (Alt+Ctrl or "+ New Tag" button at bottom of HUD)
@@ -3079,10 +3309,20 @@ export default function App() {
         return;
       }
 
-      // Undo Delete: Ctrl/Cmd + Z
+      // Culling Undo: Ctrl/Cmd + Z
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && letter === 'Z') {
         e.preventDefault();
-        handleUndoLastDelete();
+        handleUndoCulling();
+        return;
+      }
+
+      // Culling Redo: Ctrl/Cmd + Y or Ctrl/Cmd + Shift + Z
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        ((e.shiftKey && letter === 'Z') || (!e.shiftKey && letter === 'Y'))
+      ) {
+        e.preventDefault();
+        handleRedoCulling();
         return;
       }
 
@@ -3221,7 +3461,9 @@ export default function App() {
           return;
         }
         // Toggle Show Edited (Before / After) when photo has sidecar/rendered edit: \
+        // (In Compare mode, \ is reserved for A/B Flip blink-comparison.)
         if (e.key === '\\' && !e.shiftKey) {
+          if (viewModeRef.current === 'compare') return;
           e.preventDefault();
           if (focusedPhoto && isPhotoEdited(focusedPhoto)) {
             setLoupeShowEdited((v) => !v);
@@ -6086,14 +6328,19 @@ export default function App() {
   );
 
   const openPhotoContextMenu = useCallback(
-    (e: React.MouseEvent, clickedPhoto: PhotoAsset, loupeActions?: LoupeContextMenuActions) => {
+    (
+      e: React.MouseEvent,
+      clickedPhoto: PhotoAsset,
+      loupeActions?: LoupeContextMenuActions,
+      options?: { preserveFocus?: boolean }
+    ) => {
       e.preventDefault();
       e.stopPropagation();
       const isAlreadySelected = selectedPhotoIdsRef.current.has(clickedPhoto.id);
       const effectiveIds = isAlreadySelected
         ? Array.from(selectedPhotoIdsRef.current)
         : [clickedPhoto.id];
-      if (!isAlreadySelected) {
+      if (!isAlreadySelected && !options?.preserveFocus) {
         setSelectedPhotoIds(new Set([clickedPhoto.id]));
         setFocusedPhotoId(clickedPhoto.id);
         setLastAnchorId(clickedPhoto.id);
@@ -6111,7 +6358,32 @@ export default function App() {
           checked: allHave,
           keepOpen: true,
           onSelect: () => {
-            setPhotos((prev) => toggleCategoryOnPhotos(prev, idSet, cat.id).updatedPhotos);
+            const currentPhotos = photosRef.current;
+            const { updatedPhotos } = toggleCategoryOnPhotos(currentPhotos, idSet, cat.id);
+            if (updatedPhotos !== currentPhotos) {
+              const entries: Array<{ photoId: string; before: string[]; after: string[] }> = [];
+              for (let i = 0; i < currentPhotos.length; i++) {
+                const bp = currentPhotos[i];
+                if (!idSet.has(bp.id)) continue;
+                const ap = updatedPhotos[i];
+                if (ap && !arraysEqualString(bp.categoryIds, ap.categoryIds)) {
+                  entries.push({
+                    photoId: bp.id,
+                    before: [...bp.categoryIds],
+                    after: [...ap.categoryIds],
+                  });
+                }
+              }
+              if (entries.length > 0) {
+                recordCullingCommand({
+                  type: 'tag',
+                  entries,
+                  tagName: cat.name,
+                  timestamp: Date.now(),
+                });
+              }
+              setPhotos(updatedPhotos);
+            }
             recordCategoryUsage([cat.id]);
           },
         };
@@ -6459,14 +6731,34 @@ export default function App() {
           label: 'Rotate Left 90°',
           shortcut: 'Q',
           icon: <RotateCcw className="w-3.5 h-3.5" />,
-          onSelect: () => setPhotos((prev) => rotatePhotos(prev, idSet, -90)),
+          onSelect: () => {
+            const entries = effectivePhotos.map((p) => ({
+              photoId: p.id,
+              before: p.rotation || 0,
+              after: (((p.rotation || 0) - 90) % 360 + 360) % 360,
+            }));
+            if (entries.length > 0) {
+              recordCullingCommand({ type: 'rotate', entries, deltaDegrees: -90, timestamp: Date.now() });
+            }
+            setPhotos((prev) => rotatePhotos(prev, idSet, -90));
+          },
         },
         {
           id: 'rotate-cw',
           label: 'Rotate Right 90°',
           shortcut: 'E',
           icon: <RotateCw className="w-3.5 h-3.5" />,
-          onSelect: () => setPhotos((prev) => rotatePhotos(prev, idSet, 90)),
+          onSelect: () => {
+            const entries = effectivePhotos.map((p) => ({
+              photoId: p.id,
+              before: p.rotation || 0,
+              after: (((p.rotation || 0) + 90) % 360 + 360) % 360,
+            }));
+            if (entries.length > 0) {
+              recordCullingCommand({ type: 'rotate', entries, deltaDegrees: 90, timestamp: Date.now() });
+            }
+            setPhotos((prev) => rotatePhotos(prev, idSet, 90));
+          },
         },
         {
           id: 'toggle-reject',
@@ -6504,6 +6796,7 @@ export default function App() {
       projectSources,
       handleTransferPhotosToFolder,
       recordCategoryUsage,
+      recordCullingCommand,
     ]
   );
 
@@ -7396,12 +7689,18 @@ export default function App() {
     </div>
   );
 
-  const undoDeleteButton = deletedBatches.length > 0 ? (
+  const canUndoCulling =
+    cullingHistoryTick >= 0 &&
+    Boolean(
+      cullingHistoryRef.current[activeProjectId || 'default']?.undoStack?.length ||
+        deletedBatches.length > 0
+    );
+  const undoDeleteButton = canUndoCulling ? (
     <button
       type="button"
-      onClick={handleUndoLastDelete}
-      aria-label="Undo last catalog delete"
-      title="Restore last deleted photo(s)"
+      onClick={handleUndoCulling}
+      aria-label="Undo last culling action"
+      title="Undo last culling action (Ctrl+Z)"
       className="px-2 py-1 rounded-md bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700 text-neutral-200 text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
     >
       <RotateCcw className="w-3 h-3" />
@@ -8163,88 +8462,159 @@ export default function App() {
         {/* Zone 2: Center Main Viewport + Flush Bottom EXIF/Selection Status Bar (aligned with sidebar footer) */}
         <div className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden">
         <div className="flex-1 min-h-0 min-w-0 flex overflow-hidden relative">
-          {viewMode === 'grid' && (
-            <div className="flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden">
-              {gridTopToolbar}
-              <VirtualPhotoGrid
-                photos={filteredPhotos}
-                categories={categories}
-                projectSources={projectSources}
-                selectedIds={selectedPhotoIds}
-                focusedId={focusedPhotoId}
-                gridCols={gridCols}
-                displayMode={gridDisplayMode}
-                sortBy={gridSortBy}
-                sortDir={gridSortDir}
-                onColumnsChange={setGridColumns}
-                onChangeGridCols={setGridCols}
-                onChangeDisplayMode={setGridDisplayMode}
-                onChangeSort={handleChangeGridSort}
-                onSelectPhoto={handleSelectPhotoInGrid}
-                onSetSelection={handleSetGridSelection}
-                onDoubleClickPhoto={handleDoubleClickPhoto}
-                onToggleReject={handleToggleReject}
-                onDeletePhoto={handleDeletePhotosFromCatalog}
-                onRotatePhoto={handleRotatePhotoById}
-                onSetRating={handleSetRatingOnPhoto}
-                activeFilterChips={activeFilterChips}
-                onClearAllFilters={handleClearAllFilters}
-                onPhotoContextMenu={openPhotoContextMenu}
-                onGridEmptyContextMenu={openGridEmptyContextMenu}
-                onSendSelectionToRaw={handleSendSelectionToRaw}
-                onOpenSelectionInContactSheet={handleOpenGridSelectionInContactSheet}
-                onOpenSelectionInOrganizer={handleOpenGridSelectionInOrganizer}
-                onRejectSelection={handleRejectSelection}
-                onRotateSelection={handleRotateSelection}
-                onDeleteSelection={handleDeleteSelection}
-                showHoverMetadataInJustified={studioSettings.showHoverMetadataInJustified}
-                onPhotoDimensionsLoaded={handlePhotoDimensionsLoaded}
-                onVisiblePhotoIdsChange={handleVisiblePhotoIdsChange}
-                onHoverPhotoChange={setHoveredPhotoId}
-                onAddSourceFolder={handleAddFolderSource}
-                fallbackPhotos={crossFolderSearchFallback}
-                primaryEmptyNotice="No matches in current folder/filter"
-                restoreScrollTopRef={restoreGridScrollTopRef}
-                restoreScrollRequest={restoreScrollRequest}
-                onScrollTopChange={handleGridScrollTopChange}
-                onNavigateToFolder={handleNavigateToFallbackFolder}
-              />
-            </div>
-          )}
+          {/* Smoothly transitioning Grid / Loupe / Split dual-pane container */}
+          {viewMode !== 'compare' && (
+            <div
+              ref={splitContainerRef}
+              data-testid={viewMode === 'split' ? 'split-dual-panel' : `workspace-view-${viewMode}`}
+              className="flex-1 min-h-0 min-w-0 flex flex-col lg:flex-row h-full overflow-hidden"
+            >
+              {/* Left Pane: Grid Toolbar + VirtualPhotoGrid */}
+              <div
+                ref={splitGridElRef}
+                onTransitionEnd={(e) => {
+                  if (e.target === e.currentTarget && e.propertyName === 'flex-basis') {
+                    window.dispatchEvent(new Event('resize'));
+                  }
+                }}
+                style={{
+                  flexBasis:
+                    viewMode === 'grid'
+                      ? '100%'
+                      : viewMode === 'loupe'
+                        ? '0%'
+                        : `${panelSizes.splitLeftPercent}%`,
+                }}
+                aria-hidden={viewMode === 'loupe'}
+                className={`min-h-0 min-w-0 lg:shrink-0 h-full flex flex-col overflow-hidden bg-[#0A0C10] ${
+                  !isResizingSplit ? 'st-view-pane-slide' : ''
+                } ${
+                  viewMode === 'loupe'
+                    ? 'opacity-0 pointer-events-none h-0 lg:h-full'
+                    : 'opacity-100'
+                }`}
+              >
+                {viewMode !== 'loupe' && gridTopToolbar}
+                <VirtualPhotoGrid
+                  photos={filteredPhotos}
+                  categories={categories}
+                  projectSources={projectSources}
+                  selectedIds={selectedPhotoIds}
+                  focusedId={focusedPhotoId}
+                  gridCols={gridCols}
+                  displayMode={gridDisplayMode}
+                  sortBy={gridSortBy}
+                  sortDir={gridSortDir}
+                  compactMode={viewMode === 'split'}
+                  onColumnsChange={setGridColumns}
+                  onChangeGridCols={setGridCols}
+                  onChangeDisplayMode={setGridDisplayMode}
+                  onChangeSort={handleChangeGridSort}
+                  onSelectPhoto={handleSelectPhotoInGrid}
+                  onSetSelection={handleSetGridSelection}
+                  onDoubleClickPhoto={handleDoubleClickPhoto}
+                  onToggleReject={handleToggleReject}
+                  onDeletePhoto={handleDeletePhotosFromCatalog}
+                  onRotatePhoto={handleRotatePhotoById}
+                  onSetRating={handleSetRatingOnPhoto}
+                  activeFilterChips={activeFilterChips}
+                  onClearAllFilters={handleClearAllFilters}
+                  onPhotoContextMenu={openPhotoContextMenu}
+                  onGridEmptyContextMenu={openGridEmptyContextMenu}
+                  onSendSelectionToRaw={handleSendSelectionToRaw}
+                  onOpenSelectionInContactSheet={handleOpenGridSelectionInContactSheet}
+                  onOpenSelectionInOrganizer={handleOpenGridSelectionInOrganizer}
+                  onRejectSelection={handleRejectSelection}
+                  onRotateSelection={handleRotateSelection}
+                  onDeleteSelection={handleDeleteSelection}
+                  showHoverMetadataInJustified={studioSettings.showHoverMetadataInJustified}
+                  onPhotoDimensionsLoaded={handlePhotoDimensionsLoaded}
+                  onVisiblePhotoIdsChange={handleVisiblePhotoIdsChange}
+                  onHoverPhotoChange={setHoveredPhotoId}
+                  onAddSourceFolder={handleAddFolderSource}
+                  fallbackPhotos={crossFolderSearchFallback}
+                  primaryEmptyNotice="No matches in current folder/filter"
+                  restoreScrollTopRef={restoreGridScrollTopRef}
+                  restoreScrollRequest={restoreScrollRequest}
+                  onScrollTopChange={handleGridScrollTopChange}
+                  onNavigateToFolder={handleNavigateToFallbackFolder}
+                />
+              </div>
 
-          {viewMode === 'loupe' && (
-            <LoupeViewer
-              photo={loupeDisplayPhoto}
-              allVisiblePhotos={filteredPhotos}
-              projectSources={projectSources}
-              photoIndex={focusedPhotoIndex}
-              totalPhotos={filteredPhotos.length}
-              categories={categories}
-              activeBank={activeBank}
-              filmstripHeight={panelSizes.filmstripHeight}
-              isFullscreen={loupeFullscreen}
-              showEdited={loupeShowEdited}
-              compareMode={loupeCompareMode}
-              onToggleFullscreen={handleToggleLoupeFullscreen}
-              onToggleShowEdited={handleToggleLoupeShowEdited}
-              onToggleCompareMode={handleToggleLoupeCompare}
-              onResizeFilmstrip={handleResizeFilmstrip}
-              onResetFilmstripHeight={handleResetFilmstripHeight}
-              onPrevPhoto={handleNavigatePrev}
-              onNextPhoto={handleNavigateNext}
-              onSelectPhotoById={handleSelectPhotoById}
-              onToggleCategoryOnPhoto={handleToggleCategoryOnPhotoId}
-              onToggleReject={handleToggleReject}
-              onDeletePhoto={handleDeletePhotosFromCatalog}
-              onRotatePhoto={handleRotatePhotoById}
-              onSetRating={handleSetRatingOnPhoto}
-              onTriggerQuickTagHud={handleTriggerQuickTagHud}
-              onPhotoContextMenu={openPhotoContextMenu}
-              onHoverPhotoChange={setHoveredPhotoId}
-              topBarLeftSlot={loupeTopLeftSlot}
-              showPreviewSourceBadge={isDeveloperMode && devToolsState.showPreviewSourceBadge}
-              forceTrueRaw={isDeveloperMode && devToolsState.forceTrueRaw}
-            />
+              {/* Horizontal Draggable Border between Split Grid & Loupe */}
+              {viewMode === 'split' && (
+                <ResizeHandle
+                  direction="horizontal"
+                  testId="resize-split-divider"
+                  ariaLabel="Resize Split View grid and loupe panels"
+                  className="hidden lg:flex"
+                  onDragDelta={handleResizeSplit}
+                  onDragStateChange={setIsResizingSplit}
+                  onReset={handleResetSplit}
+                />
+              )}
+
+              {/* Right Pane: Interactive High-Res Zoom/Pan Loupe View */}
+              <div
+                ref={splitLoupeElRef}
+                onTransitionEnd={(e) => {
+                  if (e.target === e.currentTarget && e.propertyName === 'flex-basis') {
+                    window.dispatchEvent(new Event('resize'));
+                  }
+                }}
+                style={{
+                  flexBasis:
+                    viewMode === 'loupe'
+                      ? '100%'
+                      : viewMode === 'grid'
+                        ? '0%'
+                        : `${100 - panelSizes.splitLeftPercent}%`,
+                }}
+                aria-hidden={viewMode === 'grid'}
+                className={`min-h-0 min-w-0 h-full flex flex-col overflow-hidden ${
+                  !isResizingSplit ? 'st-view-pane-slide' : ''
+                } ${
+                  viewMode === 'grid'
+                    ? 'opacity-0 pointer-events-none h-0 lg:h-full'
+                    : 'flex-1 opacity-100'
+                }`}
+              >
+                <LoupeViewer
+                  photo={loupeDisplayPhoto}
+                  allVisiblePhotos={filteredPhotos}
+                  projectSources={projectSources}
+                  photoIndex={focusedPhotoIndex}
+                  totalPhotos={filteredPhotos.length}
+                  categories={categories}
+                  activeBank={activeBank}
+                  filmstripHeight={panelSizes.filmstripHeight}
+                  isFullscreen={loupeFullscreen}
+                  showEdited={loupeShowEdited}
+                  compareMode={loupeCompareMode}
+                  onToggleFullscreen={handleToggleLoupeFullscreen}
+                  onToggleShowEdited={handleToggleLoupeShowEdited}
+                  onToggleCompareMode={handleToggleLoupeCompare}
+                  onResizeFilmstrip={handleResizeFilmstrip}
+                  onResetFilmstripHeight={handleResetFilmstripHeight}
+                  onPrevPhoto={handleNavigatePrev}
+                  onNextPhoto={handleNavigateNext}
+                  onSelectPhotoById={handleSelectPhotoById}
+                  selectedIds={selectedPhotoIds}
+                  onSelectPhoto={handleSelectPhotoInGrid}
+                  onToggleCategoryOnPhoto={handleToggleCategoryOnPhotoId}
+                  onToggleReject={handleToggleReject}
+                  onDeletePhoto={handleDeletePhotosFromCatalog}
+                  onRotatePhoto={handleRotatePhotoById}
+                  onSetRating={handleSetRatingOnPhoto}
+                  onTriggerQuickTagHud={handleTriggerQuickTagHud}
+                  onPhotoContextMenu={openPhotoContextMenu}
+                  onHoverPhotoChange={setHoveredPhotoId}
+                  topBarLeftSlot={viewMode === 'loupe' ? loupeTopLeftSlot : undefined}
+                  showPreviewSourceBadge={isDeveloperMode && devToolsState.showPreviewSourceBadge}
+                  forceTrueRaw={isDeveloperMode && devToolsState.forceTrueRaw}
+                />
+              </div>
+            </div>
           )}
 
           {viewMode === 'compare' && (
@@ -8283,112 +8653,9 @@ export default function App() {
               topBarLeftSlot={loupeTopLeftSlot}
               showPreviewSourceBadge={isDeveloperMode && devToolsState.showPreviewSourceBadge}
               forceTrueRaw={isDeveloperMode && devToolsState.forceTrueRaw}
+              isFullscreen={loupeFullscreen}
+              onToggleFullscreen={handleToggleLoupeFullscreen}
             />
-          )}
-
-          {viewMode === 'split' && (
-            <div
-              ref={splitContainerRef}
-              data-testid="split-dual-panel"
-              className="flex-1 min-h-0 min-w-0 flex flex-col lg:flex-row h-full overflow-hidden"
-            >
-              {/* Left Panel: Row 1 Grid Toolbar + Virtualized Multi-Photo Grid */}
-              <div
-                style={{ flexBasis: `${panelSizes.splitLeftPercent}%` }}
-                className="min-h-0 min-w-0 lg:shrink-0 h-1/2 lg:h-full flex flex-col overflow-hidden bg-[#0A0C10]"
-              >
-                {gridTopToolbar}
-                <VirtualPhotoGrid
-                  photos={filteredPhotos}
-                  categories={categories}
-                  projectSources={projectSources}
-                  selectedIds={selectedPhotoIds}
-                  focusedId={focusedPhotoId}
-                  gridCols={gridCols}
-                  displayMode={gridDisplayMode}
-                  sortBy={gridSortBy}
-                  sortDir={gridSortDir}
-                  compactMode
-                  onColumnsChange={setGridColumns}
-                  onChangeGridCols={setGridCols}
-                  onChangeDisplayMode={setGridDisplayMode}
-                  onChangeSort={handleChangeGridSort}
-                  onSelectPhoto={handleSelectPhotoInGrid}
-                  onSetSelection={handleSetGridSelection}
-                  onDoubleClickPhoto={handleDoubleClickPhoto}
-                  onToggleReject={handleToggleReject}
-                  onDeletePhoto={handleDeletePhotosFromCatalog}
-                  onRotatePhoto={handleRotatePhotoById}
-                  onSetRating={handleSetRatingOnPhoto}
-                  activeFilterChips={activeFilterChips}
-                  onClearAllFilters={handleClearAllFilters}
-                  onPhotoContextMenu={openPhotoContextMenu}
-                  onGridEmptyContextMenu={openGridEmptyContextMenu}
-                  onSendSelectionToRaw={handleSendSelectionToRaw}
-                  onOpenSelectionInContactSheet={handleOpenGridSelectionInContactSheet}
-                  onOpenSelectionInOrganizer={handleOpenGridSelectionInOrganizer}
-                  onRejectSelection={handleRejectSelection}
-                  onRotateSelection={handleRotateSelection}
-                  onDeleteSelection={handleDeleteSelection}
-                  showHoverMetadataInJustified={studioSettings.showHoverMetadataInJustified}
-                  onPhotoDimensionsLoaded={handlePhotoDimensionsLoaded}
-                  onVisiblePhotoIdsChange={handleVisiblePhotoIdsChange}
-                  onHoverPhotoChange={setHoveredPhotoId}
-                  onAddSourceFolder={handleAddFolderSource}
-                  fallbackPhotos={crossFolderSearchFallback}
-                  primaryEmptyNotice="No matches in current folder/filter"
-                  restoreScrollTopRef={restoreGridScrollTopRef}
-                  restoreScrollRequest={restoreScrollRequest}
-                  onScrollTopChange={handleGridScrollTopChange}
-                  onNavigateToFolder={handleNavigateToFallbackFolder}
-                />
-              </div>
-
-              {/* Horizontal Draggable Border between Split Grid & Loupe */}
-              <ResizeHandle
-                direction="horizontal"
-                testId="resize-split-divider"
-                ariaLabel="Resize Split View grid and loupe panels"
-                className="hidden lg:flex"
-                onDragDelta={handleResizeSplit}
-                onReset={handleResetSplit}
-              />
-
-              {/* Right Panel: Interactive High-Res Zoom/Pan Loupe View */}
-              <div className="flex-1 min-h-0 min-w-0 h-1/2 lg:h-full flex flex-col overflow-hidden">
-                <LoupeViewer
-                  photo={loupeDisplayPhoto}
-                  allVisiblePhotos={filteredPhotos}
-                  projectSources={projectSources}
-                  photoIndex={focusedPhotoIndex}
-                  totalPhotos={filteredPhotos.length}
-                  categories={categories}
-                  activeBank={activeBank}
-                  filmstripHeight={panelSizes.filmstripHeight}
-                  isFullscreen={loupeFullscreen}
-                  showEdited={loupeShowEdited}
-                  compareMode={loupeCompareMode}
-                  onToggleFullscreen={handleToggleLoupeFullscreen}
-                  onToggleShowEdited={handleToggleLoupeShowEdited}
-                  onToggleCompareMode={handleToggleLoupeCompare}
-                  onResizeFilmstrip={handleResizeFilmstrip}
-                  onResetFilmstripHeight={handleResetFilmstripHeight}
-                  onPrevPhoto={handleNavigatePrev}
-                  onNextPhoto={handleNavigateNext}
-                  onSelectPhotoById={handleSelectPhotoById}
-                  onToggleCategoryOnPhoto={handleToggleCategoryOnPhotoId}
-                  onToggleReject={handleToggleReject}
-                  onDeletePhoto={handleDeletePhotosFromCatalog}
-                  onRotatePhoto={handleRotatePhotoById}
-                  onSetRating={handleSetRatingOnPhoto}
-                  onTriggerQuickTagHud={handleTriggerQuickTagHud}
-                  onPhotoContextMenu={openPhotoContextMenu}
-                  onHoverPhotoChange={setHoveredPhotoId}
-                  showPreviewSourceBadge={isDeveloperMode && devToolsState.showPreviewSourceBadge}
-                  forceTrueRaw={isDeveloperMode && devToolsState.forceTrueRaw}
-                />
-              </div>
-            </div>
           )}
 
           {/* Floating Status Notification */}
@@ -8597,6 +8864,13 @@ export default function App() {
         stagedPhotoCategories={stagedPhotoCategories}
         modifiedDuringHold={modifiedDuringHold}
         autoAdvance={autoAdvance}
+        placementMode={resolveRapidTagPlacement({
+          viewMode,
+          isFullscreen: loupeFullscreen,
+          selectedCount: targetPhotosForTagging.length,
+        })}
+        splitGridElRef={splitGridElRef}
+        splitLoupeElRef={splitLoupeElRef}
         onToggleCategory={(catId) => {
           if (isHudFrozen) {
             handleToggleStagedCategory(catId);

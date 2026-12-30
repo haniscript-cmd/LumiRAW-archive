@@ -1375,8 +1375,9 @@ export const ExportOrganizeView: React.FC<ExportOrganizeViewProps> = ({
                       data-testid="export-open-folder-btn"
                       onClick={() => {
                         const native = getLumiNative();
-                        if (native?.fs?.openFolderInExplorer) {
-                          void native.fs.openFolderInExplorer(summary.destinationLabel);
+                        const opener = native?.openFolderInExplorer || native?.fs?.openFolderInExplorer;
+                        if (opener && summary.destinationLabel) {
+                          void opener(summary.destinationLabel);
                         }
                       }}
                       className="h-7 px-2.5 rounded-md border border-[var(--st-border)] bg-[var(--st-bg-elevated)] hover:bg-[var(--st-bg-hover)] text-[11px] font-medium text-[var(--st-text)] inline-flex items-center gap-1.5 cursor-pointer"
