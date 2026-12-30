@@ -14,6 +14,7 @@ import {
 import {
   CURRENT_ORIENTATION_SCHEMA_VERSION,
   markLegacyOrientationPhotos,
+  repairCorruptedRawFilenames,
 } from './orientationMigration';
 
 export const LUMIRAW_EXTENSION = '.lumiraw';
@@ -202,7 +203,9 @@ export function applyLumiRawProjectToPhotos(
         : {}),
     };
   });
-  const migrated = markLegacyOrientationPhotos(merged, projectVersion).photos;
+  const migrated = repairCorruptedRawFilenames(
+    markLegacyOrientationPhotos(merged, projectVersion).photos
+  ).photos;
   return rehydrateProjectPaths({
     sources: (projectFile.sources || []).map((s) => ({ ...s, dirHandle: null })),
     photos: migrated,

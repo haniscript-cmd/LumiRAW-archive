@@ -49,8 +49,8 @@ test('LibRaw WASM worker pool exposes 15s idle termination and safe immediate di
   assert.equal(FULL_RES_CACHE_LIMIT, 5);
 });
 
-test('orientationMigration flags legacy v1 records and unverified exifOrientation without touching samples', () => {
-  assert.equal(CURRENT_ORIENTATION_SCHEMA_VERSION, 2);
+test('orientationMigration flags legacy v1/v2 records and unverified exifOrientation without touching samples', () => {
+  assert.equal(CURRENT_ORIENTATION_SCHEMA_VERSION, 3);
 
   // Sample photos are ignored
   assert.equal(orientationNeedsMigration({ isSample: true }), false);
@@ -58,16 +58,18 @@ test('orientationMigration flags legacy v1 records and unverified exifOrientatio
   // Missing schema version defaults to legacy v1
   assert.equal(orientationNeedsMigration({}), true);
   assert.equal(orientationNeedsMigration({ orientationSchemaVersion: 1, exifOrientation: 6 }), true);
+  assert.equal(orientationNeedsMigration({ orientationSchemaVersion: 2, exifOrientation: 6 }), true);
 
-  // Schema v2 without valid exifOrientation tag still needs verification
-  assert.equal(orientationNeedsMigration({ orientationSchemaVersion: 2 }), true);
-  assert.equal(orientationNeedsMigration({ orientationSchemaVersion: 2, exifOrientation: 0 }), true);
+  // Schema v3 without valid exifOrientation tag still needs verification
+  assert.equal(orientationNeedsMigration({ orientationSchemaVersion: 3 }), true);
+  assert.equal(orientationNeedsMigration({ orientationSchemaVersion: 3, exifOrientation: 0 }), true);
 
-  // Schema v2 with valid EXIF orientation tag (1..8) is verified
-  assert.equal(orientationNeedsMigration({ orientationSchemaVersion: 2, exifOrientation: 6 }), false);
+  // Schema v3 with valid EXIF orientation tag (1..8) is verified
+  assert.equal(orientationNeedsMigration({ orientationSchemaVersion: 3, exifOrientation: 6 }), false);
 
-  // Project-level schema v2 satisfies photos with verified tag, not missing tag
-  assert.equal(orientationNeedsMigration({ exifOrientation: 1 }, 2), false);
+  // Project-level schema v3 satisfies photos with verified tag, not missing tag
+  assert.equal(orientationNeedsMigration({ exifOrientation: 1 }, 3), false);
+  assert.equal(orientationNeedsMigration({ exifOrientation: 1 }, 2), true);
   assert.equal(orientationNeedsMigration({ exifOrientation: 1 }, 1), true);
 });
 
@@ -113,10 +115,11 @@ test('resolveSafePhotoRotation prevents double-rotation when image carries EXIF 
 
 test('markLegacyOrientationPhotos flags only unverified/legacy photos', () => {
   const verified = makePhoto('p1', 'DSC_001', {
-    orientationSchemaVersion: 2,
+    orientationSchemaVersion: 3,
     exifOrientation: 6,
   });
   const legacy = makePhoto('p2', 'DSC_002', {
+    orientationSchemaVersion: 2,
     rotation: 90,
   });
   const { photos, migratedCount } = markLegacyOrientationPhotos([verified, legacy], 1);
@@ -125,7 +128,7 @@ test('markLegacyOrientationPhotos flags only unverified/legacy photos', () => {
   assert.equal(photos[1].needsOrientationRefresh, true);
 });
 
-test('.lumiraw project serialization persists orientationSchemaVersion v2 and flags legacy v1 on apply', () => {
+test('.lumiraw project serialization persists orientationSchemaVersion v3 and flags legacy v1/v2 on apply', () => {
   const proj: StudioProject = {
     id: 'proj_1',
     name: 'Portrait Shoot',
@@ -134,7 +137,7 @@ test('.lumiraw project serialization persists orientationSchemaVersion v2 and fl
     photos: [
       makePhoto('p1', 'DSC_100', {
         exifOrientation: 6,
-        orientationSchemaVersion: 2,
+        orientationSchemaVersion: 3,
       }),
     ],
     contactSheetCrops: {},
@@ -148,13 +151,13 @@ test('.lumiraw project serialization persists orientationSchemaVersion v2 and fl
   };
 
   const serialized = serializeLumiRawProject(proj);
-  assert.equal(serialized.project.orientationSchemaVersion, 2);
+  assert.equal(serialized.project.orientationSchemaVersion, 3);
   assert.equal(serialized.photos.DSC_100.exifOrientation, 6);
-  assert.equal(serialized.photos.DSC_100.orientationSchemaVersion, 2);
+  assert.equal(serialized.photos.DSC_100.orientationSchemaVersion, 3);
 
   const parsed = parseLumiRawProject(serialized);
   assert.ok(parsed);
-  assert.equal(parsed.project.orientationSchemaVersion, 2);
+  assert.equal(parsed.project.orientationSchemaVersion, 3);
 
   // Legacy v1 file without orientationSchemaVersion flags photos for orientation refresh
   const legacyFile = parseLumiRawProject({

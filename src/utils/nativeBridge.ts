@@ -111,6 +111,7 @@ export interface LumiNativeRawThumbResult {
   height?: number;
   orientation?: number;
   orientationDegrees?: number;
+  embeddedHasExifOrientation?: boolean;
   fileSize?: number;
   source?: string;
   exif?: {

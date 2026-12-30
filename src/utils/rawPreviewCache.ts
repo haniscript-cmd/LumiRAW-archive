@@ -7,6 +7,7 @@ import {
 import { decodeFullRawSensorToBlob } from './rawConverter';
 import { buildLumiMediaUrl, getLumiNative } from './nativeBridge';
 import { logDebug, logError, logInfo, logWarn } from './debugLogger';
+import { bakeUprightImageBlob, PREVIEW_JPEG_QUALITY } from './imageBaking';
 
 export type FullResPreviewSource =
   | 'embedded-full'
@@ -335,6 +336,7 @@ const trueRawCache = new BoundedFullResCache<FullResPreviewEntry>(
   disposeEntry
 );
 const pendingResolutions = new Map<string, Promise<FullResPreviewEntry | null>>();
+const pendingByPhotoId = new Map<string, Promise<FullResPreviewEntry | null>>();
 const pendingTrueRawResolutions = new Map<string, Promise<FullResPreviewEntry | null>>();
 
 function cacheKeyForPhoto(photo: PhotoAsset): string {
@@ -365,6 +367,7 @@ export function clearTrueRawCache(): void {
 export function clearTrueFullResPreviewCache(): void {
   fullResCache.clear();
   pendingResolutions.clear();
+  pendingByPhotoId.clear();
   clearTrueRawCache();
 }
 
@@ -417,10 +420,11 @@ export async function resolveTrueFullResPreview(
   const hit = fullResCache.get(key);
   if (hit) return hit;
 
-  const pending = pendingResolutions.get(key);
+  const pending = pendingResolutions.get(key) || pendingByPhotoId.get(photo.id);
   if (pending) return raceWithAbort(pending, signal);
 
-  const job = (async (): Promise<FullResPreviewEntry | null> => {
+  let job!: Promise<FullResPreviewEntry | null>;
+  job = (async (): Promise<FullResPreviewEntry | null> => {
     const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const finishLog = (source: FullResPreviewSource, width: number, height: number, bytes?: number) => {
       const elapsed = Math.round(
@@ -508,17 +512,37 @@ export async function resolveTrueFullResPreview(
               return entry;
             }
 
-            const copy = new Uint8Array(bytes.byteLength);
-            copy.set(bytes);
-            const blob = new Blob([copy], { type: ipcRes.mimeType || 'image/jpeg' });
-            const objectUrl = URL.createObjectURL(blob);
+            let previewBlob: Blob;
+            let finalW = embDims?.width || 0;
+            let finalH = embDims?.height || 0;
+            const rawDeg = (((ipcRes.orientationDegrees || 0) % 360) + 360) % 360;
+            const needsUprightBake = rawDeg !== 0 && !ipcRes.embeddedHasExifOrientation;
+            if (needsUprightBake) {
+              const baked = await bakeUprightImageBlob(bytes, {
+                orientationDegrees: rawDeg,
+                embeddedHasExifOrientation: Boolean(ipcRes.embeddedHasExifOrientation),
+                maxLongEdge: 0,
+                quality: PREVIEW_JPEG_QUALITY,
+              });
+              if (signal?.aborted) return null;
+              previewBlob = baked.blob;
+              if (baked.width > 0 && baked.height > 0) {
+                finalW = baked.width;
+                finalH = baked.height;
+              }
+            } else {
+              const copy = new Uint8Array(bytes.byteLength);
+              copy.set(bytes);
+              previewBlob = new Blob([copy], { type: ipcRes.mimeType || 'image/jpeg' });
+            }
+            const objectUrl = URL.createObjectURL(previewBlob);
             const entry: FullResPreviewEntry = {
               photoId: photo.id,
               objectUrl,
               ownsObjectUrl: true,
               bitmap: null,
-              width: embDims?.width || 0,
-              height: embDims?.height || 0,
+              width: finalW,
+              height: finalH,
               source:
                 ipcRes.source === 'original-file' ? 'original-file' : 'embedded-largest',
               decodeMs: Math.round(
@@ -526,7 +550,7 @@ export async function resolveTrueFullResPreview(
               ),
             };
             fullResCache.set(key, entry);
-            finishLog(entry.source, entry.width, entry.height, copy.byteLength);
+            finishLog(entry.source, entry.width, entry.height, previewBlob.size);
             return entry;
           }
         } catch (ipcErr) {
@@ -770,10 +794,14 @@ export async function resolveTrueFullResPreview(
       return null;
     } finally {
       pendingResolutions.delete(key);
+      if (pendingByPhotoId.get(photo.id) === job) {
+        pendingByPhotoId.delete(photo.id);
+      }
     }
   })();
 
   pendingResolutions.set(key, job);
+  pendingByPhotoId.set(photo.id, job);
   return job;
 }
 

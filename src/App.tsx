@@ -261,6 +261,13 @@ import {
   resolveSafePhotoRotation,
 } from './utils/orientationMigration';
 import {
+  bakeUprightImageBlob,
+  orientationTagToDegrees,
+  readJpegExifOrientationTag,
+  THUMB_JPEG_QUALITY,
+  THUMB_MAX_LONG_EDGE,
+} from './utils/imageBaking';
+import {
   installGlobalErrorHandlers,
   logError,
   logInfo,
@@ -3587,21 +3594,22 @@ export default function App() {
     (assetsToExtract: PhotoAsset[], savedSession: SessionPersistenceData | null) => {
       if (assetsToExtract.length === 0) return;
 
-      // Fast-path for Electron local JPEGs/rasters: immediately attach safe lumi-media:// URLs
-      const instantUpdates = new Map<string, string>();
+      // For Electron local JPEGs/rasters: attach lumi-media:// ONLY to fullResUrl (for Loupe),
+      // NEVER to thumbnailUrl (Grid & Filmstrip always receive baked <=420px thumbnails).
+      const jpgFullResMap = new Map<string, string>();
       for (const asset of assetsToExtract) {
         if (asset.format === 'JPG') {
           const mediaUrl = buildLumiMediaUrl(asset.jpgPath || asset.filePath);
           if (mediaUrl) {
-            instantUpdates.set(asset.id, mediaUrl);
+            jpgFullResMap.set(asset.id, mediaUrl);
           }
         }
       }
-      if (instantUpdates.size > 0) {
+      if (jpgFullResMap.size > 0) {
         setPhotos((prev) =>
           prev.map((p) => {
-            const u = instantUpdates.get(p.id);
-            return u && !p.thumbnailUrl ? { ...p, thumbnailUrl: u, fullResUrl: u } : p;
+            const u = jpgFullResMap.get(p.id);
+            return u && !p.fullResUrl ? { ...p, fullResUrl: u } : p;
           })
         );
       }
@@ -3767,27 +3775,41 @@ export default function App() {
                   if (completed < 8 || completed % 100 === 0) {
                     logInfo('raw', `[${extLabel}] ${asset.displayFilename} extracted via ${srcTag}`);
                   }
-                  const copy = new Uint8Array(res.jpegBytes.byteLength);
-                  copy.set(res.jpegBytes);
-                  const thumbBlob = new Blob([copy], { type: 'image/jpeg' });
+                  const rawBytes = new Uint8Array(res.jpegBytes.byteLength);
+                  rawBytes.set(res.jpegBytes);
+                  const baked = await bakeUprightImageBlob(rawBytes, {
+                    orientationDegrees: res.orientationDegrees || 0,
+                    embeddedHasExifOrientation: Boolean(res.embeddedHasExifOrientation),
+                    maxLongEdge: THUMB_MAX_LONG_EDGE,
+                    quality: THUMB_JPEG_QUALITY,
+                  });
+                  if (signal.aborted) return;
+                  const thumbBlob = baked.blob;
                   const thumbUrl = URL.createObjectURL(thumbBlob);
                   objectUrlsRef.current.push(thumbUrl);
                   liveObjectUrlsSetRef.current.add(thumbUrl);
                   latestFilename = asset.displayFilename;
-                  const w = res.width && res.width > 0 ? res.width : undefined;
-                  const h = res.height && res.height > 0 ? res.height : undefined;
+                  const swapAxes =
+                    !res.embeddedHasExifOrientation &&
+                    (res.orientationDegrees === 90 || res.orientationDegrees === 270);
+                  const origW = res.width && res.width > 0 ? res.width : undefined;
+                  const origH = res.height && res.height > 0 ? res.height : undefined;
+                  const w = origW && origH ? (swapAxes ? origH : origW) : baked.width || origW;
+                  const h = origW && origH ? (swapAxes ? origW : origH) : baked.height || origH;
                   pendingUpdates.set(asset.id, {
                     thumbUrl,
                     fullUrl: thumbUrl,
                     thumbBlob,
-                    fullBlob: thumbBlob,
-                    extractedByteLength: copy.byteLength,
+                    fullBlob: undefined,
+                    extractedByteLength: thumbBlob.size,
                     dimensions: w && h ? `${w} × ${h}` : '',
                     width: w,
                     height: h,
-                    orientationDegrees: res.orientationDegrees || 0,
+                    orientationDegrees: baked.didBake ? 0 : res.orientationDegrees || 0,
                     exifOrientation: res.orientation || 1,
-                    imageHasExifOrientation: Boolean(res.orientation && res.orientation >= 1),
+                    imageHasExifOrientation: baked.didBake
+                      ? true
+                      : Boolean(res.embeddedHasExifOrientation),
                     exif: res.exif
                       ? {
                           camera: res.exif.camera || res.exif.make,
@@ -3813,24 +3835,31 @@ export default function App() {
                 if (signal.aborted) return;
                 const decoded = await decodeFullRawSensorToBlob(new Uint8Array(ab), 2, 0.9);
                 if (signal.aborted) return;
+                const baked = await bakeUprightImageBlob(decoded.blob, {
+                  orientationDegrees: res.orientationDegrees || 0,
+                  embeddedHasExifOrientation: false,
+                  maxLongEdge: THUMB_MAX_LONG_EDGE,
+                  quality: THUMB_JPEG_QUALITY,
+                });
+                if (signal.aborted) return;
                 sourceCounts['libraw-fallback'] = (sourceCounts['libraw-fallback'] || 0) + 1;
                 logInfo('raw', `[${extLabel}] ${asset.displayFilename} decoded via libraw-fallback (${decoded.width}×${decoded.height})`);
-                const thumbUrl = URL.createObjectURL(decoded.blob);
+                const thumbUrl = URL.createObjectURL(baked.blob);
                 objectUrlsRef.current.push(thumbUrl);
                 liveObjectUrlsSetRef.current.add(thumbUrl);
                 latestFilename = asset.displayFilename;
                 pendingUpdates.set(asset.id, {
                   thumbUrl,
                   fullUrl: thumbUrl,
-                  thumbBlob: decoded.blob,
-                  fullBlob: decoded.blob,
-                  extractedByteLength: decoded.blob.size,
+                  thumbBlob: baked.blob,
+                  fullBlob: undefined,
+                  extractedByteLength: baked.blob.size,
                   dimensions: decoded.width && decoded.height ? `${decoded.width} × ${decoded.height}` : '',
-                  width: decoded.width || undefined,
-                  height: decoded.height || undefined,
-                  orientationDegrees: res.orientationDegrees || 0,
+                  width: baked.width || decoded.width || undefined,
+                  height: baked.height || decoded.height || undefined,
+                  orientationDegrees: baked.didBake ? 0 : res.orientationDegrees || 0,
                   exifOrientation: res.orientation || 1,
-                  imageHasExifOrientation: Boolean(res.orientation && res.orientation >= 1),
+                  imageHasExifOrientation: true,
                   exif: res.exif
                     ? {
                         camera: res.exif.camera || res.exif.make,
@@ -3851,42 +3880,87 @@ export default function App() {
           continue;
         }
 
-        if (asset.format === 'JPG' && instantUpdates.has(asset.id)) {
-          const instantUrl = instantUpdates.get(asset.id)!;
+        if (asset.format === 'JPG' && (jpgFullResMap.has(asset.id) || asset.jpgFile)) {
+          const mediaFullUrl = jpgFullResMap.get(asset.id) || '';
           void queue.enqueue({
             id: asset.id,
             run: async (signal) => {
               if (signal.aborted) return;
               try {
+                let sourceBlob: Blob | null = asset.jpgFile || null;
                 let headBytes: Uint8Array | null = null;
-                if (native?.fs?.readFileHead && diskPath) {
-                  const buf = await native.fs.readFileHead(diskPath, 262144);
+                if (native?.fs?.readFile && diskPath) {
+                  const ab = await native.fs.readFile(diskPath);
+                  if (signal.aborted) return;
+                  const u8 = new Uint8Array(ab);
+                  headBytes = u8.subarray(0, Math.min(u8.byteLength, 262144));
+                  sourceBlob = new Blob([u8], { type: 'image/jpeg' });
+                } else if (asset.jpgFile) {
+                  const buf = await asset.jpgFile.slice(0, 262144).arrayBuffer();
+                  if (signal.aborted) return;
                   headBytes = new Uint8Array(buf);
-                } else if (asset.jpgFile || asset.nefFile) {
-                  const f = asset.jpgFile || asset.nefFile!;
-                  const buf = await f.slice(0, 262144).arrayBuffer();
-                  headBytes = new Uint8Array(buf);
+                } else if (mediaFullUrl) {
+                  const resp = await fetch(mediaFullUrl, { signal });
+                  if (!resp.ok || signal.aborted) {
+                    finishOne();
+                    return;
+                  }
+                  const ab = await resp.arrayBuffer();
+                  if (signal.aborted) return;
+                  const u8 = new Uint8Array(ab);
+                  headBytes = u8.subarray(0, Math.min(u8.byteLength, 262144));
+                  sourceBlob = new Blob([u8], { type: 'image/jpeg' });
                 }
                 if (signal.aborted) return;
-                if (headBytes && headBytes.byteLength > 16) {
-                  const parsedExif = readBinaryExifSummary(headBytes);
-                  const dims = readJpegDimensionsFromBytes(headBytes);
-                  pendingUpdates.set(asset.id, {
-                    thumbUrl: instantUrl,
-                    fullUrl: instantUrl,
-                    extractedByteLength: headBytes.byteLength,
-                    dimensions: dims ? `${dims.width} × ${dims.height}` : '',
-                    width: dims?.width,
-                    height: dims?.height,
-                    orientationDegrees: 0,
-                    exifOrientation: 1,
-                    imageHasExifOrientation: true,
-                    exif: parsedExif,
+                const exifTag = headBytes ? readJpegExifOrientationTag(headBytes) : 1;
+                const exifDeg = orientationTagToDegrees(exifTag);
+                const parsedExif = headBytes && headBytes.byteLength > 16 ? readBinaryExifSummary(headBytes) : undefined;
+                const dims = headBytes && headBytes.byteLength > 16 ? readJpegDimensionsFromBytes(headBytes) : null;
+                let thumbUrl = mediaFullUrl;
+                let thumbBlob: Blob | undefined;
+                let bakedW = dims?.width;
+                let bakedH = dims?.height;
+                let didBake = false;
+                if (sourceBlob && sourceBlob.size > 0) {
+                  const baked = await bakeUprightImageBlob(sourceBlob, {
+                    orientationDegrees: exifDeg,
+                    embeddedHasExifOrientation: exifTag > 1 && exifTag <= 8,
+                    maxLongEdge: THUMB_MAX_LONG_EDGE,
+                    quality: THUMB_JPEG_QUALITY,
                   });
+                  if (signal.aborted) return;
+                  if (baked.didBake) {
+                    didBake = true;
+                    thumbBlob = baked.blob;
+                    thumbUrl = URL.createObjectURL(baked.blob);
+                    objectUrlsRef.current.push(thumbUrl);
+                    liveObjectUrlsSetRef.current.add(thumbUrl);
+                    if (!dims && baked.width > 0 && baked.height > 0) {
+                      bakedW = baked.width;
+                      bakedH = baked.height;
+                    }
+                  }
                 }
+                const swapAxes = exifTag >= 5 && exifTag <= 8;
+                const outW = dims ? (swapAxes ? dims.height : dims.width) : bakedW;
+                const outH = dims ? (swapAxes ? dims.width : dims.height) : bakedH;
+                latestFilename = asset.displayFilename;
+                pendingUpdates.set(asset.id, {
+                  thumbUrl,
+                  fullUrl: mediaFullUrl || thumbUrl,
+                  thumbBlob,
+                  extractedByteLength: thumbBlob?.size || headBytes?.byteLength || 0,
+                  dimensions: outW && outH ? `${outW} × ${outH}` : '',
+                  width: outW,
+                  height: outH,
+                  orientationDegrees: didBake ? 0 : exifDeg,
+                  exifOrientation: exifTag,
+                  imageHasExifOrientation: true,
+                  exif: parsedExif,
+                });
                 finishOne();
-              } catch {
-                finishOne();
+              } catch (err) {
+                finishOne(err, asset.displayFilename);
               }
             },
           });
@@ -3905,17 +3979,24 @@ export default function App() {
             if (signal.aborted) return;
             try {
               const {
-                thumbBlob,
+                thumbBlob: rawThumbBlob,
                 fullBlob,
                 extractedByteLength,
                 dimensions,
                 orientationDegrees,
                 exif,
-              } = await pool.processFile(asset.id, sourceFile, 480, true);
+              } = await pool.processFile(asset.id, sourceFile, THUMB_MAX_LONG_EDGE, true);
               if (signal.aborted) return;
+              const baked = await bakeUprightImageBlob(rawThumbBlob, {
+                orientationDegrees: orientationDegrees || 0,
+                maxLongEdge: THUMB_MAX_LONG_EDGE,
+                quality: THUMB_JPEG_QUALITY,
+              });
+              if (signal.aborted) return;
+              const thumbBlob = baked.blob;
               const thumbUrl = URL.createObjectURL(thumbBlob);
               const fullUrl =
-                fullBlob && fullBlob !== thumbBlob
+                fullBlob && fullBlob !== rawThumbBlob
                   ? URL.createObjectURL(fullBlob)
                   : thumbUrl;
               objectUrlsRef.current.push(thumbUrl);
@@ -3930,12 +4011,12 @@ export default function App() {
                 thumbUrl,
                 fullUrl,
                 thumbBlob,
-                fullBlob: fullBlob || thumbBlob,
+                fullBlob: fullBlob || undefined,
                 extractedByteLength,
                 dimensions,
-                width: parsedDims.width,
-                height: parsedDims.height,
-                orientationDegrees: orientationDegrees || 0,
+                width: baked.width || parsedDims.width,
+                height: baked.height || parsedDims.height,
+                orientationDegrees: baked.didBake ? 0 : orientationDegrees || 0,
                 exifOrientation:
                   orientationDegrees === 90
                     ? 6
@@ -3995,11 +4076,12 @@ export default function App() {
           continue;
         }
 
+        // For JPGs without a baked <=420px thumbnail, keep fullResUrl pointed at lumi-media://
+        // and queue thumbnail baking through runPreviewExtractionPool (never put full-res in Grid).
         if (p.format === 'JPG' && diskPath) {
           const mediaUrl = buildLumiMediaUrl(diskPath);
-          if (mediaUrl) {
+          if (mediaUrl && !p.fullResUrl) {
             instantMediaUrlUpdates.set(p.id, mediaUrl);
-            continue;
           }
         }
 
@@ -4016,7 +4098,7 @@ export default function App() {
             const bUrl = instantBlobUrlUpdates.get(p.id);
             if (bUrl) return { ...p, thumbnailUrl: bUrl, fullResUrl: p.fullBlob ? bUrl : p.fullResUrl || bUrl };
             const mUrl = instantMediaUrlUpdates.get(p.id);
-            if (mUrl) return { ...p, thumbnailUrl: mUrl, fullResUrl: mUrl };
+            if (mUrl) return { ...p, fullResUrl: mUrl };
             return p;
           })
         );
@@ -5847,7 +5929,7 @@ export default function App() {
             sourceLabel: targetSource.name,
             fileSize: rec.size,
             lastModified: rec.lastModified,
-            thumbnailUrl: mediaUrl || '',
+            thumbnailUrl: '',
             fullResUrl: mediaUrl || '',
             thumbBlob: undefined,
             fullBlob: undefined,
@@ -8519,9 +8601,7 @@ export default function App() {
                       : `${panelSizes.splitLeftPercent}%`,
                 }}
                 aria-hidden={viewMode === 'loupe'}
-                className={`min-h-0 min-w-0 lg:shrink-0 h-full flex flex-col overflow-hidden bg-[#0A0C10] ${
-                  viewMode !== 'loupe' && !isResizingSplit ? 'st-view-pane-slide' : ''
-                }`}
+                className="min-h-0 min-w-0 lg:shrink-0 h-full flex flex-col overflow-hidden bg-[#0A0C10]"
               >
                 {viewMode !== 'loupe' && gridTopToolbar}
                 <VirtualPhotoGrid
@@ -8594,9 +8674,7 @@ export default function App() {
                       : `${100 - panelSizes.splitLeftPercent}%`,
                 }}
                 aria-hidden={viewMode === 'grid'}
-                className={`min-h-0 min-w-0 flex-1 h-full flex flex-col overflow-hidden ${
-                  viewMode !== 'grid' && !isResizingSplit ? 'st-view-pane-slide' : ''
-                }`}
+                className="min-h-0 min-w-0 flex-1 h-full flex flex-col overflow-hidden"
               >
                 <LoupeViewer
                   photo={loupeDisplayPhoto}

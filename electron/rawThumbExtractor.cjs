@@ -1049,8 +1049,18 @@ async function extractRawThumbnailFromDisk(filePath, options = {}) {
         (!preferLargest ||
           (containerLongEdge >= 2000 && containerRes.jpegBuffer.length >= 400 * 1024));
 
-      if (containerSeemsFullRes) {
+      const withEmbeddedOrientationFlag = (result) => {
+        const embeddedApp1 = parseJpegApp1Exif(result.jpegBuffer);
+        const embeddedTag = (embeddedApp1 && embeddedApp1.orientation) || 1;
         return {
+          ...result,
+          embeddedOrientation: embeddedTag,
+          embeddedHasExifOrientation: embeddedTag > 1 && embeddedTag <= 8,
+        };
+      };
+
+      if (containerSeemsFullRes) {
+        return withEmbeddedOrientationFlag({
           ok: true,
           format,
           jpegBuffer: containerRes.jpegBuffer,
@@ -1061,7 +1071,7 @@ async function extractRawThumbnailFromDisk(filePath, options = {}) {
           exif: containerRes.exif,
           fileSize: stat.size,
           source: preferLargest ? 'embedded-largest' : containerRes.source,
-        };
+        });
       }
 
       // 4. Bounded fallback scan for displayable SOF0/SOF2 embedded JPEG
@@ -1073,7 +1083,7 @@ async function extractRawThumbnailFromDisk(filePath, options = {}) {
           !containerRes.jpegBuffer ||
           fallback.jpegBuffer.length > containerRes.jpegBuffer.length)
       ) {
-        return {
+        return withEmbeddedOrientationFlag({
           ok: true,
           format,
           jpegBuffer: fallback.jpegBuffer,
@@ -1090,11 +1100,11 @@ async function extractRawThumbnailFromDisk(filePath, options = {}) {
           exif: Object.assign({}, fallback.exif || {}, (containerRes && containerRes.exif) || {}),
           fileSize: stat.size,
           source: preferLargest ? 'embedded-largest' : fallback.source,
-        };
+        });
       }
 
       if (containerRes && containerRes.jpegBuffer) {
-        return {
+        return withEmbeddedOrientationFlag({
           ok: true,
           format,
           jpegBuffer: containerRes.jpegBuffer,
@@ -1105,7 +1115,7 @@ async function extractRawThumbnailFromDisk(filePath, options = {}) {
           exif: containerRes.exif,
           fileSize: stat.size,
           source: preferLargest ? 'embedded-largest' : containerRes.source,
-        };
+        });
       }
 
       return {
@@ -1161,6 +1171,7 @@ module.exports = {
   extractRawFullResFromDisk,
   inspectJpegStream,
   parseJpegDimensions,
+  parseJpegApp1Exif,
   orientationToDegrees,
   getRawThumbQueueStats: () => rawThumbSemaphore.getStats(),
 };

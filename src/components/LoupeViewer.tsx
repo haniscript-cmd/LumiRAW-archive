@@ -421,8 +421,6 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       };
     }, [
       photo?.id,
-      photo?.thumbnailUrl,
-      photo?.fullResUrl,
       photo?.filePath,
       photo?.nefPath,
       photo?.jpgPath,
@@ -583,7 +581,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         } else {
           runPrewarm();
         }
-      }, 220);
+      }, 350);
 
       return () => {
         abortController.abort();

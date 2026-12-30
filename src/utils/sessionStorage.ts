@@ -14,6 +14,7 @@ import { normalizeDiskPath, normalizeRelativePath, rehydrateProjectPaths } from 
 import {
   CURRENT_ORIENTATION_SCHEMA_VERSION,
   markLegacyOrientationPhotos,
+  repairCorruptedRawFilenames,
 } from './orientationMigration';
 
 const STORAGE_PREFIX = 'luminance_raw_session_v2_';
@@ -649,8 +650,10 @@ export async function loadFullStudioSessionFromIndexedDB(): Promise<FullPersiste
           }
         }
 
-        const hydratedPhotosRaw = markLegacyOrientationPhotos(
-          hydratePhotosFromStorage(data.photos, blobLookup)
+        const hydratedPhotosRaw = repairCorruptedRawFilenames(
+          markLegacyOrientationPhotos(
+            hydratePhotosFromStorage(data.photos, blobLookup)
+          ).photos
         ).photos;
         const hydratedProjects: StudioProject[] | undefined = Array.isArray(data.projects)
           ? data.projects.map((proj: any) => {
@@ -658,9 +661,11 @@ export async function loadFullStudioSessionFromIndexedDB(): Promise<FullPersiste
                 typeof proj.orientationSchemaVersion === 'number'
                   ? proj.orientationSchemaVersion
                   : undefined;
-              const hydratedProjPhotos = markLegacyOrientationPhotos(
-                hydratePhotosFromStorage(proj.photos || [], blobLookup),
-                projSchemaVer
+              const hydratedProjPhotos = repairCorruptedRawFilenames(
+                markLegacyOrientationPhotos(
+                  hydratePhotosFromStorage(proj.photos || [], blobLookup),
+                  projSchemaVer
+                ).photos
               ).photos;
               const rehydrated = rehydrateProjectPaths({
                 sources: Array.isArray(proj.sources) ? proj.sources : undefined,
@@ -682,10 +687,12 @@ export async function loadFullStudioSessionFromIndexedDB(): Promise<FullPersiste
           hydratedProjects?.find((p) => p.id === data.activeProjectId)?.sources ||
           hydratedProjects?.[0]?.sources ||
           [];
-        const hydratedPhotos = rehydrateProjectPaths({
-          sources: activeProjSources,
-          photos: hydratedPhotosRaw,
-        }).photos;
+        const hydratedPhotos = repairCorruptedRawFilenames(
+          rehydrateProjectPaths({
+            sources: activeProjSources,
+            photos: hydratedPhotosRaw,
+          }).photos
+        ).photos;
 
         resolve({
           folderName: data.folderName || 'Restored_Studio_Session',

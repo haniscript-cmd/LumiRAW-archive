@@ -1,4 +1,5 @@
 import { DiscoveredSubfolder, PhotoAsset, ProjectSource } from '../types/studio';
+import { repairCorruptedRawFilenames } from './orientationMigration';
 
 export function createProjectSource(params: {
   id?: string;
@@ -1411,8 +1412,20 @@ export function reconcileResyncedSourcePhotos(
     }
     if (!existing) {
       const relKey = normRel(fresh.relativePath);
-      const nameKey = fresh.displayFilename.toLowerCase();
-      existing = (relKey ? existingByRel.get(relKey) : undefined) || existingByName.get(nameKey);
+      existing = relKey ? existingByRel.get(relKey) : undefined;
+      if (!existing && (!relKey || !relKey.includes('/'))) {
+        const nameKey = fresh.displayFilename.toLowerCase();
+        const candidate = existingByName.get(nameKey);
+        if (
+          candidate &&
+          !candidate.filePath &&
+          !candidate.nefPath &&
+          !candidate.jpgPath &&
+          (!candidate.relativePath || !normRel(candidate.relativePath).includes('/'))
+        ) {
+          existing = candidate;
+        }
+      }
     }
 
     if (existing) {
@@ -1425,6 +1438,23 @@ export function reconcileResyncedSourcePhotos(
       const nextJpgPath = fresh.jpgPath || existing.jpgPath;
       const nextEditedPath = fresh.editedPath || existing.editedPath;
       const nextRelPath = fresh.relativePath || existing.relativePath;
+      const nextNefFilename = fresh.nefFilename ?? existing.nefFilename;
+      const nextJpgFilename = fresh.jpgFilename ?? existing.jpgFilename;
+      const nextHasRaw = Boolean(nextNefPath || nextNefFilename);
+      const nextHasJpg = Boolean(nextJpgPath || nextJpgFilename);
+      const nextFormat =
+        nextHasRaw && nextHasJpg
+          ? 'RAW+JPG'
+          : nextHasRaw
+            ? 'RAW'
+            : fresh.format ?? existing.format;
+      const isRawFormat =
+        nextFormat === 'RAW' || nextFormat === 'NEF' || nextFormat === 'RAW+JPG';
+      const nextDisplayFilename = isRawFormat
+        ? nextNefFilename ||
+          (nextNefPath ? nextNefPath.replace(/\\/g, '/').split('/').pop() : '') ||
+          existing.displayFilename
+        : nextJpgFilename || fresh.displayFilename || existing.displayFilename;
       if (
         (fresh.filePath && fresh.filePath !== existing.filePath) ||
         (fresh.nefPath && fresh.nefPath !== existing.nefPath) ||
@@ -1439,10 +1469,11 @@ export function reconcileResyncedSourcePhotos(
         ...(nextJpgPath ? { jpgPath: nextJpgPath } : {}),
         ...(nextEditedPath ? { editedPath: nextEditedPath } : {}),
         ...(nextRelPath ? { relativePath: nextRelPath } : {}),
-        nefFilename: fresh.nefFilename ?? existing.nefFilename,
-        jpgFilename: fresh.jpgFilename ?? existing.jpgFilename,
+        displayFilename: nextDisplayFilename,
+        nefFilename: nextNefFilename,
+        jpgFilename: nextJpgFilename,
         rawExtension: fresh.rawExtension ?? existing.rawExtension,
-        format: fresh.format ?? existing.format,
+        format: nextFormat,
         nefFile: fresh.nefFile ?? existing.nefFile,
         jpgFile: fresh.jpgFile ?? existing.jpgFile,
         nefHandle: fresh.nefHandle ?? existing.nefHandle,
@@ -1504,9 +1535,10 @@ export function reconcileResyncedSourcePhotos(
   const combined =
     newlyAdded.length > 0 ? [...updatedExisting, ...newlyAdded] : updatedExisting;
   const cleaned = deduplicatePhotos(combined);
+  const repaired = repairCorruptedRawFilenames(cleaned.photos);
 
   return {
-    nextPhotos: cleaned.photos,
+    nextPhotos: repaired.photos,
     newlyAdded,
     preservedCount,
     reboundPathCount,

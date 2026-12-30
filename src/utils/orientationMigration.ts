@@ -1,15 +1,15 @@
 import { PhotoAsset } from '../types/studio';
 
 /**
- * Schema version 2 standardizes EXIF orientation handling across Grid, Loupe,
- * Filmstrip, and Compare using `image-orientation: from-image` and verified
- * `exifOrientation` metadata so legacy projects never display sideways portraits
- * or double-rotate photos.
+ * Schema version 3 bakes outer TIFF IFD0 EXIF orientation (0x0112) directly into
+ * upright JPEG pixels (orientation = 1) and downscales Grid/Filmstrip thumbnails
+ * to <=420px long edge so legacy sideways Nikon .NEF thumbnails auto-invalidate
+ * and re-extract cleanly on startup / project restore.
  */
-export const CURRENT_ORIENTATION_SCHEMA_VERSION = 2;
+export const CURRENT_ORIENTATION_SCHEMA_VERSION = 3;
 
 /**
- * Returns true if a restored photo or project record predates schema v2
+ * Returns true if a restored photo or project record predates schema v3
  * or lacks verified `exifOrientation` metadata.
  */
 export function orientationNeedsMigration(
@@ -95,3 +95,50 @@ export function markLegacyOrientationPhotos(
   });
   return { photos: migratedCount > 0 ? next : photos, migratedCount };
 }
+
+const RASTER_EXT_RE = /\.(jpe?g|png|webp|heic|heif|tiff?|bmp|gif)$/i;
+
+/**
+ * Extracts the basename (filename with extension) from a Windows or POSIX disk path.
+ */
+function diskBasename(filePath?: string): string {
+  if (!filePath || typeof filePath !== 'string') return '';
+  const norm = filePath.trim().replace(/\\/g, '/');
+  const idx = norm.lastIndexOf('/');
+  return idx >= 0 ? norm.slice(idx + 1) : norm;
+}
+
+/**
+ * Repairs catalog records whose `format` is RAW/NEF/RAW+JPG and which carry a real
+ * RAW file reference (`nefPath` or `nefFilename`), yet whose `displayFilename` was
+ * wrongly overwritten to `.jpg`/`.jpeg` by an earlier cross-folder resync bug.
+ */
+export function repairCorruptedRawFilenames(
+  photos: PhotoAsset[]
+): { photos: PhotoAsset[]; repairedCount: number } {
+  let repairedCount = 0;
+  const next = photos.map((photo) => {
+    const fmt = (photo.format || '').toUpperCase();
+    const isRawAsset = fmt === 'RAW' || fmt === 'NEF' || fmt === 'RAW+JPG';
+    if (!isRawAsset) return photo;
+
+    const rawCandidate = (photo.nefFilename || diskBasename(photo.nefPath)).trim();
+    if (!rawCandidate || RASTER_EXT_RE.test(rawCandidate)) return photo;
+
+    if (!RASTER_EXT_RE.test(photo.displayFilename || '')) {
+      return photo;
+    }
+
+    const dotIdx = rawCandidate.lastIndexOf('.');
+    const ext = dotIdx > 0 ? rawCandidate.slice(dotIdx + 1).toUpperCase() : photo.rawExtension;
+    repairedCount++;
+    return {
+      ...photo,
+      displayFilename: rawCandidate,
+      nefFilename: photo.nefFilename || rawCandidate,
+      ...(ext && !photo.rawExtension ? { rawExtension: ext } : {}),
+    };
+  });
+  return { photos: repairedCount > 0 ? next : photos, repairedCount };
+}
+

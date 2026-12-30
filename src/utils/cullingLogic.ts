@@ -318,12 +318,25 @@ export function pairFilesIntoAssets(entries: RawFileEntry[]): PhotoAsset[] {
     }
   >();
 
+  const getParentDirKey = (entry: RawFileEntry): string => {
+    const raw =
+      entry.diskPath ||
+      getFileDiskPath(entry.file) ||
+      (entry.file as { webkitRelativePath?: string } | undefined)?.webkitRelativePath ||
+      '';
+    if (!raw || typeof raw !== 'string') return '';
+    const norm = raw.trim().replace(/\\/g, '/').replace(/\/+/g, '/').toLowerCase();
+    const lastSlash = norm.lastIndexOf('/');
+    return lastSlash > 0 ? norm.slice(0, lastSlash) : '';
+  };
+
   for (const entry of entries) {
     const dotIndex = entry.name.lastIndexOf('.');
     if (dotIndex <= 0) continue;
     const base = entry.name.slice(0, dotIndex);
     const ext = entry.name.slice(dotIndex + 1).toUpperCase();
-    const key = base.toUpperCase();
+    const dirKey = getParentDirKey(entry);
+    const key = dirKey ? `${dirKey}/${base.toUpperCase()}` : base.toUpperCase();
 
     const isRaw = isRawExtension(ext);
     const isStd = isStandardImageExtension(ext);
@@ -332,7 +345,7 @@ export function pairFilesIntoAssets(entries: RawFileEntry[]): PhotoAsset[] {
     const entryDisk = normalizeDiskPathForDedup(entry.diskPath || getFileDiskPath(entry.file));
     const entryDedupKey = entryDisk
       ? `path:${entryDisk}`
-      : `sig:${entry.name.toLowerCase()}::${entry.size || 0}::${entry.lastModified || 0}`;
+      : `sig:${dirKey}::${entry.name.toLowerCase()}::${entry.size || 0}::${entry.lastModified || 0}`;
     if (seenEntryKeys.has(entryDedupKey)) continue;
     seenEntryKeys.add(entryDedupKey);
 
