@@ -26,7 +26,6 @@ export interface FullResPreviewEntry {
   height: number;
   source: FullResPreviewSource;
   decodeMs?: number;
-  detachedImage?: HTMLImageElement | null;
 }
 
 const PREVIEW_RESOLVE_TIMEOUT_MS = 12000;
@@ -217,9 +216,9 @@ export class BoundedFullResCache<T> {
   }
 }
 
-// Strict LRU cap of 12 entries so idle Electron renderer/GPU RAM stays lean.
-// Evicted Blob URLs, ImageBitmaps, and detached Image.src references are cleared immediately.
-export const FULL_RES_CACHE_LIMIT = 12;
+// Strict LRU cap of 5 entries (active photo + immediate neighbors) so Electron renderer/GPU RAM stays lean.
+// Evicted Blob URLs and ImageBitmaps are released immediately.
+export const FULL_RES_CACHE_LIMIT = 5;
 const DEFAULT_CACHE_LIMIT = FULL_RES_CACHE_LIMIT;
 
 export interface CrispImageSizingResult {
@@ -313,16 +312,6 @@ function disposeEntry(entry: FullResPreviewEntry): void {
     entry.bitmap?.close();
   } catch {
     // Ignore already-closed bitmap
-  }
-  if (entry.detachedImage) {
-    try {
-      entry.detachedImage.onload = null;
-      entry.detachedImage.onerror = null;
-      entry.detachedImage.src = '';
-    } catch {
-      // Ignore cleanup error
-    }
-    entry.detachedImage = null;
   }
   if (entry.ownsObjectUrl && entry.objectUrl) {
     try {

@@ -174,11 +174,11 @@ export function normalizeFolderTargetPath(rawTarget: string, platform: 'win32' |
 }
 
 /**
- * Splits a list of file paths into safe batches for external editor CLI launches
- * (avoids Windows ~32-file argument limits in Photoshop).
+ * Splits a list of file paths into safe batches (20–25 files) for external editor CLI launches
+ * (keeps Windows CreateProcess command-line well under 32,767 chars for Photoshop/ACR).
  */
-export function chunkFileList<T>(items: T[], chunkSize = 16): T[][] {
-  const size = Math.max(1, Math.min(20, Math.floor(chunkSize) || 16));
+export function chunkFileList<T>(items: T[], chunkSize = 24): T[][] {
+  const size = Math.max(1, Math.min(25, Math.floor(chunkSize) || 24));
   const result: T[][] = [];
   for (let i = 0; i < items.length; i += size) {
     result.push(items.slice(i, i + size));

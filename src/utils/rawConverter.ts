@@ -16,14 +16,65 @@ export const JPEG_QUALITY_LEVELS: Record<number, { q: number; label: string }> =
   12: { q: 1.0, label: '12 · Lossless Copy' },
 };
 
+export const LIBRAW_IDLE_TERMINATE_MS = 15_000;
+
 // Exclusive mutex lock so LibRaw WASM memory never collides across concurrent I/O workers
 let wasmMutex: Promise<unknown> = Promise.resolve();
 let cachedLibRawClass: any = null;
 let libRawLoadPromise: Promise<any> | null = null;
+let activeLibRawInstance: any = null;
+let activeLibRawJobs = 0;
+let libRawIdleTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearLibRawIdleTimer(): void {
+  if (libRawIdleTimer !== null) {
+    clearTimeout(libRawIdleTimer);
+    libRawIdleTimer = null;
+  }
+}
+
+/**
+ * Terminates the live LibRaw WASM worker immediately so V8 reclaims ~300–500 MB
+ * of linear WASM memory. The next demosaic request lazily spawns a fresh worker.
+ */
+export function terminateLibRawWorkerNow(): boolean {
+  clearLibRawIdleTimer();
+  const inst = activeLibRawInstance;
+  activeLibRawInstance = null;
+  if (!inst) return false;
+  try {
+    if (typeof inst.dispose === 'function') {
+      inst.dispose();
+    } else if (typeof inst.delete === 'function') {
+      inst.delete();
+    }
+  } catch {
+    // Ignore already-disposed worker
+  }
+  return true;
+}
+
+function scheduleLibRawIdleTerminate(): void {
+  clearLibRawIdleTimer();
+  if (activeLibRawJobs > 0 || !activeLibRawInstance) return;
+  libRawIdleTimer = setTimeout(() => {
+    libRawIdleTimer = null;
+    if (activeLibRawJobs === 0) {
+      terminateLibRawWorkerNow();
+    }
+  }, LIBRAW_IDLE_TERMINATE_MS);
+}
 
 function runInWasmMutex<T>(task: () => Promise<T>): Promise<T> {
+  clearLibRawIdleTimer();
+  activeLibRawJobs++;
   const next = wasmMutex.then(() => task());
-  wasmMutex = next.catch(() => {});
+  wasmMutex = next
+    .catch(() => {})
+    .finally(() => {
+      activeLibRawJobs = Math.max(0, activeLibRawJobs - 1);
+      scheduleLibRawIdleTerminate();
+    });
   return next;
 }
 
@@ -45,6 +96,17 @@ async function getLibRawClass(): Promise<any> {
   })();
 
   return libRawLoadPromise;
+}
+
+async function acquireLibRawInstance(): Promise<any> {
+  clearLibRawIdleTimer();
+  if (activeLibRawInstance && !activeLibRawInstance.disposed) {
+    return activeLibRawInstance;
+  }
+  const LibRaw = await getLibRawClass();
+  const inst = new LibRaw();
+  activeLibRawInstance = inst;
+  return inst;
 }
 
 /**
@@ -260,8 +322,7 @@ async function decodeFullRawSensor(
   jpegQuality: number
 ): Promise<{ blob: Blob; dims: string; method: string }> {
   return runInWasmMutex(async () => {
-    const LibRaw = await getLibRawClass();
-    const rawProcessor = new LibRaw();
+    const rawProcessor = await acquireLibRawInstance();
 
     await rawProcessor.open(uint8Data, {
       useCameraWb: true,
@@ -337,9 +398,9 @@ export async function decodeFullRawSensorToBlob(
   throwIfAborted();
   return runInWasmMutex(async () => {
     throwIfAborted();
-    const LibRaw = await getLibRawClass();
+    const rawProcessor = await acquireLibRawInstance();
     throwIfAborted();
-    const rawProcessor = new LibRaw();
+    let failedOrAborted = false;
 
     try {
       await rawProcessor.open(uint8Data, {
@@ -399,13 +460,13 @@ export async function decodeFullRawSensorToBlob(
       const blob = await encodeRgbToJpeg(width, height, rgbData, jpegQuality);
       throwIfAborted();
       return { blob, width, height, method: 'libraw-wasm' };
+    } catch (err) {
+      failedOrAborted = true;
+      throw err;
     } finally {
-      try {
-        if (typeof rawProcessor?.delete === 'function') {
-          rawProcessor.delete();
-        }
-      } catch {
-        // Ignore already-freed processor
+      if (failedOrAborted || signal?.aborted) {
+        // Terminate immediately on abort/error to reclaim WASM memory cleanly
+        terminateLibRawWorkerNow();
       }
     }
   });

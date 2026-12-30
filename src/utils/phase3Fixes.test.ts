@@ -24,16 +24,16 @@ test('sanitizeCompareDisplayMode allows ab-flip and overlay strictly in 2-photo 
   assert.equal(sanitizeCompareDisplayMode('side-by-side', 4), 'side-by-side');
 });
 
-test('chunkFileList splits large Photoshop batches into safe chunks <= 20', () => {
-  const files = Array.from({ length: 60 }, (_, i) => `C:\\Photos\\DSC_${i + 1}.NEF`);
-  const batches = chunkFileList(files, 16);
+test('chunkFileList splits large Photoshop batches into safe chunks <= 25 (no 32-file cap)', () => {
+  const files = Array.from({ length: 76 }, (_, i) => `C:\\Photos\\DSC_${i + 1}.NEF`);
+  const batches = chunkFileList(files, 24);
   assert.deepEqual(
     batches.map((b) => b.length),
-    [16, 16, 16, 12]
+    [24, 24, 24, 4]
   );
   assert.deepEqual(batches.flat(), files);
-  assert.equal(chunkFileList(files, 50)[0].length, 20);
-  assert.deepEqual(chunkFileList([], 16), []);
+  assert.equal(chunkFileList(files, 50)[0].length, 25);
+  assert.deepEqual(chunkFileList([], 24), []);
 });
 
 test('normalizeFolderTargetPath handles mixed slashes, file URLs, drive roots, and /folder fragments', () => {

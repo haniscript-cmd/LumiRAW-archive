@@ -11,6 +11,10 @@ import {
   normalizeRelativePath,
   rehydrateProjectPaths,
 } from './pathRehydration';
+import {
+  CURRENT_ORIENTATION_SCHEMA_VERSION,
+  markLegacyOrientationPhotos,
+} from './orientationMigration';
 
 export const LUMIRAW_EXTENSION = '.lumiraw';
 
@@ -64,6 +68,11 @@ export function serializeLumiRawProject(project: StudioProject): LumiRawProjectF
       rejected: Boolean(photo.rejected),
       rating: Number.isFinite(photo.rating) ? photo.rating : 0,
       ...(photo.rotation ? { rotation: photo.rotation } : {}),
+      ...(typeof photo.exifOrientation === 'number'
+        ? { exifOrientation: photo.exifOrientation }
+        : {}),
+      orientationSchemaVersion:
+        photo.orientationSchemaVersion ?? CURRENT_ORIENTATION_SCHEMA_VERSION,
     };
   }
 
@@ -89,6 +98,7 @@ export function serializeLumiRawProject(project: StudioProject): LumiRawProjectF
       ...(project.rejectedSubfolders && project.rejectedSubfolders.length > 0
         ? { rejectedSubfolders: [...project.rejectedSubfolders] }
         : {}),
+      orientationSchemaVersion: CURRENT_ORIENTATION_SCHEMA_VERSION,
     },
     sources: rawSources.map((s) => {
       const normalizedRoot = getSourceRootPath(s, rawSources);
@@ -144,6 +154,9 @@ export function parseLumiRawProject(raw: unknown): LumiRawProjectFile | null {
       filterMode: p.filterMode || 'all',
       excludedCategoryIds: Array.isArray(p.excludedCategoryIds) ? p.excludedCategoryIds : [],
       ...(Array.isArray(p.rejectedSubfolders) ? { rejectedSubfolders: p.rejectedSubfolders } : {}),
+      ...(typeof p.orientationSchemaVersion === 'number'
+        ? { orientationSchemaVersion: p.orientationSchemaVersion }
+        : {}),
     },
     sources: Array.isArray(obj.sources) ? obj.sources : [],
     categories: Array.isArray(obj.categories) ? obj.categories : [],
@@ -163,6 +176,7 @@ export function applyLumiRawProjectToPhotos(
   photos: PhotoAsset[]
 ): PhotoAsset[] {
   const map = projectFile.photos || {};
+  const projectVersion = projectFile.project.orientationSchemaVersion;
   const merged = photos.map((photo) => {
     const entry = map[photo.basename];
     if (!entry) return photo;
@@ -172,6 +186,12 @@ export function applyLumiRawProjectToPhotos(
       rejected: typeof entry.rejected === 'boolean' ? entry.rejected : photo.rejected,
       rating: typeof entry.rating === 'number' ? entry.rating : photo.rating,
       rotation: typeof entry.rotation === 'number' ? entry.rotation : photo.rotation,
+      ...(typeof entry.exifOrientation === 'number'
+        ? { exifOrientation: entry.exifOrientation }
+        : {}),
+      ...(typeof entry.orientationSchemaVersion === 'number'
+        ? { orientationSchemaVersion: entry.orientationSchemaVersion }
+        : {}),
       relativePath: photo.relativePath || entry.relativePath,
       filePath: photo.filePath || entry.filePath,
       nefPath: photo.nefPath || entry.nefPath,
@@ -182,9 +202,10 @@ export function applyLumiRawProjectToPhotos(
         : {}),
     };
   });
+  const migrated = markLegacyOrientationPhotos(merged, projectVersion).photos;
   return rehydrateProjectPaths({
     sources: (projectFile.sources || []).map((s) => ({ ...s, dirHandle: null })),
-    photos: merged,
+    photos: migrated,
   }).photos;
 }
 

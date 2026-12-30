@@ -11,6 +11,10 @@ import {
 } from '../types/studio';
 import { renderStudioFrameDataUrl } from './sampleStudioGenerator';
 import { normalizeDiskPath, normalizeRelativePath, rehydrateProjectPaths } from './pathRehydration';
+import {
+  CURRENT_ORIENTATION_SCHEMA_VERSION,
+  markLegacyOrientationPhotos,
+} from './orientationMigration';
 
 const STORAGE_PREFIX = 'luminance_raw_session_v2_';
 const ACTIVE_SESSION_KEY = 'luminance_raw_active_meta_v2';
@@ -645,15 +649,26 @@ export async function loadFullStudioSessionFromIndexedDB(): Promise<FullPersiste
           }
         }
 
-        const hydratedPhotosRaw = hydratePhotosFromStorage(data.photos, blobLookup);
+        const hydratedPhotosRaw = markLegacyOrientationPhotos(
+          hydratePhotosFromStorage(data.photos, blobLookup)
+        ).photos;
         const hydratedProjects: StudioProject[] | undefined = Array.isArray(data.projects)
           ? data.projects.map((proj: any) => {
+              const projSchemaVer =
+                typeof proj.orientationSchemaVersion === 'number'
+                  ? proj.orientationSchemaVersion
+                  : undefined;
+              const hydratedProjPhotos = markLegacyOrientationPhotos(
+                hydratePhotosFromStorage(proj.photos || [], blobLookup),
+                projSchemaVer
+              ).photos;
               const rehydrated = rehydrateProjectPaths({
                 sources: Array.isArray(proj.sources) ? proj.sources : undefined,
-                photos: hydratePhotosFromStorage(proj.photos || [], blobLookup),
+                photos: hydratedProjPhotos,
               });
               return {
                 ...proj,
+                orientationSchemaVersion: CURRENT_ORIENTATION_SCHEMA_VERSION,
                 sources: rehydrated.sources.length > 0 ? rehydrated.sources : undefined,
                 excludedCategoryIds: Array.isArray(proj.excludedCategoryIds)
                   ? proj.excludedCategoryIds

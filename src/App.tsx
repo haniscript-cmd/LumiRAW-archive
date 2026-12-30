@@ -257,6 +257,10 @@ import {
 import { createPrioritizedQueue } from './utils/thumbQueue';
 import { clearTrueFullResPreviewCache } from './utils/rawPreviewCache';
 import {
+  CURRENT_ORIENTATION_SCHEMA_VERSION,
+  resolveSafePhotoRotation,
+} from './utils/orientationMigration';
+import {
   installGlobalErrorHandlers,
   logError,
   logInfo,
@@ -3632,6 +3636,8 @@ export default function App() {
           width?: number;
           height?: number;
           orientationDegrees: number;
+          exifOrientation?: number;
+          imageHasExifOrientation?: boolean;
           exif?: ExtractedExifFields;
         }
       >();
@@ -3665,9 +3671,12 @@ export default function App() {
                   (savedSession.assignments[p.basename] ||
                     savedSession.assignments[p.displayFilename])
               );
-              const nextRotation = hasSavedRot
-                ? p.rotation || 0
-                : upd.orientationDegrees;
+              const nextRotation = resolveSafePhotoRotation({
+                existingRotation: p.rotation || 0,
+                hasSavedUserRotation: hasSavedRot,
+                exifOrientationDegrees: upd.orientationDegrees,
+                imageHasExifOrientation: Boolean(upd.imageHasExifOrientation),
+              });
               const nextWidth = upd.width && upd.width > 0 ? upd.width : p.width;
               const nextHeight = upd.height && upd.height > 0 ? upd.height : p.height;
               const nextAspectRatio =
@@ -3683,6 +3692,9 @@ export default function App() {
                 height: nextHeight,
                 aspectRatio: nextAspectRatio,
                 rotation: nextRotation,
+                exifOrientation: upd.exifOrientation ?? p.exifOrientation ?? 1,
+                orientationSchemaVersion: CURRENT_ORIENTATION_SCHEMA_VERSION,
+                needsOrientationRefresh: false,
                 exif: {
                   camera: upd.exif?.camera || p.exif.camera,
                   lens: upd.exif?.lens || p.exif.lens,
@@ -3774,6 +3786,8 @@ export default function App() {
                     width: w,
                     height: h,
                     orientationDegrees: res.orientationDegrees || 0,
+                    exifOrientation: res.orientation || 1,
+                    imageHasExifOrientation: Boolean(res.orientation && res.orientation >= 1),
                     exif: res.exif
                       ? {
                           camera: res.exif.camera || res.exif.make,
@@ -3815,6 +3829,8 @@ export default function App() {
                   width: decoded.width || undefined,
                   height: decoded.height || undefined,
                   orientationDegrees: res.orientationDegrees || 0,
+                  exifOrientation: res.orientation || 1,
+                  imageHasExifOrientation: Boolean(res.orientation && res.orientation >= 1),
                   exif: res.exif
                     ? {
                         camera: res.exif.camera || res.exif.make,
@@ -3863,6 +3879,8 @@ export default function App() {
                     width: dims?.width,
                     height: dims?.height,
                     orientationDegrees: 0,
+                    exifOrientation: 1,
+                    imageHasExifOrientation: true,
                     exif: parsedExif,
                   });
                 }
@@ -3918,6 +3936,15 @@ export default function App() {
                 width: parsedDims.width,
                 height: parsedDims.height,
                 orientationDegrees: orientationDegrees || 0,
+                exifOrientation:
+                  orientationDegrees === 90
+                    ? 6
+                    : orientationDegrees === 180
+                      ? 3
+                      : orientationDegrees === 270
+                        ? 8
+                        : 1,
+                imageHasExifOrientation: true,
                 exif,
               });
               finishOne();
@@ -3945,6 +3972,19 @@ export default function App() {
         const thumb = p.thumbnailUrl || '';
         const isDeadBlob = thumb.startsWith('blob:') && !liveUrls.has(thumb);
         const isMissing = !thumb || isDeadBlob;
+        const needsOrientationReverify = Boolean(p.needsOrientationRefresh && !p.isSample);
+        if (!isMissing && !needsOrientationReverify) continue;
+
+        const diskPath = p.nefPath || p.jpgPath || p.filePath;
+        // Legacy pre-v2 orientation migration: invalidate stale cached thumbnail & re-read EXIF
+        if (needsOrientationReverify && (diskPath || p.nefFile || p.jpgFile)) {
+          if (forceRetry || !healedAttemptIdsRef.current.has(p.id)) {
+            healedAttemptIdsRef.current.add(p.id);
+            needsExtract.push(p);
+            continue;
+          }
+        }
+
         if (!isMissing) continue;
 
         if (p.thumbBlob && p.thumbBlob.size > 0) {
@@ -3955,7 +3995,6 @@ export default function App() {
           continue;
         }
 
-        const diskPath = p.nefPath || p.jpgPath || p.filePath;
         if (p.format === 'JPG' && diskPath) {
           const mediaUrl = buildLumiMediaUrl(diskPath);
           if (mediaUrl) {
@@ -8472,26 +8511,16 @@ export default function App() {
               {/* Left Pane: Grid Toolbar + VirtualPhotoGrid */}
               <div
                 ref={splitGridElRef}
-                onTransitionEnd={(e) => {
-                  if (e.target === e.currentTarget && e.propertyName === 'flex-basis') {
-                    window.dispatchEvent(new Event('resize'));
-                  }
-                }}
                 style={{
+                  display: viewMode === 'loupe' ? 'none' : undefined,
                   flexBasis:
                     viewMode === 'grid'
                       ? '100%'
-                      : viewMode === 'loupe'
-                        ? '0%'
-                        : `${panelSizes.splitLeftPercent}%`,
+                      : `${panelSizes.splitLeftPercent}%`,
                 }}
                 aria-hidden={viewMode === 'loupe'}
                 className={`min-h-0 min-w-0 lg:shrink-0 h-full flex flex-col overflow-hidden bg-[#0A0C10] ${
-                  !isResizingSplit ? 'st-view-pane-slide' : ''
-                } ${
-                  viewMode === 'loupe'
-                    ? 'opacity-0 pointer-events-none h-0 lg:h-full'
-                    : 'opacity-100'
+                  viewMode !== 'loupe' && !isResizingSplit ? 'st-view-pane-slide' : ''
                 }`}
               >
                 {viewMode !== 'loupe' && gridTopToolbar}
@@ -8557,26 +8586,16 @@ export default function App() {
               {/* Right Pane: Interactive High-Res Zoom/Pan Loupe View */}
               <div
                 ref={splitLoupeElRef}
-                onTransitionEnd={(e) => {
-                  if (e.target === e.currentTarget && e.propertyName === 'flex-basis') {
-                    window.dispatchEvent(new Event('resize'));
-                  }
-                }}
                 style={{
+                  display: viewMode === 'grid' ? 'none' : undefined,
                   flexBasis:
                     viewMode === 'loupe'
                       ? '100%'
-                      : viewMode === 'grid'
-                        ? '0%'
-                        : `${100 - panelSizes.splitLeftPercent}%`,
+                      : `${100 - panelSizes.splitLeftPercent}%`,
                 }}
                 aria-hidden={viewMode === 'grid'}
-                className={`min-h-0 min-w-0 h-full flex flex-col overflow-hidden ${
-                  !isResizingSplit ? 'st-view-pane-slide' : ''
-                } ${
-                  viewMode === 'grid'
-                    ? 'opacity-0 pointer-events-none h-0 lg:h-full'
-                    : 'flex-1 opacity-100'
+                className={`min-h-0 min-w-0 flex-1 h-full flex flex-col overflow-hidden ${
+                  viewMode !== 'grid' && !isResizingSplit ? 'st-view-pane-slide' : ''
                 }`}
               >
                 <LoupeViewer

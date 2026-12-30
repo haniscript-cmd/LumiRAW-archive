@@ -120,6 +120,11 @@ export const CompareView: React.FC<CompareViewProps> = ({
     Record<string, { source: string; width: number; height: number; decodeMs?: number }>
   >({});
   const [trueRawStatus, setTrueRawStatus] = useState<Record<string, 'decoding' | 'ready'>>({});
+  const trueFullResMetaRef = useRef(trueFullResMeta);
+  trueFullResMetaRef.current = trueFullResMeta;
+  const fullResControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const trueRawControllersRef = useRef<Map<string, AbortController>>(new Map());
+  const trueRawTimersRef = useRef<Map<string, number>>(new Map());
   const rawReadyTimersRef = useRef<Record<string, number>>({});
   const filmstripScrollRef = useHorizontalWheelScroll<HTMLDivElement>();
   const overlayContainerRef = useRef<HTMLDivElement>(null);
@@ -242,10 +247,30 @@ export const CompareView: React.FC<CompareViewProps> = ({
 
   const lastLoggedCompareRef = useRef<Record<string, string>>({});
 
+  const slotPhotosRef = useRef(slotPhotos);
+  slotPhotosRef.current = slotPhotos;
+  const slotIdsKey = slotPhotos.map((p) => p?.id || '').join('|');
+
+  // Abort all in-flight Compare controllers only on unmount
+  useEffect(() => {
+    return () => {
+      for (const ctrl of fullResControllersRef.current.values()) ctrl.abort();
+      fullResControllersRef.current.clear();
+      for (const ctrl of trueRawControllersRef.current.values()) ctrl.abort();
+      trueRawControllersRef.current.clear();
+      for (const t of trueRawTimersRef.current.values()) window.clearTimeout(t);
+      trueRawTimersRef.current.clear();
+      Object.values(rawReadyTimersRef.current).forEach((t) => window.clearTimeout(t));
+      rawReadyTimersRef.current = {};
+    };
+  }, []);
+
   // Two-tier instant swap in Compare mode: show thumbnail immediately while fetching
   // true full-resolution previews for active slot photos in the background.
+  // Isolated per-photoId AbortControllers ensure slot 1 finishing never cancels slots 2–4.
   useEffect(() => {
-    const targets = slotPhotos.filter(
+    const activePhotos = slotPhotosRef.current;
+    const targets = activePhotos.filter(
       (p): p is PhotoAsset =>
         Boolean(p) &&
         !p!.isSample &&
@@ -254,10 +279,16 @@ export const CompareView: React.FC<CompareViewProps> = ({
           p!.format === 'RAW+JPG' ||
           Boolean(p!.jpgPath || p!.filePath))
     );
-    if (targets.length === 0) return;
+    const activeIdSet = new Set(targets.map((p) => p.id));
 
-    let cancelled = false;
-    const abortController = new AbortController();
+    // Abort only controllers for photos that left the Compare slots
+    for (const [id, ctrl] of fullResControllersRef.current.entries()) {
+      if (!activeIdSet.has(id)) {
+        ctrl.abort();
+        fullResControllersRef.current.delete(id);
+      }
+    }
+
     for (const p of targets) {
       const cached = getCachedTrueFullResPreview(p);
       if (cached) {
@@ -279,39 +310,48 @@ export const CompareView: React.FC<CompareViewProps> = ({
         );
         continue;
       }
-      void resolveTrueFullResPreview(p, abortController.signal).then((entry) => {
-        if (cancelled || !entry) return;
-        setTrueFullResUrls((prev) =>
-          prev[p.id] === entry.objectUrl ? prev : { ...prev, [p.id]: entry.objectUrl }
-        );
-        setTrueFullResMeta((prev) => ({
-          ...prev,
-          [p.id]: {
-            source: entry.source,
-            width: entry.width,
-            height: entry.height,
-            decodeMs: entry.decodeMs,
-          },
-        }));
-      });
+      if (fullResControllersRef.current.has(p.id)) {
+        // Already loading this exact photoId — never restart it
+        continue;
+      }
+      const ctrl = new AbortController();
+      fullResControllersRef.current.set(p.id, ctrl);
+      void resolveTrueFullResPreview(p, ctrl.signal)
+        .then((entry) => {
+          if (ctrl.signal.aborted || !entry) return;
+          setTrueFullResUrls((prev) =>
+            prev[p.id] === entry.objectUrl ? prev : { ...prev, [p.id]: entry.objectUrl }
+          );
+          setTrueFullResMeta((prev) => ({
+            ...prev,
+            [p.id]: {
+              source: entry.source,
+              width: entry.width,
+              height: entry.height,
+              decodeMs: entry.decodeMs,
+            },
+          }));
+        })
+        .finally(() => {
+          if (fullResControllersRef.current.get(p.id) === ctrl) {
+            fullResControllersRef.current.delete(p.id);
+          }
+        });
     }
-    return () => {
-      cancelled = true;
-      abortController.abort();
-    };
-  }, [slotPhotos]);
+  }, [slotIdsKey]);
 
-  // Auto True-RAW demosaic upgrade for zoomed Compare slot photos (debounced 500ms, cancellable)
+  // Auto True-RAW demosaic upgrade for zoomed Compare slot photos (debounced 500ms, per-photoId cancellable).
+  // Never auto-triggers when fit-to-screen embedded previews suffice (only when Force True RAW or zoom > 100%).
+  // Reads trueFullResMeta via ref so slot 1 completing never aborts or restarts slots 2–4.
   useEffect(() => {
-    const timers: number[] = [];
-    const abortController = new AbortController();
-    let cancelled = false;
+    const activePhotos = slotPhotosRef.current;
+    const eligibleIds = new Set<string>();
 
-    slotPhotos.forEach((p, idx) => {
+    activePhotos.forEach((p, idx) => {
       if (!p || p.isSample) return;
       const isRaw = p.format === 'RAW' || p.format === 'NEF' || p.format === 'RAW+JPG';
       const zoom = isZHeld ? 3.2 : transforms[idx]?.zoom ?? 1;
-      const alreadyTrueRaw = isTrueRawSource(trueFullResMeta[p.id]?.source);
+      const alreadyTrueRaw = isTrueRawSource(trueFullResMetaRef.current[p.id]?.source);
       if (
         !shouldTriggerRawDeepZoomUpgrade({
           isRaw,
@@ -323,6 +363,8 @@ export const CompareView: React.FC<CompareViewProps> = ({
       ) {
         return;
       }
+      eligibleIds.add(p.id);
+
       const cachedRaw = getCachedTrueRawPreview(p);
       if (cachedRaw) {
         setTrueFullResUrls((prev) =>
@@ -339,12 +381,20 @@ export const CompareView: React.FC<CompareViewProps> = ({
         }));
         return;
       }
+
+      if (trueRawControllersRef.current.has(p.id) || trueRawTimersRef.current.has(p.id)) {
+        // Already scheduled or decoding this exact slot — never abort/restart it
+        return;
+      }
+
       const t = window.setTimeout(() => {
-        if (cancelled) return;
+        trueRawTimersRef.current.delete(p.id);
+        const ctrl = new AbortController();
+        trueRawControllersRef.current.set(p.id, ctrl);
         setTrueRawStatus((prev) => ({ ...prev, [p.id]: 'decoding' }));
-        void resolveTrueRawDemosaicPreview(p, abortController.signal)
+        void resolveTrueRawDemosaicPreview(p, ctrl.signal)
           .then((entry) => {
-            if (cancelled) return;
+            if (ctrl.signal.aborted) return;
             if (!entry) {
               setTrueRawStatus((prev) => {
                 const next = { ...prev };
@@ -376,24 +426,43 @@ export const CompareView: React.FC<CompareViewProps> = ({
             }, 2500);
           })
           .catch(() => {
-            if (!cancelled) {
+            if (!ctrl.signal.aborted) {
               setTrueRawStatus((prev) => {
                 const next = { ...prev };
                 delete next[p.id];
                 return next;
               });
             }
+          })
+          .finally(() => {
+            if (trueRawControllersRef.current.get(p.id) === ctrl) {
+              trueRawControllersRef.current.delete(p.id);
+            }
           });
       }, forceTrueRaw ? 0 : RAW_DEEP_ZOOM_DEBOUNCE_MS);
-      timers.push(t);
+      trueRawTimersRef.current.set(p.id, t);
     });
 
-    return () => {
-      cancelled = true;
-      abortController.abort();
-      timers.forEach((t) => window.clearTimeout(t));
-    };
-  }, [slotPhotos, transforms, isZHeld, forceTrueRaw, trueFullResMeta]);
+    // Cancel only timers/controllers for photos no longer eligible (zoomed out or swapped out)
+    for (const [id, timer] of trueRawTimersRef.current.entries()) {
+      if (!eligibleIds.has(id)) {
+        window.clearTimeout(timer);
+        trueRawTimersRef.current.delete(id);
+      }
+    }
+    for (const [id, ctrl] of trueRawControllersRef.current.entries()) {
+      if (!eligibleIds.has(id)) {
+        ctrl.abort();
+        trueRawControllersRef.current.delete(id);
+        setTrueRawStatus((prev) => {
+          if (!prev[id]) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }
+    }
+  }, [slotIdsKey, transforms, isZHeld, forceTrueRaw]);
 
   // Track Ctrl key, Fit All (0), arrow stepping, and Hold Z 100% sharpness check
   useEffect(() => {

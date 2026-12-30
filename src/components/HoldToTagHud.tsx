@@ -88,14 +88,14 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
     [visible, categories, searchQuery]
   );
 
-  // Measure Split Grid & Loupe rects dynamically so Rapid Tag centers over Grid
-  // and keeps the Loupe pane completely sharp, unblurred, and unobstructed.
-  useLayoutEffect(() => {
-    if (!visible || placementMode !== 'split-grid-center') return;
-    const measure = () => {
+  // Measure Split Grid & Loupe rects dynamically inside useLayoutEffect with ResizeObserver
+  // + rAF fallback so the VERY FIRST open in Split + single-selection centers over Grid
+  // immediately while keeping Loupe 100% clear and unobstructed.
+  const measureSplitRects = useMemo(() => {
+    return () => {
       const g = splitGridElRef?.current?.getBoundingClientRect();
       const l = splitLoupeElRef?.current?.getBoundingClientRect();
-      setSplitRects({
+      return {
         grid:
           g && g.width > 40 && g.height > 40
             ? { left: g.left, top: g.top, width: g.width, height: g.height }
@@ -104,18 +104,49 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
           l && l.width > 40 && l.height > 40
             ? { left: l.left, top: l.top, width: l.width, height: l.height }
             : null,
-        vw: window.innerWidth,
-        vh: window.innerHeight,
+        vw: typeof window !== 'undefined' ? window.innerWidth : 1440,
+        vh: typeof window !== 'undefined' ? window.innerHeight : 900,
+      };
+    };
+  }, [splitGridElRef, splitLoupeElRef]);
+
+  useLayoutEffect(() => {
+    if (!visible || placementMode !== 'split-grid-center') return;
+    const applyMeasure = () => {
+      const next = measureSplitRects();
+      setSplitRects((prev) => {
+        if (
+          prev.vw === next.vw &&
+          prev.vh === next.vh &&
+          prev.grid?.left === next.grid?.left &&
+          prev.grid?.top === next.grid?.top &&
+          prev.grid?.width === next.grid?.width &&
+          prev.grid?.height === next.grid?.height &&
+          prev.loupe?.left === next.loupe?.left &&
+          prev.loupe?.top === next.loupe?.top &&
+          prev.loupe?.width === next.loupe?.width &&
+          prev.loupe?.height === next.loupe?.height
+        ) {
+          return prev;
+        }
+        return next;
       });
     };
-    measure();
-    window.addEventListener('resize', measure);
-    const raf = window.requestAnimationFrame(measure);
+    applyMeasure();
+    window.addEventListener('resize', applyMeasure);
+    const raf = window.requestAnimationFrame(applyMeasure);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(applyMeasure);
+      if (splitGridElRef?.current) ro.observe(splitGridElRef.current);
+      if (splitLoupeElRef?.current) ro.observe(splitLoupeElRef.current);
+    }
     return () => {
-      window.removeEventListener('resize', measure);
+      window.removeEventListener('resize', applyMeasure);
       window.cancelAnimationFrame(raf);
+      ro?.disconnect();
     };
-  }, [visible, placementMode, splitGridElRef, splitLoupeElRef]);
+  }, [visible, placementMode, measureSplitRects, splitGridElRef, splitLoupeElRef]);
 
   // Allow mouse wheel anywhere on the page while HUD is visible to scroll the tag list smoothly
   useEffect(() => {
@@ -167,24 +198,33 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
     ? singlePhoto.displayFilename
     : `${targetPhotos.length} Photos`;
 
+  // Synchronous fallback measurement on the very first open render so we never
+  // flash centered over the Loupe pane waiting for an async effect.
+  const effectiveSplitRects =
+    placementMode === 'split-grid-center'
+      ? splitRects.grid && splitRects.loupe
+        ? splitRects
+        : measureSplitRects()
+      : splitRects;
+
   const hasSplitCutout =
     placementMode === 'split-grid-center' &&
-    Boolean(splitRects.grid) &&
-    Boolean(splitRects.loupe);
+    Boolean(effectiveSplitRects.grid) &&
+    Boolean(effectiveSplitRects.loupe);
 
   // Compute exact card positioning style for Cases A, B, and C
   let cardWrapperStyle: React.CSSProperties | undefined;
   let cardWrapperClass = '';
 
-  if (placementMode === 'split-grid-center' && splitRects.grid) {
-    const g = splitRects.grid;
+  if (placementMode === 'split-grid-center' && effectiveSplitRects.grid) {
+    const g = effectiveSplitRects.grid;
     const centerX = Math.max(
       200,
-      Math.min(splitRects.vw - 200, g.left + g.width / 2)
+      Math.min(effectiveSplitRects.vw - 200, g.left + g.width / 2)
     );
     const centerY = Math.max(
       140,
-      Math.min(splitRects.vh - 140, g.top + g.height / 2)
+      Math.min(effectiveSplitRects.vh - 140, g.top + g.height / 2)
     );
     cardWrapperClass = 'fixed z-[162] -translate-x-1/2 -translate-y-1/2 pointer-events-auto';
     cardWrapperStyle = {
@@ -206,12 +246,14 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
   };
 
   const renderSelectiveBackdrops = () => {
-    // Case A: Split view with 1 photo -> selectively dim/blur everything EXCEPT the Loupe pane
-    if (hasSplitCutout && splitRects.loupe) {
-      const l = splitRects.loupe;
+    const scrimBg = frozen ? 'rgba(10, 11, 14, 0.76)' : 'rgba(10, 11, 14, 0.56)';
+
+    // Case A: Split view with 1 photo -> selectively dim everything EXCEPT the Loupe pane (zero blur!)
+    if (hasSplitCutout && effectiveSplitRects.loupe) {
+      const l = effectiveSplitRects.loupe;
       const dimClass = frozen
-        ? 'fixed z-[160] bg-black/48 backdrop-blur-[3px] pointer-events-auto st-backdrop-enter'
-        : 'fixed z-[160] bg-black/28 backdrop-blur-[2px] pointer-events-none st-backdrop-enter';
+        ? 'fixed z-[160] pointer-events-auto st-backdrop-enter'
+        : 'fixed z-[160] pointer-events-none st-backdrop-enter';
       return (
         <>
           {/* Left region: Sidebar + Split Grid column */}
@@ -220,7 +262,13 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
               data-testid="hud-backdrop-left"
               onMouseDown={handleBackdropMouseDown}
               className={dimClass}
-              style={{ left: 0, top: 0, width: `${Math.ceil(l.left)}px`, height: '100vh' }}
+              style={{
+                left: 0,
+                top: 0,
+                width: `${Math.ceil(l.left)}px`,
+                height: '100vh',
+                backgroundColor: scrimBg,
+              }}
             />
           )}
           {/* Top bar above Loupe */}
@@ -232,13 +280,14 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
               style={{
                 left: `${Math.ceil(l.left)}px`,
                 top: 0,
-                width: `${Math.max(0, Math.ceil(splitRects.vw - l.left))}px`,
+                width: `${Math.max(0, Math.ceil(effectiveSplitRects.vw - l.left))}px`,
                 height: `${Math.ceil(l.top)}px`,
+                backgroundColor: scrimBg,
               }}
             />
           )}
           {/* Bottom strip below Loupe (status bar if present) */}
-          {l.top + l.height < splitRects.vh - 1 && (
+          {l.top + l.height < effectiveSplitRects.vh - 1 && (
             <div
               data-testid="hud-backdrop-bottom"
               onMouseDown={handleBackdropMouseDown}
@@ -246,21 +295,23 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
               style={{
                 left: `${Math.ceil(l.left)}px`,
                 top: `${Math.floor(l.top + l.height)}px`,
-                width: `${Math.max(0, Math.ceil(splitRects.vw - l.left))}px`,
-                height: `${Math.max(0, Math.ceil(splitRects.vh - (l.top + l.height)))}px`,
+                width: `${Math.max(0, Math.ceil(effectiveSplitRects.vw - l.left))}px`,
+                height: `${Math.max(0, Math.ceil(effectiveSplitRects.vh - (l.top + l.height)))}px`,
+                backgroundColor: scrimBg,
               }}
             />
           )}
           {/* Right edge past Loupe (if any) */}
-          {l.left + l.width < splitRects.vw - 1 && (
+          {l.left + l.width < effectiveSplitRects.vw - 1 && (
             <div
               onMouseDown={handleBackdropMouseDown}
               className={dimClass}
               style={{
                 left: `${Math.floor(l.left + l.width)}px`,
                 top: `${Math.ceil(l.top)}px`,
-                width: `${Math.max(0, Math.ceil(splitRects.vw - (l.left + l.width)))}px`,
+                width: `${Math.max(0, Math.ceil(effectiveSplitRects.vw - (l.left + l.width)))}px`,
                 height: `${Math.ceil(l.height)}px`,
+                backgroundColor: scrimBg,
               }}
             />
           )}
@@ -268,28 +319,33 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
       );
     }
 
-    // Case C: Full-width Loupe or Fullscreen -> keep center of photo crystal clear (no heavy blur!)
+    // Never flash a full-screen dim scrim over Loupe if Split mode hasn't finished measuring
+    if (placementMode === 'split-grid-center') {
+      return null;
+    }
+
+    // Case C: Full-width Loupe or Fullscreen -> keep center of photo crystal clear (zero blur!)
     if (placementMode === 'loupe-left-edge') {
       if (!frozen) return null;
       return (
         <div
           data-testid="hud-backdrop-light"
           onMouseDown={handleBackdropMouseDown}
-          className="fixed inset-0 z-[160] bg-black/15 pointer-events-auto st-backdrop-enter"
+          className="fixed inset-0 z-[160] pointer-events-auto st-backdrop-enter"
+          style={{ backgroundColor: 'rgba(10, 11, 14, 0.22)' }}
         />
       );
     }
 
-    // Case B: Pure Grid, Compare, or Multi-Selection -> standard workspace dim/blur
+    // Case B: Pure Grid, Compare, or Multi-Selection -> crisp zero-blur semi-opaque scrim
     return (
       <div
         data-testid="hud-backdrop-standard"
         onMouseDown={handleBackdropMouseDown}
         className={`fixed inset-0 z-[160] st-backdrop-enter ${
-          frozen
-            ? 'pointer-events-auto bg-black/48 backdrop-blur-[3px]'
-            : 'pointer-events-none bg-black/22 backdrop-blur-[1.5px]'
+          frozen ? 'pointer-events-auto' : 'pointer-events-none'
         }`}
+        style={{ backgroundColor: scrimBg }}
       />
     );
   };
@@ -312,6 +368,7 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
           className="st-modal-enter w-[380px] max-w-[calc(100vw-32px)] max-h-[75vh] rounded-xl bg-[var(--st-bg-panel,#141518)] shadow-2xl p-3.5 select-none flex flex-col border"
           style={{
             borderColor: frozen ? 'var(--st-accent)' : 'var(--st-border-strong, var(--st-border))',
+            contain: 'layout paint',
           }}
         >
           {/* Compact Header */}

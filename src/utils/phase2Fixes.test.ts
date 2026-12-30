@@ -277,8 +277,8 @@ describe('Phase 2.5: Root-to-Root Disk Folder Nesting & Cache Cap', () => {
     );
   });
 
-  it('caps Loupe full-res / True-RAW LRU cache strictly to 12 entries', () => {
-    assert.equal(FULL_RES_CACHE_LIMIT, 12);
+  it('caps Loupe full-res / True-RAW LRU cache strictly to 5 entries', () => {
+    assert.equal(FULL_RES_CACHE_LIMIT, 5);
   });
 });
 

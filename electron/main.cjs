@@ -1460,7 +1460,7 @@ ipcMain.handle('editors:launch', async (_event, payload) => {
   const rawFiles = Array.isArray(payload.filePaths) ? payload.filePaths : [];
   const missingFiles = [];
   const validFiles = rawFiles
-    .slice(0, 32)
+    .slice(0, 500)
     .filter((p) => isNonEmptyString(p))
     .map((p) => path.resolve(p.trim()))
     .filter((p) => {
@@ -1478,8 +1478,8 @@ ipcMain.handle('editors:launch', async (_event, payload) => {
     return { ok: false, error: 'No readable photo files found to open.' };
   }
 
-  const spawnFilesInBatches = async (files, chunkSize = 16, delayMs = 250) => {
-    const safeSize = Math.max(1, Math.min(20, chunkSize));
+  const spawnFilesInBatches = async (files, chunkSize = 24, delayMs = 400) => {
+    const safeSize = Math.max(1, Math.min(25, chunkSize));
     const chunks = [];
     for (let i = 0; i < files.length; i += safeSize) {
       chunks.push(files.slice(i, i + safeSize));
@@ -1524,12 +1524,12 @@ ipcMain.handle('editors:launch', async (_event, payload) => {
       child.unref();
       return { ok: true, fallback: false };
     } catch {
-      await spawnFilesInBatches(validFiles, 16, 250);
+      await spawnFilesInBatches(validFiles, 24, 400);
       return { ok: true, fallback: true };
     }
   }
 
-  await spawnFilesInBatches(validFiles, 16, 250);
+  await spawnFilesInBatches(validFiles, 24, 400);
   return { ok: true, fallback: false };
 });
 

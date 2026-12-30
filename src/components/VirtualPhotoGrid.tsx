@@ -283,15 +283,17 @@ const PhotoGridCard: React.FC<
               style={
                 isRot90
                   ? {
+                      imageOrientation: 'from-image',
                       maxWidth: `${Math.max(24, imageHeight - 8)}px`,
                       maxHeight: `${Math.max(24, cellWidth - 8)}px`,
                       transform: `rotate(${rot}deg)`,
                     }
                   : rot !== 0
                   ? {
+                      imageOrientation: 'from-image',
                       transform: `rotate(${rot}deg)`,
                     }
-                  : undefined
+                  : { imageOrientation: 'from-image' }
               }
               className={
                 isRot90
@@ -616,6 +618,7 @@ const PhotoJustifiedTile: React.FC<
             style={
               rot === 90 || rot === 270
                 ? {
+                    imageOrientation: 'from-image',
                     position: 'absolute',
                     left: '50%',
                     top: '50%',
@@ -627,9 +630,10 @@ const PhotoJustifiedTile: React.FC<
                   }
                 : rot === 180
                 ? {
+                    imageOrientation: 'from-image',
                     transform: 'rotate(180deg)',
                   }
-                : undefined
+                : { imageOrientation: 'from-image' }
             }
             className={
               rot === 90 || rot === 270
@@ -885,7 +889,10 @@ const PhotoListRow: React.FC<
                 const nh = e.currentTarget.naturalHeight;
                 if (nw > 0 && nh > 0) onPhotoDimensionsLoaded(photo.id, nw, nh);
               }}
-              style={{ transform: rot !== 0 ? `rotate(${rot}deg)` : undefined }}
+              style={{
+                imageOrientation: 'from-image',
+                ...(rot !== 0 ? { transform: `rotate(${rot}deg)` } : {}),
+              }}
               className="w-full h-full object-cover pointer-events-none"
               draggable={false}
             />
@@ -2002,11 +2009,12 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
                             alt={photo.displayFilename}
                             loading="lazy"
                             decoding="async"
-                            style={
-                              photo.rotation
+                            style={{
+                              imageOrientation: 'from-image',
+                              ...(photo.rotation
                                 ? { transform: `rotate(${photo.rotation}deg)` }
-                                : undefined
-                            }
+                                : {}),
+                            }}
                             className="w-full h-full object-cover"
                           />
                         ) : (

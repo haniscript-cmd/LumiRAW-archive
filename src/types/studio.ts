@@ -118,6 +118,12 @@ export interface PhotoAsset {
   rating: number;
   /** Clockwise rotation in degrees: 0, 90, 180, or 270 */
   rotation?: number;
+  /** Verified EXIF orientation tag (1..8) from file header */
+  exifOrientation?: number;
+  /** Internal orientation migration schema version (v2 = image-orientation: from-image standardized) */
+  orientationSchemaVersion?: number;
+  /** Transient flag set on legacy restored photos so auto-heal refreshes stale thumbnails & EXIF orientation */
+  needsOrientationRefresh?: boolean;
   exif: ExifSummary;
   extractedJpegSize?: number;
   isSample?: boolean;
@@ -367,6 +373,7 @@ export interface StudioProject {
   /** Relative subfolder paths rejected by the user during smart Resync so they are not prompted again */
   rejectedSubfolders?: string[];
   focusedPhotoId: string | null;
+  orientationSchemaVersion?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -389,6 +396,7 @@ export interface LumiRawProjectFile {
     filterMode?: FilterMode;
     excludedCategoryIds?: string[];
     rejectedSubfolders?: string[];
+    orientationSchemaVersion?: number;
   };
   sources: Array<{
     id: string;
@@ -420,6 +428,8 @@ export interface LumiRawProjectFile {
       rejected: boolean;
       rating: number;
       rotation?: number;
+      exifOrientation?: number;
+      orientationSchemaVersion?: number;
     }
   >;
 }
