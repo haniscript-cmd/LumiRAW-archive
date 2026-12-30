@@ -181,6 +181,9 @@ export function saveLightweightProjectsMetaToLocal(
         slideOverrides: proj.slideOverrides || {},
         selectedCategoryIds: proj.selectedCategoryIds,
         excludedCategoryIds: proj.excludedCategoryIds || [],
+        rejectedSubfolders: proj.rejectedSubfolders || [],
+        rejectedPhotoKeys: proj.rejectedPhotoKeys || [],
+        ...(proj.tagBindings ? { tagBindings: proj.tagBindings } : {}),
         filterMode: proj.filterMode,
         viewMode: proj.viewMode,
         thumbnailSize: proj.thumbnailSize,
@@ -223,6 +226,8 @@ export function saveLightweightProjectsMetaToLocal(
           ...(p.virtualFolderIds && p.virtualFolderIds.length > 0
             ? { virtualFolderIds: [...p.virtualFolderIds] }
             : {}),
+          ...(p.fileFingerprint ? { fileFingerprint: p.fileFingerprint } : {}),
+          ...(p.exifDateTimeOriginal ? { exifDateTimeOriginal: p.exifDateTimeOriginal } : {}),
           fileSize: p.fileSize,
           lastModified: p.lastModified,
           categoryIds: p.categoryIds,
@@ -345,6 +350,8 @@ function serializePhotosForStorage(photos: PhotoAsset[]) {
     ...(p.editedFileName ? { editedFileName: p.editedFileName } : {}),
     ...(p.hasRenderedEdit ? { hasRenderedEdit: p.hasRenderedEdit } : {}),
     ...(p.isEdited ? { isEdited: p.isEdited } : {}),
+    ...(p.fileFingerprint ? { fileFingerprint: p.fileFingerprint } : {}),
+    ...(p.exifDateTimeOriginal ? { exifDateTimeOriginal: p.exifDateTimeOriginal } : {}),
     fileSize: p.fileSize,
     lastModified: p.lastModified,
     categoryIds: p.categoryIds,
@@ -684,6 +691,16 @@ export async function loadFullStudioSessionFromIndexedDB(): Promise<FullPersiste
                 excludedCategoryIds: Array.isArray(proj.excludedCategoryIds)
                   ? proj.excludedCategoryIds
                   : [],
+                rejectedSubfolders: Array.isArray(proj.rejectedSubfolders)
+                  ? proj.rejectedSubfolders
+                  : [],
+                rejectedPhotoKeys: Array.isArray(proj.rejectedPhotoKeys)
+                  ? proj.rejectedPhotoKeys
+                  : [],
+                tagBindings:
+                  proj.tagBindings && typeof proj.tagBindings === 'object'
+                    ? proj.tagBindings
+                    : undefined,
                 slideOverrides: proj.slideOverrides || {},
                 photos: deduped.photos,
               };

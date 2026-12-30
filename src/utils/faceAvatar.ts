@@ -55,11 +55,12 @@ export function computeFaceBoundingBoxCrop(
     return computeSmartPortraitCrop(imgWidth, imgHeight);
   }
   const baseSide = Math.min(imgWidth, imgHeight);
-  const desiredFaceSide = Math.max(box.width, box.height) * 1.65;
+  // Tight 1.55x framing around the detected face so it fills ~60-70% of the circular avatar
+  const desiredFaceSide = Math.max(box.width, box.height) * 1.55;
   const rawZoom = baseSide / Math.max(1, desiredFaceSide);
   const cx = (box.x + box.width * 0.5) / imgWidth;
-  // Bias slightly upward so hair/forehead stay framed cleanly
-  const cy = (box.y + box.height * 0.45) / imgHeight;
+  // Bias slightly upward (~7%) toward eyes/forehead so the face sits centered in the circle
+  const cy = (box.y + box.height * 0.43) / imgHeight;
   return clampAvatarCrop({ cx, cy, zoom: rawZoom });
 }
 

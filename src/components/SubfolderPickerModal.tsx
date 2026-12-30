@@ -7,6 +7,7 @@ interface SubfolderPickerModalProps {
   rootFolderName: string;
   rootPhotoCount: number;
   subfolders: DiscoveredSubfolder[];
+  mode?: 'import' | 'resync';
   onConfirm: (selectedRelativePaths: string[]) => void;
   onCancel: () => void;
 }
@@ -16,6 +17,7 @@ export const SubfolderPickerModal: React.FC<SubfolderPickerModalProps> = ({
   rootFolderName,
   rootPhotoCount,
   subfolders,
+  mode = 'import',
   onConfirm,
   onCancel,
 }) => {
@@ -23,7 +25,13 @@ export const SubfolderPickerModal: React.FC<SubfolderPickerModalProps> = ({
 
   useEffect(() => {
     if (open) {
-      setSelected(new Set(subfolders.map((s) => s.relativePath)));
+      setSelected(
+        new Set(
+          subfolders
+            .filter((s) => !s.isPreviouslyRejected)
+            .map((s) => s.relativePath)
+        )
+      );
     }
   }, [open, subfolders]);
 
@@ -50,6 +58,7 @@ export const SubfolderPickerModal: React.FC<SubfolderPickerModalProps> = ({
 
   if (!open) return null;
 
+  const isResync = mode === 'resync';
   const togglePath = (rel: string) => {
     setSelected((prev) => {
       const next = new Set(prev);
@@ -65,7 +74,7 @@ export const SubfolderPickerModal: React.FC<SubfolderPickerModalProps> = ({
   return (
     <div
       role="dialog"
-      aria-label="Subfolders Discovered"
+      aria-label={isResync ? 'New Items Found During Resync' : 'Subfolders Discovered'}
       data-testid="subfolder-picker-modal"
       onClick={onCancel}
       className="fixed inset-0 z-[100] bg-black/75 flex items-center justify-center p-4"
@@ -81,10 +90,14 @@ export const SubfolderPickerModal: React.FC<SubfolderPickerModalProps> = ({
             </div>
             <div className="min-w-0">
               <h2 className="text-sm font-semibold text-white truncate">
-                Subfolders Found in &ldquo;{rootFolderName}&rdquo;
+                {isResync
+                  ? `New Subfolders Found in "${rootFolderName}"`
+                  : `Subfolders Found in "${rootFolderName}"`}
               </h2>
               <p className="text-[11px] text-neutral-400 truncate tabular-nums">
-                Root has {rootPhotoCount} photo{rootPhotoCount === 1 ? '' : 's'} · Pick subfolders to add as linked child sources
+                {isResync
+                  ? 'Confirm which folders to include in this project (previously excluded stay unchecked)'
+                  : `Root has ${rootPhotoCount} photo${rootPhotoCount === 1 ? '' : 's'} · Pick subfolders to add as linked child sources`}
               </p>
             </div>
           </div>
@@ -142,8 +155,15 @@ export const SubfolderPickerModal: React.FC<SubfolderPickerModalProps> = ({
                     className="w-4 h-4 rounded accent-amber-500 shrink-0 cursor-pointer"
                   />
                   <div className="min-w-0">
-                    <div className="text-xs font-semibold text-neutral-100 truncate">
-                      {sub.name}
+                    <div className="flex items-center gap-2 min-w-0">
+                      <span className="text-xs font-semibold text-neutral-100 truncate">
+                        {sub.name}
+                      </span>
+                      {sub.isPreviouslyRejected && (
+                        <span className="px-1.5 py-0.5 rounded bg-neutral-800/90 border border-neutral-700/80 text-[10px] font-medium text-neutral-400 shrink-0">
+                          Excluded
+                        </span>
+                      )}
                     </div>
                     <div className="text-[11px] text-neutral-500 truncate">
                       {sub.relativePath}
@@ -165,7 +185,7 @@ export const SubfolderPickerModal: React.FC<SubfolderPickerModalProps> = ({
             onClick={() => onConfirm([])}
             className="h-8 px-3 rounded-lg bg-[#1B1D21] hover:bg-neutral-800 border border-neutral-700/80 text-xs font-medium text-neutral-200 cursor-pointer"
           >
-            Root Folder Only
+            {isResync ? 'Skip All' : 'Root Folder Only'}
           </button>
           <div className="flex items-center gap-2">
             <button
@@ -181,7 +201,9 @@ export const SubfolderPickerModal: React.FC<SubfolderPickerModalProps> = ({
               onClick={() => onConfirm(Array.from(selected))}
               className="h-8 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 text-neutral-950 font-semibold text-xs tabular-nums cursor-pointer"
             >
-              Import {rootPhotoCount + totalSelectedPhotos} Photos
+              {isResync
+                ? `Add Selected (${totalSelectedPhotos} Photos)`
+                : `Import ${rootPhotoCount + totalSelectedPhotos} Photos`}
             </button>
           </div>
         </div>

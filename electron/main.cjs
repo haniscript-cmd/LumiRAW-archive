@@ -147,24 +147,19 @@ async function copyDirectoryRecursiveVerified(srcDir, destDir) {
 }
 
 // ---------------------------------------------------------------------------
-// Beta Diagnostics Rolling Logger (main + renderer forwarding)
+// Crash-Safe Auto-Saving Session Logger (main + renderer forwarding)
 // ---------------------------------------------------------------------------
-const MAX_MAIN_LOG_ENTRIES = 800;
-const MAX_LOG_FILE_BYTES = 2 * 1024 * 1024; // ~2 MB
+const MAX_MAIN_LOG_ENTRIES = 1200;
+const SESSION_LOG_FLUSH_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
 /** @type {Array<{id:number,ts:number,source:string,level:string,category:string,message:string,detail?:string}>} */
 let mainLogBuffer = [];
 let nextLogId = 1;
-let logFileAppendChain = Promise.resolve();
+const sessionStartedAt = Date.now();
+let resolvedLogsDir = null;
+let sessionLogFilename = null;
+let sessionFlushTimer = null;
 
-function getLogsDir() {
-  return path.join(app.getPath('userData'), 'logs');
-}
-
-function getLogFilePath() {
-  return path.join(getLogsDir(), 'lumiraw-debug.log');
-}
-
-function formatLocalTimestamp(ts) {
+function formatLocalTimestamp(ts = Date.now()) {
   const d = new Date(ts);
   const pad2 = (n) => String(n).padStart(2, '0');
   const pad3 = (n) => String(n).padStart(3, '0');
@@ -177,6 +172,67 @@ function formatLocalFileStamp(ts = Date.now()) {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}_${pad2(d.getHours())}-${pad2(d.getMinutes())}-${pad2(d.getSeconds())}`;
 }
 
+function getSessionLogFilename() {
+  if (!sessionLogFilename) {
+    sessionLogFilename = `lumiraw-session-${formatLocalFileStamp(sessionStartedAt)}.log`;
+  }
+  return sessionLogFilename;
+}
+
+function getCandidateLogsDirs() {
+  const dirs = [];
+  if (app.isPackaged) {
+    try {
+      const exeDir = path.dirname(app.getPath('exe'));
+      if (exeDir) dirs.push(path.join(exeDir, 'log'));
+    } catch {
+      // ignore exe lookup failure
+    }
+  }
+  try {
+    dirs.push(path.join(app.getPath('userData'), 'log'));
+  } catch {
+    dirs.push(path.join(os.tmpdir(), 'lumiraw-log'));
+  }
+  return dirs;
+}
+
+function getLogsDir() {
+  if (resolvedLogsDir) return resolvedLogsDir;
+  const candidates = getCandidateLogsDirs();
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    try {
+      fs.mkdirSync(candidate, { recursive: true });
+      const probeFile = path.join(candidate, `.write-probe-${process.pid}`);
+      fs.writeFileSync(probeFile, 'ok', 'utf8');
+      try {
+        fs.unlinkSync(probeFile);
+      } catch {
+        // ignore probe cleanup error
+      }
+      resolvedLogsDir = candidate;
+      return resolvedLogsDir;
+    } catch (err) {
+      const code = err && err.code;
+      // Fall back to userData/log on permission errors (EACCES/EPERM)
+      if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+        continue;
+      }
+      if (i === candidates.length - 1) {
+        resolvedLogsDir = candidate;
+        return resolvedLogsDir;
+      }
+    }
+  }
+  resolvedLogsDir = candidates[candidates.length - 1];
+  return resolvedLogsDir;
+}
+
+function getLogFilePath() {
+  return path.join(getLogsDir(), getSessionLogFilename());
+}
+
 function formatMainLogLine(entry) {
   const localTs = formatLocalTimestamp(entry.ts);
   const lvl = String(entry.level || 'info').toUpperCase().padEnd(5, ' ');
@@ -186,27 +242,52 @@ function formatMainLogLine(entry) {
   return entry.detail ? `${base} | ${String(entry.detail).replace(/\s+/g, ' ').trim()}` : base;
 }
 
-function enqueueLogFileWrite(line) {
-  logFileAppendChain = logFileAppendChain
-    .then(async () => {
-      const dir = getLogsDir();
-      const logPath = getLogFilePath();
-      await fs.promises.mkdir(dir, { recursive: true });
-      try {
-        const st = await fs.promises.stat(logPath);
-        if (st.size > MAX_LOG_FILE_BYTES) {
-          const oldPath = `${logPath}.old`;
-          await fs.promises.rm(oldPath, { force: true }).catch(() => {});
-          await fs.promises.rename(logPath, oldPath).catch(() => {});
-        }
-      } catch {
-        // File does not exist yet
+function buildSessionLogSnapshotText(extraLines = []) {
+  const header = [
+    'LumiRaw Crash-Safe Session Diagnostics Log',
+    `Session File: ${getSessionLogFilename()}`,
+    `Session Started: ${formatLocalTimestamp(sessionStartedAt)}`,
+    `Last Flushed: ${formatLocalTimestamp(Date.now())}`,
+    `Entries: ${mainLogBuffer.length}`,
+    `Platform: ${process.platform} (${process.arch}) Electron ${process.versions.electron || 'n/a'}`,
+    '------------------------------------------------------------',
+  ];
+  const body = mainLogBuffer.map(formatMainLogLine);
+  return [...header, ...body, ...extraLines].join('\n') + '\n';
+}
+
+function flushSessionLogSync(extraLines = []) {
+  const content = buildSessionLogSnapshotText(extraLines);
+  const candidates = resolvedLogsDir
+    ? [resolvedLogsDir, ...getCandidateLogsDirs().filter((d) => d !== resolvedLogsDir)]
+    : getCandidateLogsDirs();
+
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      const targetPath = path.join(dir, getSessionLogFilename());
+      fs.writeFileSync(targetPath, content, 'utf8');
+      resolvedLogsDir = dir;
+      return { ok: true, path: targetPath };
+    } catch (err) {
+      const code = err && err.code;
+      if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+        continue;
       }
-      await fs.promises.appendFile(logPath, `${line}\n`, 'utf8');
-    })
-    .catch(() => {
-      // Never crash app due to logging IO errors
-    });
+      // Try next fallback directory anyway so crash dumps are never lost
+    }
+  }
+  return { ok: false };
+}
+
+function startSessionLogAutoFlush() {
+  if (sessionFlushTimer) return;
+  sessionFlushTimer = setInterval(() => {
+    flushSessionLogSync();
+  }, SESSION_LOG_FLUSH_INTERVAL_MS);
+  if (typeof sessionFlushTimer.unref === 'function') {
+    sessionFlushTimer.unref();
+  }
 }
 
 function recordLogEntry(payload) {
@@ -227,11 +308,12 @@ function recordLogEntry(payload) {
   if (mainLogBuffer.length > MAX_MAIN_LOG_ENTRIES) {
     mainLogBuffer = mainLogBuffer.slice(mainLogBuffer.length - MAX_MAIN_LOG_ENTRIES);
   }
-  if (app.isReady()) {
-    enqueueLogFileWrite(formatMainLogLine(entry));
-  }
   if (entry.source === 'MAIN' && mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
-    mainWindow.webContents.send('logs:entry', entry);
+    try {
+      mainWindow.webContents.send('logs:entry', entry);
+    } catch {
+      // ignore closed webContents
+    }
   }
   return entry;
 }
@@ -262,11 +344,13 @@ function writeMainLog(level, category, message, detail) {
 }
 
 process.on('uncaughtException', (err) => {
-  writeMainLog('error', 'error', 'Main process uncaughtException', err);
+  const entry = writeMainLog('error', 'error', 'Main process uncaughtException', err);
+  flushSessionLogSync([`[CRASH] uncaughtException: ${entry.detail || entry.message}`]);
 });
 
 process.on('unhandledRejection', (reason) => {
-  writeMainLog('error', 'error', 'Main process unhandledRejection', reason);
+  const entry = writeMainLog('error', 'error', 'Main process unhandledRejection', reason);
+  flushSessionLogSync([`[CRASH] unhandledRejection: ${entry.detail || entry.message}`]);
 });
 
 function isNonEmptyString(value) {
@@ -464,6 +548,12 @@ function createMainWindow() {
     mainWindow.webContents.send('window:closeRequested');
   });
 
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    const reason = details ? `${details.reason || 'unknown'} (exitCode=${details.exitCode})` : 'unknown';
+    writeMainLog('error', 'error', 'Renderer process gone', details);
+    flushSessionLogSync([`[CRASH] render-process-gone: ${reason}`]);
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
     allowAppClose = false;
@@ -631,13 +721,12 @@ ipcMain.handle('logs:getAll', () => {
 
 ipcMain.handle('logs:clear', async () => {
   mainLogBuffer = [];
-  try {
-    await fs.promises.rm(getLogFilePath(), { force: true });
-    await fs.promises.rm(`${getLogFilePath()}.old`, { force: true });
-  } catch {
-    // Ignore
-  }
+  flushSessionLogSync();
   return true;
+});
+
+ipcMain.handle('logs:flushNow', () => {
+  return flushSessionLogSync();
 });
 
 ipcMain.handle('logs:openFolder', async () => {
@@ -1973,20 +2062,25 @@ if (!gotSingleInstanceLock) {
     isQuitting = true;
     allowAppClose = true;
     writeMainLog('info', 'window', 'App before-quit triggered');
+    flushSessionLogSync();
   });
 
   app.whenReady().then(() => {
     if (process.platform === 'win32') {
       app.setAppUserModelId('com.lumiraw.studio');
     }
+    startSessionLogAutoFlush();
     registerLumiMediaProtocol();
     registerWindowsExplorerContextMenu();
     writeMainLog('info', 'app', 'LumiRaw Electron ready', {
       platform: process.platform,
       electron: process.versions.electron,
+      logsDir: getLogsDir(),
+      sessionLogFile: getSessionLogFilename(),
       userData: app.getPath('userData'),
       cliPaths: pendingCliOpenPaths,
     });
+    flushSessionLogSync();
     createMainWindow();
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createMainWindow();
@@ -1994,6 +2088,7 @@ if (!gotSingleInstanceLock) {
   });
 
   app.on('window-all-closed', () => {
+    flushSessionLogSync();
     if (process.platform !== 'darwin') app.quit();
   });
 }

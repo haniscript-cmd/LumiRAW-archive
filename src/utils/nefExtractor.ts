@@ -1770,17 +1770,29 @@ function jpegSafeByte(bytes, idx) {
 }
 
 self.onmessage = async (e) => {
-  const { id, file, extractFull = true } = e.data;
+  const { id, file, extractFull = true } = e.data || {};
   try {
-    const fileSize = file.size || 0;
-    if (fileSize < 4) {
+    if (!file || typeof file.slice !== 'function') {
+      self.postMessage({ id, error: 'Invalid file input' });
+      return;
+    }
+    const fileSize = Number(file.size) || 0;
+    if (!Number.isFinite(fileSize) || fileSize < 4) {
       self.postMessage({ id, error: 'File is empty or too small' });
+      return;
+    }
+    if (fileSize > 512 * 1024 * 1024) {
+      self.postMessage({ id, error: 'File exceeds safe extraction size limit (512 MB)' });
       return;
     }
 
     // Step 1: Read only the first 1 MB header slice to inspect signature, EXIF orientation, EXIF metadata, and TIFF IFD offsets
     const headerSliceLen = Math.min(fileSize, 1048576);
     const headerBuf = await file.slice(0, headerSliceLen).arrayBuffer();
+    if (!headerBuf || headerBuf.byteLength < 4) {
+      self.postMessage({ id, error: 'Truncated file header' });
+      return;
+    }
     const headerBytes = new Uint8Array(headerBuf);
 
     const isLE = isLittleEndianTiffHeader(headerBytes, 0);
@@ -2227,10 +2239,10 @@ export class NefWorkerPool {
 
 export function clampWorkerPoolSize(requested?: number, hardwareConcurrency?: number): number {
   if (typeof requested === 'number' && Number.isFinite(requested)) {
-    return Math.min(3, Math.max(1, Math.floor(requested)));
+    return Math.min(4, Math.max(1, Math.floor(requested)));
   }
   const hw = typeof hardwareConcurrency === 'number' && Number.isFinite(hardwareConcurrency)
     ? hardwareConcurrency
     : 4;
-  return hw >= 6 ? 3 : 2;
+  return hw >= 6 ? 4 : 3;
 }

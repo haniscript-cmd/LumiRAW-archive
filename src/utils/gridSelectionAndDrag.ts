@@ -1,4 +1,5 @@
-import { PhotoAsset, ProjectSource, StudioProject } from '../types/studio';
+import { Category, PhotoAsset, ProjectSource, StudioProject } from '../types/studio';
+import { computeFileFingerprint } from './cullingLogic';
 import {
   createProjectSource,
   getDescendantSourceIds,
@@ -337,6 +338,7 @@ export function copyPhotosIntoTargetProject(
 export function transferFolderIntoTargetProject(params: {
   sourceProjectSources: ProjectSource[];
   sourceProjectPhotos: PhotoAsset[];
+  sourceProjectCategories?: Category[];
   targetProject: StudioProject;
   folderId: string;
 }): {
@@ -344,9 +346,10 @@ export function transferFolderIntoTargetProject(params: {
   transferredSourceIds: string[];
   addedPhotosCount: number;
   skippedDuplicates: number;
+  mergedTagsCount: number;
   rootFolderName: string;
 } {
-  const { sourceProjectSources, sourceProjectPhotos, targetProject, folderId } = params;
+  const { sourceProjectSources, sourceProjectPhotos, sourceProjectCategories, targetProject, folderId } = params;
   const rootFolder = sourceProjectSources.find((s) => s.id === folderId);
   if (!rootFolder) {
     return {
@@ -354,6 +357,7 @@ export function transferFolderIntoTargetProject(params: {
       transferredSourceIds: [],
       addedPhotosCount: 0,
       skippedDuplicates: 0,
+      mergedTagsCount: 0,
       rootFolderName: '',
     };
   }
@@ -403,32 +407,93 @@ export function transferFolderIntoTargetProject(params: {
     return Boolean(p.sourceId && transferIds.has(p.sourceId));
   });
 
+  // Map incoming categories into target project by case-insensitive name so tags never orphan
+  const nextTargetCategories: Category[] = Array.isArray(targetProject.categories)
+    ? [...targetProject.categories]
+    : [];
+  const targetCatByName = new Map<string, string>();
+  for (const tc of nextTargetCategories) {
+    targetCatByName.set(tc.name.trim().toLowerCase(), tc.id);
+  }
+  const sourceCatById = new Map<string, Category>();
+  for (const sc of sourceProjectCategories || []) {
+    sourceCatById.set(sc.id, sc);
+  }
+  const mapSourceCategoryIds = (srcIds: string[] | undefined): string[] => {
+    if (!Array.isArray(srcIds) || srcIds.length === 0) return [];
+    const out: string[] = [];
+    for (const sid of srcIds) {
+      const sc = sourceCatById.get(sid);
+      if (!sc) {
+        if (nextTargetCategories.some((tc) => tc.id === sid)) {
+          out.push(sid);
+        }
+        continue;
+      }
+      const normName = sc.name.trim().toLowerCase();
+      let tid = targetCatByName.get(normName);
+      if (!tid) {
+        tid = nextTargetCategories.some((tc) => tc.id === sc.id)
+          ? `cat_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`
+          : sc.id;
+        nextTargetCategories.push({ ...sc, id: tid });
+        targetCatByName.set(normName, tid);
+      }
+      if (!out.includes(tid)) out.push(tid);
+    }
+    return out;
+  };
+
   const existingPhotoIds = new Set(targetProject.photos.map((p) => p.id));
   const existingPhotoByKey = new Map<string, number>();
+  const existingPhotoByFingerprint = new Map<string, number>();
   const nextTargetPhotos = [...targetProject.photos];
   for (let i = 0; i < nextTargetPhotos.length; i++) {
     existingPhotoByKey.set(getPhotoDedupKey(nextTargetPhotos[i]), i);
+    const fp = nextTargetPhotos[i].fileFingerprint || computeFileFingerprint(nextTargetPhotos[i]);
+    if (fp && !existingPhotoByFingerprint.has(fp)) {
+      existingPhotoByFingerprint.set(fp, i);
+    }
   }
 
   let addedPhotosCount = 0;
   let skippedDuplicates = 0;
+  let mergedTagsCount = 0;
   const fallbackSourceId = sourceIdMap.get(folderId)!;
 
   for (const p of matchingPhotos) {
     const key = getPhotoDedupKey(p);
+    const fp = p.fileFingerprint || computeFileFingerprint(p);
     const mappedVirtualIds = p.virtualFolderIds
       ?.filter((vid) => sourceIdMap.has(vid))
       .map((vid) => sourceIdMap.get(vid)!);
+    const mappedCatIds = mapSourceCategoryIds(p.categoryIds);
 
-    if (existingPhotoByKey.has(key)) {
+    const matchIdx = existingPhotoByKey.has(key)
+      ? existingPhotoByKey.get(key)!
+      : fp && existingPhotoByFingerprint.has(fp)
+      ? existingPhotoByFingerprint.get(fp)!
+      : -1;
+
+    if (matchIdx >= 0) {
       skippedDuplicates++;
-      // If transferring a virtual folder and photo already exists in target, attach virtual membership
-      if (isVirtualRoot && mappedVirtualIds && mappedVirtualIds.length > 0) {
-        const idx = existingPhotoByKey.get(key)!;
-        const curr = nextTargetPhotos[idx];
-        const mergedVids = Array.from(new Set([...(curr.virtualFolderIds || []), ...mappedVirtualIds]));
-        nextTargetPhotos[idx] = { ...curr, virtualFolderIds: mergedVids };
+      const curr = nextTargetPhotos[matchIdx];
+      const mergedVids =
+        isVirtualRoot && mappedVirtualIds && mappedVirtualIds.length > 0
+          ? Array.from(new Set([...(curr.virtualFolderIds || []), ...mappedVirtualIds]))
+          : curr.virtualFolderIds;
+      const mergedCats = Array.from(new Set([...(curr.categoryIds || []), ...mappedCatIds]));
+      if (mergedCats.length > (curr.categoryIds?.length || 0)) {
+        mergedTagsCount += mergedCats.length - (curr.categoryIds?.length || 0);
       }
+      const mergedRating = Math.max(curr.rating || 0, p.rating || 0);
+      nextTargetPhotos[matchIdx] = {
+        ...curr,
+        categoryIds: mergedCats,
+        rating: mergedRating,
+        fileFingerprint: curr.fileFingerprint || fp,
+        ...(mergedVids ? { virtualFolderIds: mergedVids } : {}),
+      };
       continue;
     }
 
@@ -451,11 +516,16 @@ export function transferFolderIntoTargetProject(params: {
       id: nextPhotoId,
       sourceId: mappedSourceId,
       sourceLabel: clonedSources.find((s) => s.id === mappedSourceId)?.name || rootFolder.name,
+      categoryIds: mappedCatIds.length > 0 ? mappedCatIds : p.categoryIds,
+      fileFingerprint: fp,
       ...(mappedVirtualIds && mappedVirtualIds.length > 0
         ? { virtualFolderIds: mappedVirtualIds }
         : { virtualFolderIds: undefined }),
     };
     existingPhotoByKey.set(key, nextTargetPhotos.length);
+    if (fp && !existingPhotoByFingerprint.has(fp)) {
+      existingPhotoByFingerprint.set(fp, nextTargetPhotos.length);
+    }
     nextTargetPhotos.push(cloned);
     addedPhotosCount++;
   }
@@ -463,6 +533,7 @@ export function transferFolderIntoTargetProject(params: {
   return {
     nextTargetProject: {
       ...targetProject,
+      categories: nextTargetCategories,
       sources: [...targetSources, ...clonedSources],
       photos: nextTargetPhotos,
       focusedPhotoId: targetProject.focusedPhotoId || nextTargetPhotos[0]?.id || null,
@@ -472,6 +543,7 @@ export function transferFolderIntoTargetProject(params: {
     transferredSourceIds: Array.from(transferIds),
     addedPhotosCount,
     skippedDuplicates,
+    mergedTagsCount,
     rootFolderName: rootFolder.name,
   };
 }

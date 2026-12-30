@@ -128,6 +128,10 @@ export interface PhotoAsset {
   extractedJpegSize?: number;
   isSample?: boolean;
   sampleSeed?: number;
+  /** Deterministic file-bound identity (basename|ext|fileSize|dateOrMtime) surviving folder moves */
+  fileFingerprint?: string;
+  /** Optional EXIF DateTimeOriginal string used inside fileFingerprint when available */
+  exifDateTimeOriginal?: string;
   /** Owning input source ID inside a multi-source project */
   sourceId?: string;
   /** Display label of the owning input source (folder or batch name) */
@@ -372,6 +376,10 @@ export interface StudioProject {
   thumbnailSize?: number;
   /** Relative subfolder paths rejected by the user during smart Resync so they are not prompted again */
   rejectedSubfolders?: string[];
+  /** Canonical paths / fingerprints of photos explicitly excluded from Resync */
+  rejectedPhotoKeys?: string[];
+  /** File-fingerprint-keyed metadata so tags/ratings survive folder moves and cross-project transfers */
+  tagBindings?: Record<string, { categoryIds: string[]; rating?: number; rejected?: boolean }>;
   focusedPhotoId: string | null;
   orientationSchemaVersion?: number;
   createdAt: number;
@@ -397,6 +405,8 @@ export interface LumiRawProjectFile {
     excludedCategoryIds?: string[];
     rejectedSubfolders?: string[];
     orientationSchemaVersion?: number;
+    /** File-fingerprint-keyed tag/rating/rejected metadata so tags survive moves & re-indexing */
+    tagBindings?: Record<string, { categoryIds: string[]; rating?: number; rejected?: boolean }>;
   };
   sources: Array<{
     id: string;
@@ -616,4 +626,6 @@ export interface DiscoveredSubfolder {
     lastModified: number;
     diskPath: string;
   }>;
+  /** True when this subfolder was previously excluded/rejected during an earlier Resync */
+  isPreviouslyRejected?: boolean;
 }

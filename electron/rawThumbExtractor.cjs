@@ -1118,12 +1118,20 @@ async function extractRawThumbnailFromDisk(filePath, options = {}) {
     try {
       fh = await fs.promises.open(filePath, 'r');
       const stat = await fh.stat();
-      if (!stat.isFile() || stat.size < 64) {
+      const MAX_SAFE_RAW_FILE_BYTES = 512 * 1024 * 1024;
+      if (!stat.isFile() || !Number.isFinite(stat.size) || stat.size < 64) {
         return { ok: false, format, error: 'File is empty or not a regular file' };
       }
+      if (stat.size > MAX_SAFE_RAW_FILE_BYTES) {
+        return { ok: false, format, error: `File exceeds safe extraction limit (${stat.size} bytes)` };
+      }
 
-      const magicBuf = Buffer.allocUnsafe(Math.min(16, stat.size));
-      const mr = await fh.read(magicBuf, 0, magicBuf.length, 0);
+      const magicLen = Math.min(16, stat.size);
+      const magicBuf = Buffer.alloc(magicLen);
+      const mr = await fh.read(magicBuf, 0, magicLen, 0);
+      if (mr.bytesRead < 4) {
+        return { ok: false, format, error: 'Truncated RAW file header' };
+      }
       const magicSlice = magicBuf.subarray(0, mr.bytesRead);
       const magicAscii = magicSlice.toString('ascii', 0, Math.min(16, magicSlice.length));
 

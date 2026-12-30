@@ -46,10 +46,10 @@ function makeTimeoutError(taskId: string, timeoutMs: number): Error {
 }
 
 export function createPrioritizedQueue<T = unknown>(
-  maxConcurrency = 3,
+  maxConcurrency = 4,
   options?: PrioritizedQueueOptions
 ): PrioritizedQueueController<T> {
-  let safeLimit = Math.max(1, Math.min(3, Math.floor(maxConcurrency) || 3));
+  let safeLimit = Math.max(1, Math.min(4, Math.floor(maxConcurrency) || 4));
   const perTaskTimeoutMs =
     typeof options?.perTaskTimeoutMs === 'number' && options.perTaskTimeoutMs > 0
       ? Math.floor(options.perTaskTimeoutMs)
@@ -258,7 +258,7 @@ export function createPrioritizedQueue<T = unknown>(
     },
 
     setMaxConcurrency(limit) {
-      safeLimit = Math.max(1, Math.min(3, Math.floor(limit) || 3));
+      safeLimit = Math.max(1, Math.min(4, Math.floor(limit) || 4));
       pump();
     },
 

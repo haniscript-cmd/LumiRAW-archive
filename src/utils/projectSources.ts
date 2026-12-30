@@ -1,5 +1,6 @@
 import { DiscoveredSubfolder, PhotoAsset, ProjectSource } from '../types/studio';
 import { repairCorruptedRawFilenames } from './orientationMigration';
+import { computeFileFingerprint, FileTagBinding } from './cullingLogic';
 
 export function createProjectSource(params: {
   id?: string;
@@ -1551,11 +1552,30 @@ export interface IncrementalResyncDiffResult {
   newlyAdded: PhotoAsset[];
   modifiedPhotos: PhotoAsset[];
   removedPhotos: PhotoAsset[];
+  excludedByRejection: PhotoAsset[];
+  relinkedByFingerprintCount: number;
   unchangedCount: number;
   preservedCount: number;
   reboundPathCount: number;
   prunedCount: number;
   isNoOp: boolean;
+}
+
+function normalizeRelFolderForMatch(raw?: string | null): string {
+  if (!raw) return '';
+  return raw
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/\/+/g, '/')
+    .replace(/^\/+|\/+$/g, '')
+    .toLowerCase();
+}
+
+function extractRelativeFolderKey(photo: PhotoAsset): string {
+  const rel = (photo.relativePath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const idx = rel.lastIndexOf('/');
+  if (idx <= 0) return '';
+  return normalizeRelFolderForMatch(rel.slice(0, idx));
 }
 
 /**
@@ -1564,7 +1584,10 @@ export interface IncrementalResyncDiffResult {
  *   and `lastModified` -> preserves exact object reference (never re-ingests / never re-queues).
  * - **Modified**: canonical path matches, but `fileSize` or `lastModified` changed -> updates
  *   in place and flags for single-pass thumbnail refresh.
- * - **New**: canonical path does not exist anywhere in the project -> added once.
+ * - **New**: canonical path does not exist anywhere in the project -> added once (unless inside
+ *   a previously rejected subfolder or matching rejectedPhotoKeys).
+ * - **Relocated**: if a new file's `fileFingerprint` matches `tagBindings` or a missing photo
+ *   being pruned in this same pass, automatically retains all tags, rating, and rejected state.
  * - **Missing**: tracked under `rootDiskPath` (or `sourceId`) but no longer on disk -> pruned
  *   and returned in `removedPhotos` so caller can revoke their Blob URLs cleanly.
  */
@@ -1573,12 +1596,47 @@ export function computeIncrementalResyncDiff(
   freshAssets: PhotoAsset[],
   sourceId: string,
   sourceLabel: string,
-  options?: { rootDiskPath?: string; pruneMissingInSource?: boolean }
+  options?: {
+    rootDiskPath?: string;
+    pruneMissingInSource?: boolean;
+    rejectedSubfolders?: string[];
+    rejectedPhotoKeys?: string[];
+    tagBindings?: Record<string, FileTagBinding>;
+  }
 ): IncrementalResyncDiffResult {
   const normRoot = options?.rootDiskPath
     ? normalizeCanonicalDiskPath(options.rootDiskPath).replace(/\/+$/, '')
     : '';
   const rootPrefix = normRoot ? `${normRoot}/` : '';
+
+  const rejectedSubSet = new Set(
+    (options?.rejectedSubfolders || []).map((s) => normalizeRelFolderForMatch(s)).filter(Boolean)
+  );
+  const rejectedPhotoSet = new Set(
+    (options?.rejectedPhotoKeys || []).map((s) => s.trim().toLowerCase()).filter(Boolean)
+  );
+
+  const isInRejectedSubfolder = (photo: PhotoAsset): boolean => {
+    if (rejectedSubSet.size === 0) return false;
+    const relFolder = extractRelativeFolderKey(photo);
+    if (!relFolder) return false;
+    if (rejectedSubSet.has(relFolder)) return true;
+    for (const rej of rejectedSubSet) {
+      if (relFolder.startsWith(`${rej}/`)) return true;
+    }
+    return false;
+  };
+
+  const isPhotoExplicitlyRejected = (photo: PhotoAsset): boolean => {
+    if (rejectedPhotoSet.size === 0) return false;
+    const fp = (photo.fileFingerprint || computeFileFingerprint(photo)).toLowerCase();
+    if (fp && rejectedPhotoSet.has(fp)) return true;
+    for (const raw of [photo.filePath, photo.nefPath, photo.jpgPath]) {
+      const nc = normalizeCanonicalDiskPath(raw);
+      if (nc && rejectedPhotoSet.has(nc)) return true;
+    }
+    return false;
+  };
 
   const isInsideRoot = (p: PhotoAsset): boolean => {
     if (!rootPrefix) return p.sourceId === sourceId;
@@ -1591,9 +1649,14 @@ export function computeIncrementalResyncDiff(
   };
 
   const existingByCanonical = new Map<string, PhotoAsset>();
+  const existingByFingerprint = new Map<string, PhotoAsset>();
   const existingIds = new Set<string>();
   for (const p of existingPhotos) {
     existingIds.add(p.id);
+    const fp = p.fileFingerprint || computeFileFingerprint(p);
+    if (fp && !existingByFingerprint.has(fp)) {
+      existingByFingerprint.set(fp, p);
+    }
     for (const k of [
       normalizeCanonicalDiskPath(p.filePath),
       normalizeCanonicalDiskPath(p.nefPath),
@@ -1610,8 +1673,12 @@ export function computeIncrementalResyncDiff(
   const updatedById = new Map<string, PhotoAsset>();
   const newlyAdded: PhotoAsset[] = [];
   const modifiedPhotos: PhotoAsset[] = [];
+  const excludedByRejection: PhotoAsset[] = [];
   let unchangedCount = 0;
   let reboundPathCount = 0;
+  let relinkedByFingerprintCount = 0;
+
+  const tagBindingsMap = options?.tagBindings || {};
 
   for (const fresh of freshAssets) {
     const freshKeys = [
@@ -1624,6 +1691,10 @@ export function computeIncrementalResyncDiff(
       continue;
     }
     for (const k of freshKeys) seenFreshCanonical.add(k);
+
+    const freshFp = fresh.fileFingerprint || computeFileFingerprint(fresh);
+    const freshWithFp: PhotoAsset =
+      freshFp && !fresh.fileFingerprint ? { ...fresh, fileFingerprint: freshFp } : fresh;
 
     let existing: PhotoAsset | undefined;
     for (const k of freshKeys) {
@@ -1679,6 +1750,7 @@ export function computeIncrementalResyncDiff(
         ...(nextNefPath ? { nefPath: nextNefPath } : {}),
         ...(nextJpgPath ? { jpgPath: nextJpgPath } : {}),
         ...(fresh.relativePath ? { relativePath: fresh.relativePath } : {}),
+        ...(freshFp && !existing.fileFingerprint ? { fileFingerprint: freshFp } : {}),
         displayFilename: nextDisplayFilename,
         nefFilename: nextNefFilename,
         jpgFilename: nextJpgFilename,
@@ -1700,18 +1772,87 @@ export function computeIncrementalResyncDiff(
       continue;
     }
 
-    let finalId = fresh.id;
-    if (existingIds.has(finalId)) finalId = `${sourceId}::${fresh.id}`;
+    // Isolate previously rejected subfolders and explicitly rejected photo keys
+    if (isInRejectedSubfolder(freshWithFp) || isPhotoExplicitlyRejected(freshWithFp)) {
+      excludedByRejection.push(freshWithFp);
+      continue;
+    }
+
+    // Carry over tags/rating/rejected state across folder relocation via fileFingerprint
+    let carriedCategoryIds = freshWithFp.categoryIds;
+    let carriedRating = freshWithFp.rating;
+    let carriedRejected = freshWithFp.rejected;
+    let carriedRotation = freshWithFp.rotation || 0;
+    let didRelink = false;
+
+    const bound = freshFp ? tagBindingsMap[freshFp] : undefined;
+    const relocatedMatch =
+      freshFp && existingByFingerprint.has(freshFp)
+        ? existingByFingerprint.get(freshFp)
+        : undefined;
+
+    if (bound) {
+      if (bound.categoryIds.length > 0 && carriedCategoryIds.length === 0) {
+        carriedCategoryIds = [...bound.categoryIds];
+        didRelink = true;
+      }
+      if ((bound.rating ?? 0) > carriedRating) {
+        carriedRating = bound.rating ?? 0;
+        didRelink = true;
+      }
+      if (bound.rejected && !carriedRejected) {
+        carriedRejected = true;
+        didRelink = true;
+      }
+      if (bound.rotation && !carriedRotation) {
+        carriedRotation = bound.rotation;
+        didRelink = true;
+      }
+    }
+
+    if (relocatedMatch && !matchedExistingIds.has(relocatedMatch.id)) {
+      const mergedCatIds = Array.from(
+        new Set([...carriedCategoryIds, ...relocatedMatch.categoryIds])
+      );
+      if (mergedCatIds.length > carriedCategoryIds.length) {
+        carriedCategoryIds = mergedCatIds;
+        didRelink = true;
+      }
+      if (relocatedMatch.rating > carriedRating) {
+        carriedRating = relocatedMatch.rating;
+        didRelink = true;
+      }
+      if (relocatedMatch.rejected && !carriedRejected) {
+        carriedRejected = true;
+        didRelink = true;
+      }
+      if (relocatedMatch.rotation && !carriedRotation) {
+        carriedRotation = relocatedMatch.rotation;
+        didRelink = true;
+      }
+    }
+
+    if (didRelink) {
+      relinkedByFingerprintCount++;
+    }
+
+    let finalId = freshWithFp.id;
+    if (existingIds.has(finalId)) finalId = `${sourceId}::${freshWithFp.id}`;
     let attempt = 1;
     while (existingIds.has(finalId)) {
-      finalId = `${sourceId}::${fresh.id}_${attempt++}`;
+      finalId = `${sourceId}::${freshWithFp.id}_${attempt++}`;
     }
     existingIds.add(finalId);
     const added: PhotoAsset = {
-      ...fresh,
+      ...freshWithFp,
       id: finalId,
       sourceId,
       sourceLabel,
+      categoryIds: carriedCategoryIds,
+      rating: carriedRating,
+      rejected: carriedRejected,
+      rotation: carriedRotation,
+      ...(freshFp ? { fileFingerprint: freshFp } : {}),
     };
     for (const k of freshKeys) existingByCanonical.set(k, added);
     newlyAdded.push(added);
@@ -1746,6 +1887,8 @@ export function computeIncrementalResyncDiff(
       newlyAdded: [],
       modifiedPhotos: [],
       removedPhotos: [],
+      excludedByRejection,
+      relinkedByFingerprintCount: 0,
       unchangedCount,
       preservedCount: unchangedCount,
       reboundPathCount: 0,
@@ -1763,6 +1906,8 @@ export function computeIncrementalResyncDiff(
     newlyAdded,
     modifiedPhotos,
     removedPhotos,
+    excludedByRejection,
+    relinkedByFingerprintCount,
     unchangedCount,
     preservedCount: matchedExistingIds.size,
     reboundPathCount,

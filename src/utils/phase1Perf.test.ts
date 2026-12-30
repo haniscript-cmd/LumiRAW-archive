@@ -4,23 +4,23 @@ import { clampWorkerPoolSize } from './nefExtractor';
 import { createPrioritizedQueue } from './thumbQueue';
 import { BoundedFullResCache, withTimeout } from './rawPreviewCache';
 
-test('clampWorkerPoolSize strictly caps pool size to 2-3 reusable workers by default', () => {
-  assert.equal(clampWorkerPoolSize(undefined, 16), 3);
-  assert.equal(clampWorkerPoolSize(undefined, 8), 3);
-  assert.equal(clampWorkerPoolSize(undefined, 6), 3);
-  assert.equal(clampWorkerPoolSize(undefined, 4), 2);
-  assert.equal(clampWorkerPoolSize(undefined, 2), 2);
-  assert.equal(clampWorkerPoolSize(10, 16), 3);
+test('clampWorkerPoolSize caps pool size up to 4 reusable workers by default', () => {
+  assert.equal(clampWorkerPoolSize(undefined, 16), 4);
+  assert.equal(clampWorkerPoolSize(undefined, 8), 4);
+  assert.equal(clampWorkerPoolSize(undefined, 6), 4);
+  assert.equal(clampWorkerPoolSize(undefined, 4), 3);
+  assert.equal(clampWorkerPoolSize(undefined, 2), 3);
+  assert.equal(clampWorkerPoolSize(10, 16), 4);
   assert.equal(clampWorkerPoolSize(0, 16), 1);
   assert.equal(clampWorkerPoolSize(2, 16), 2);
 });
 
-test('createPrioritizedQueue defaults to 3, clamps maxConcurrency to 3, and pauses/resumes cleanly', async () => {
+test('createPrioritizedQueue defaults to 4, clamps maxConcurrency to 4, and pauses/resumes cleanly', async () => {
   const queue = createPrioritizedQueue<number>();
-  assert.equal(queue.getStats().maxConcurrency, 3);
+  assert.equal(queue.getStats().maxConcurrency, 4);
 
   queue.setMaxConcurrency(12);
-  assert.equal(queue.getStats().maxConcurrency, 3);
+  assert.equal(queue.getStats().maxConcurrency, 4);
 
   queue.setPaused(true);
   assert.equal(queue.isPaused(), true);

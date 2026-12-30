@@ -138,6 +138,7 @@ function getNativeLogsApi() {
           detail?: string;
         }>>;
         clear: () => Promise<boolean>;
+        flushNow?: () => Promise<{ ok: boolean; path?: string }>;
         openFolder: () => Promise<boolean>;
         exportToFile: (content: string) => Promise<{ ok: boolean; path?: string; canceled?: boolean }>;
         onEntry: (callback: (entry: {
@@ -352,6 +353,16 @@ export async function openLogsFolder(): Promise<boolean> {
     return await api.openFolder();
   } catch {
     return false;
+  }
+}
+
+export async function flushSessionLogsNow(): Promise<{ ok: boolean; path?: string }> {
+  const api = getNativeLogsApi();
+  if (!api || typeof api.flushNow !== 'function') return { ok: false };
+  try {
+    return await api.flushNow();
+  } catch {
+    return { ok: false };
   }
 }
 

@@ -295,6 +295,102 @@ export function normalizePhotoDedupKey(photo: {
   return `sig:${photo.displayFilename.trim().toLowerCase()}::${photo.fileSize || 0}::${mod}`;
 }
 
+export interface FileTagBinding {
+  categoryIds: string[];
+  rating?: number;
+  rejected?: boolean;
+  rotation?: number;
+}
+
+/**
+ * Computes a deterministic file-bound identity that survives folder relocations and
+ * re-indexing across projects: `basename|ext|fileSize|(exifDateTimeOriginal || lastModified)`.
+ * Falls back to canonical disk path if size and timestamp are both unavailable.
+ */
+export function computeFileFingerprint(photo: {
+  basename?: string;
+  displayFilename?: string;
+  rawExtension?: string;
+  format?: string;
+  fileSize?: number;
+  lastModified?: number;
+  exifDateTimeOriginal?: string;
+  filePath?: string;
+  nefPath?: string;
+  jpgPath?: string;
+}): string {
+  const display = (photo.displayFilename || '').trim();
+  const baseRaw =
+    (photo.basename || '').trim() ||
+    (display.includes('.') ? display.slice(0, display.lastIndexOf('.')) : display);
+  const basename = baseRaw.toLowerCase();
+  const extFromName = display.includes('.') ? display.slice(display.lastIndexOf('.') + 1) : '';
+  const ext = (photo.rawExtension || extFromName || photo.format || '').trim().toLowerCase();
+  const size = typeof photo.fileSize === 'number' && Number.isFinite(photo.fileSize) && photo.fileSize > 0
+    ? Math.floor(photo.fileSize)
+    : 0;
+  const dateToken = (photo.exifDateTimeOriginal || '').trim().toLowerCase();
+  const mtime = typeof photo.lastModified === 'number' && Number.isFinite(photo.lastModified) && photo.lastModified > 0
+    ? Math.floor(photo.lastModified)
+    : 0;
+  const timePart = dateToken || (mtime > 0 ? String(mtime) : '');
+
+  if (basename && (size > 0 || timePart)) {
+    return `${basename}|${ext}|${size}|${timePart}`;
+  }
+
+  const disk = normalizeDiskPathForDedup(photo.filePath || photo.nefPath || photo.jpgPath);
+  if (disk) return `path:${disk}`;
+  return `${basename}|${ext}|${size}|${timePart}`;
+}
+
+export function buildTagBindingsMap(
+  photos: PhotoAsset[],
+  existing?: Record<string, FileTagBinding>
+): Record<string, FileTagBinding> {
+  const next: Record<string, FileTagBinding> = existing ? { ...existing } : {};
+  for (const p of photos) {
+    const hasMeta =
+      (Array.isArray(p.categoryIds) && p.categoryIds.length > 0) ||
+      (p.rating || 0) > 0 ||
+      Boolean(p.rejected) ||
+      (p.rotation || 0) !== 0;
+    if (!hasMeta) continue;
+    const fp = p.fileFingerprint || computeFileFingerprint(p);
+    if (!fp) continue;
+    next[fp] = {
+      categoryIds: Array.isArray(p.categoryIds) ? [...p.categoryIds] : [],
+      rating: p.rating || 0,
+      rejected: Boolean(p.rejected),
+      rotation: p.rotation || 0,
+    };
+  }
+  return next;
+}
+
+/**
+ * Always computes the next photo index strictly AFTER the highest index in the current
+ * selection (so reverse Shift+Select from index 20 up to 15 advances to 21, never 16).
+ */
+export function computeNextIndexAfterBatchAdvance(
+  filteredPhotos: ReadonlyArray<{ id: string }>,
+  selectedIds: ReadonlySet<string> | ReadonlyArray<string>,
+  fallbackIndex = 0
+): number {
+  if (filteredPhotos.length === 0) return -1;
+  const set = selectedIds instanceof Set ? selectedIds : new Set(selectedIds);
+  let maxIdx = -1;
+  for (let i = 0; i < filteredPhotos.length; i++) {
+    if (set.has(filteredPhotos[i].id)) {
+      maxIdx = i;
+    }
+  }
+  if (maxIdx === -1) {
+    maxIdx = Math.max(0, Math.min(filteredPhotos.length - 1, fallbackIndex));
+  }
+  return Math.min(filteredPhotos.length - 1, maxIdx + 1);
+}
+
 function makeUniqueAssetId(baseKey: string): string {
   const cleanKey = baseKey.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'photo';
   const rand = Math.random().toString(36).slice(2, 7);

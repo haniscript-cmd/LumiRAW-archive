@@ -49,6 +49,7 @@ interface HoldToTagHudProps {
   onCancelFrozen: () => void;
   onOpenQuickCreateTag: () => void;
   onAddToRawQueue?: () => void;
+  onReorderCategories?: (fromIndex: number, toIndex: number) => void;
 }
 
 const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
@@ -73,6 +74,7 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
   onCancelFrozen,
   onOpenQuickCreateTag,
   onAddToRawQueue,
+  onReorderCategories,
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -83,10 +85,134 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
     vh: number;
   }>({ grid: null, loupe: null, vw: 1440, vh: 900 });
 
+  // Dual-zone drag state: reorder (number badge / Alt+Drag) vs paint-select (plain row sweep)
+  const [reorderDragState, setReorderDragState] = useState<{
+    fromIndex: number;
+    overIndex: number;
+  } | null>(null);
+  const reorderDragRef = useRef<{ fromIndex: number; overIndex: number } | null>(null);
+  const paintStateRef = useRef<{
+    startCatId: string;
+    targetAdd: boolean;
+    active: boolean;
+    paintedIds: Set<string>;
+  } | null>(null);
+  const suppressNextClickRef = useRef(false);
+
   const filteredCategories = useMemo(
     () => (visible ? filterCategoriesByPrefix(categories, searchQuery) : []),
     [visible, categories, searchQuery]
   );
+
+  // Clean up any in-flight drag/paint state if HUD hides
+  useEffect(() => {
+    if (!visible) {
+      reorderDragRef.current = null;
+      paintStateRef.current = null;
+      setReorderDragState(null);
+      suppressNextClickRef.current = false;
+    }
+  }, [visible]);
+
+  // Keep latest callbacks/state in refs for window pointermove/pointerup listeners
+  const latestToggleRef = useRef(onToggleCategory);
+  latestToggleRef.current = onToggleCategory;
+  const latestReorderRef = useRef(onReorderCategories);
+  latestReorderRef.current = onReorderCategories;
+  const latestTargetPhotosRef = useRef(targetPhotos);
+  latestTargetPhotosRef.current = targetPhotos;
+  const latestStagedRef = useRef(stagedPhotoCategories);
+  latestStagedRef.current = stagedPhotoCategories;
+  const latestFrozenRef = useRef(frozen);
+  latestFrozenRef.current = frozen;
+
+  useEffect(() => {
+    if (!visible) return;
+    const isCatFullyAssigned = (catId: string): boolean => {
+      const photosNow = latestTargetPhotosRef.current;
+      const stagedNow = latestStagedRef.current;
+      const frozenNow = latestFrozenRef.current;
+      return photosNow.every((p) => {
+        const ids = frozenNow && stagedNow && stagedNow[p.id] ? stagedNow[p.id] : p.categoryIds;
+        return ids.includes(catId);
+      });
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      const hitEl = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
+      const rowBtn = hitEl?.closest('[data-hud-tag-row="true"]') as HTMLElement | null;
+
+      if (reorderDragRef.current) {
+        if (rowBtn) {
+          const idxAttr = rowBtn.getAttribute('data-hud-tag-index');
+          const overIdx = idxAttr !== null ? Number(idxAttr) : -1;
+          if (!Number.isNaN(overIdx) && overIdx >= 0 && overIdx !== reorderDragRef.current.overIndex) {
+            reorderDragRef.current = {
+              fromIndex: reorderDragRef.current.fromIndex,
+              overIndex: overIdx,
+            };
+            setReorderDragState({ ...reorderDragRef.current });
+          }
+        }
+        return;
+      }
+
+      const paint = paintStateRef.current;
+      if (!paint || !rowBtn) return;
+      const catId = rowBtn.getAttribute('data-hud-tag-cat-id');
+      if (!catId) return;
+
+      if (!paint.active) {
+        if (catId === paint.startCatId) return;
+        paint.active = true;
+        suppressNextClickRef.current = true;
+        if (!paint.paintedIds.has(paint.startCatId)) {
+          paint.paintedIds.add(paint.startCatId);
+          if (isCatFullyAssigned(paint.startCatId) !== paint.targetAdd) {
+            latestToggleRef.current(paint.startCatId);
+          }
+        }
+      }
+
+      if (!paint.paintedIds.has(catId)) {
+        paint.paintedIds.add(catId);
+        if (isCatFullyAssigned(catId) !== paint.targetAdd) {
+          latestToggleRef.current(catId);
+        }
+      }
+    };
+
+    const handlePointerUp = () => {
+      if (reorderDragRef.current) {
+        const { fromIndex, overIndex } = reorderDragRef.current;
+        reorderDragRef.current = null;
+        setReorderDragState(null);
+        suppressNextClickRef.current = true;
+        if (fromIndex !== overIndex && latestReorderRef.current) {
+          latestReorderRef.current(fromIndex, overIndex);
+        }
+      }
+      if (paintStateRef.current) {
+        const wasActive = paintStateRef.current.active;
+        paintStateRef.current = null;
+        if (wasActive) {
+          suppressNextClickRef.current = true;
+          window.setTimeout(() => {
+            suppressNextClickRef.current = false;
+          }, 0);
+        }
+      }
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerUp);
+    };
+  }, [visible]);
 
   // Measure Split Grid & Loupe rects dynamically inside useLayoutEffect with ResizeObserver
   // + rAF fallback so the VERY FIRST open in Split + single-selection centers over Grid
@@ -545,74 +671,139 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
                     !allHave &&
                     targetPhotos.some((p) => getEffectiveCategoryIds(p).includes(cat.id));
 
+                  const canReorder = !isSearching && Boolean(onReorderCategories);
+                  const isBeingDragged = reorderDragState?.fromIndex === idx;
+                  const showDropBefore =
+                    reorderDragState !== null &&
+                    reorderDragState.overIndex === idx &&
+                    reorderDragState.fromIndex > idx;
+                  const showDropAfter =
+                    reorderDragState !== null &&
+                    reorderDragState.overIndex === idx &&
+                    reorderDragState.fromIndex < idx;
+
                   const rowStyle: React.CSSProperties = allHave
                     ? {
                         backgroundColor: 'color-mix(in srgb, var(--st-accent) 13%, var(--st-bg-elevated))',
                         borderColor: 'var(--st-accent)',
                         color: 'var(--st-text-primary)',
+                        opacity: isBeingDragged ? 0.45 : 1,
                       }
                     : someHave
                       ? {
                           backgroundColor: 'color-mix(in srgb, var(--st-accent) 6%, var(--st-bg-elevated))',
                           borderColor: 'color-mix(in srgb, var(--st-accent) 55%, transparent)',
                           color: 'var(--st-text-primary)',
+                          opacity: isBeingDragged ? 0.45 : 1,
                         }
                       : {
                           backgroundColor: 'color-mix(in srgb, var(--st-bg-elevated) 62%, transparent)',
                           borderColor: 'var(--st-border)',
                           color: 'var(--st-text-secondary)',
+                          opacity: isBeingDragged ? 0.45 : 1,
                         };
 
                   return (
-                    <button
-                      key={cat.id}
-                      type="button"
-                      aria-pressed={allHave}
-                      data-active={allHave ? 'true' : someHave ? 'mixed' : 'false'}
-                      data-testid={`hud-tag-btn-${cat.id}`}
-                      onClick={() => onToggleCategory(cat.id)}
-                      style={rowStyle}
-                      className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer hover:border-[var(--st-border-strong)]"
-                    >
-                      <div className="flex items-center gap-2 min-w-0 flex-1">
-                        <span
-                          className="w-5 h-5 rounded bg-[var(--st-bg-input,#0F1012)] border font-mono text-[10px] font-semibold flex items-center justify-center shrink-0 tabular-nums"
-                          style={{
-                            borderColor: allHave ? 'var(--st-accent)' : 'var(--st-border)',
-                            color: allHave
-                              ? 'var(--st-accent)'
-                              : quickKey !== null
-                                ? 'var(--st-text-primary)'
-                                : 'var(--st-text-muted)',
-                          }}
-                        >
-                          {quickKey !== null ? quickKey : idx + 1}
-                        </span>
-                        <TagAvatar category={cat} size="sm" shape="circle" />
-                        <span className="text-xs font-medium leading-snug break-words min-w-0 flex-1">
-                          {cat.name}
-                        </span>
-                      </div>
-
-                      {allHave ? (
-                        <span
+                    <div key={cat.id} className="relative">
+                      {showDropBefore && (
+                        <div
                           aria-hidden="true"
-                          className="w-4 h-4 rounded-full flex items-center justify-center shrink-0"
-                          style={{
-                            backgroundColor: 'var(--st-accent)',
-                            color: 'var(--st-accent-contrast, #0F1012)',
-                          }}
-                        >
-                          <Check className="w-2.5 h-2.5 stroke-[3]" />
-                        </span>
-                      ) : someHave ? (
-                        <span
-                          aria-hidden="true"
-                          className="w-2 h-2 rounded-full shrink-0 mr-1"
+                          className="absolute -top-0.5 left-1 right-1 h-0.5 rounded-full pointer-events-none z-10"
                           style={{ backgroundColor: 'var(--st-accent)' }}
                         />
-                      ) : null}
-                    </button>
+                      )}
+                      <button
+                        type="button"
+                        data-hud-tag-row="true"
+                        data-hud-tag-index={idx}
+                        data-hud-tag-cat-id={cat.id}
+                        aria-pressed={allHave}
+                        data-active={allHave ? 'true' : someHave ? 'mixed' : 'false'}
+                        data-testid={`hud-tag-btn-${cat.id}`}
+                        onPointerDown={(e) => {
+                          if (e.button !== 0) return;
+                          const targetEl = e.target as HTMLElement | null;
+                          const hitHandle = Boolean(targetEl?.closest('[data-hud-reorder-handle="true"]'));
+                          if (canReorder && (hitHandle || e.altKey)) {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            reorderDragRef.current = { fromIndex: idx, overIndex: idx };
+                            setReorderDragState({ fromIndex: idx, overIndex: idx });
+                            return;
+                          }
+                          suppressNextClickRef.current = false;
+                          paintStateRef.current = {
+                            startCatId: cat.id,
+                            targetAdd: !allHave,
+                            active: false,
+                            paintedIds: new Set(),
+                          };
+                        }}
+                        onClick={() => {
+                          if (suppressNextClickRef.current) {
+                            suppressNextClickRef.current = false;
+                            return;
+                          }
+                          onToggleCategory(cat.id);
+                        }}
+                        style={rowStyle}
+                        className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer hover:border-[var(--st-border-strong)] select-none"
+                      >
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                          <span
+                            data-hud-reorder-handle="true"
+                            title={
+                              canReorder
+                                ? 'Drag number badge (or Alt+Drag row) to reorder'
+                                : undefined
+                            }
+                            className={`w-5 h-5 rounded bg-[var(--st-bg-input,#0F1012)] border font-mono text-[10px] font-semibold flex items-center justify-center shrink-0 tabular-nums ${
+                              canReorder ? 'cursor-grab active:cursor-grabbing' : ''
+                            }`}
+                            style={{
+                              borderColor: allHave ? 'var(--st-accent)' : 'var(--st-border)',
+                              color: allHave
+                                ? 'var(--st-accent)'
+                                : quickKey !== null
+                                  ? 'var(--st-text-primary)'
+                                  : 'var(--st-text-muted)',
+                            }}
+                          >
+                            {quickKey !== null ? quickKey : idx + 1}
+                          </span>
+                          <TagAvatar category={cat} size="sm" shape="circle" />
+                          <span className="text-xs font-medium leading-snug break-words min-w-0 flex-1">
+                            {cat.name}
+                          </span>
+                        </div>
+
+                        {allHave ? (
+                          <span
+                            aria-hidden="true"
+                            className="w-4 h-4 rounded-full flex items-center justify-center shrink-0"
+                            style={{
+                              backgroundColor: 'var(--st-accent)',
+                              color: 'var(--st-accent-contrast, #0F1012)',
+                            }}
+                          >
+                            <Check className="w-2.5 h-2.5 stroke-[3]" />
+                          </span>
+                        ) : someHave ? (
+                          <span
+                            aria-hidden="true"
+                            className="w-2 h-2 rounded-full shrink-0 mr-1"
+                            style={{ backgroundColor: 'var(--st-accent)' }}
+                          />
+                        ) : null}
+                      </button>
+                      {showDropAfter && (
+                        <div
+                          aria-hidden="true"
+                          className="absolute -bottom-0.5 left-1 right-1 h-0.5 rounded-full pointer-events-none z-10"
+                          style={{ backgroundColor: 'var(--st-accent)' }}
+                        />
+                      )}
+                    </div>
                   );
                 })}
               </div>

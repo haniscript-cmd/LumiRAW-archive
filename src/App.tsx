@@ -75,16 +75,18 @@ import {
   WorkspaceId,
 } from './types/studio';
 import {
+  buildTagBindingsMap,
   computeFilteredPhotos,
   computeNextFocusAfterFilteredChange,
+  computeNextIndexAfterBatchAdvance,
   computeNextSelection,
   deletePhotosFromCatalog,
   FILE_INPUT_ACCEPT_STRING,
+  FileTagBinding,
   filterCategoriesByPrefix,
   isSupportedPhotoExtension,
   normalizeShortcutKey,
   pairFilesIntoAssets,
-  rankCategoriesForRapidHold,
   RawFileEntry,
   reorderCategories,
   resolveCategoryByQuickKey,
@@ -363,6 +365,8 @@ export default function App() {
   const [removableSourceIds, setRemovableSourceIds] = useState<Set<string>>(() => new Set());
   const [unseenSourceIds, setUnseenSourceIds] = useState<Set<string>>(() => new Set());
   const [rejectedSubfolders, setRejectedSubfolders] = useState<string[]>([]);
+  const [rejectedPhotoKeys, setRejectedPhotoKeys] = useState<string[]>([]);
+  const [baseTagBindings, setBaseTagBindings] = useState<Record<string, FileTagBinding>>({});
   const [pendingNewSubfolders, setPendingNewSubfolders] = useState<Array<{
     parentSource: ProjectSource;
     relativePath: string;
@@ -646,10 +650,10 @@ export default function App() {
     await native.updater.installUpdateNow();
   }, []);
 
-  // Bounded RAW thumbnail queue (strict max concurrency = 3) with viewport prioritization,
+  // Bounded RAW thumbnail queue (up to 4 concurrent slots) with viewport prioritization,
   // per-task 8000ms anti-stall watchdog, and project-scoped cancellation
   const rawThumbQueueRef = useRef(
-    createPrioritizedQueue<void>(3, {
+    createPrioritizedQueue<void>(4, {
       perTaskTimeoutMs: 8000,
       onTimeout: (taskId, timeoutMs, projectId) => {
         logWarn(
@@ -660,7 +664,15 @@ export default function App() {
     })
   );
   useEffect(() => {
-    const limit = studioSettings.rawPreviewConcurrency === 2 ? 2 : 3;
+    const hw = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4;
+    const limit =
+      studioSettings.rawPreviewConcurrency === 2
+        ? 2
+        : studioSettings.rawPreviewConcurrency === 4
+          ? 4
+          : hw >= 6
+            ? 4
+            : 3;
     rawThumbQueueRef.current.setMaxConcurrency(limit);
   }, [studioSettings.rawPreviewConcurrency]);
   const pendingPhotoDimsRef = useRef<Map<string, { width: number; height: number }>>(new Map());
@@ -931,7 +943,7 @@ export default function App() {
     };
   }, []);
 
-  // Clear Alt Hold-to-Tag state and pause background thumbnail work when window is hidden
+  // Clear Alt Hold-to-Tag state when window loses focus/visibility, while keeping background extraction running unpaused
   useEffect(() => {
     const clearAltHoldOnBlur = () => {
       altGraphHeldRef.current = false;
@@ -942,12 +954,10 @@ export default function App() {
     };
     const handleVisibilityChange = () => {
       const hidden = document.hidden || document.visibilityState === 'hidden';
-      rawThumbQueueRef.current.setPaused(hidden);
       if (hidden) {
         clearAltHoldOnBlur();
       }
     };
-    rawThumbQueueRef.current.setPaused(document.visibilityState === 'hidden');
     window.addEventListener('blur', clearAltHoldOnBlur);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
@@ -1004,6 +1014,8 @@ export default function App() {
             setDirHandle(targetProj.dirHandle || restored.dirHandle || null);
             setProjectSources(targetProj.sources || []);
             setRejectedSubfolders(targetProj.rejectedSubfolders || []);
+            setRejectedPhotoKeys(targetProj.rejectedPhotoKeys || []);
+            setBaseTagBindings(targetProj.tagBindings || {});
             setCategories(Array.isArray(targetProj.categories) ? targetProj.categories : []);
             setPhotos(targetProj.photos);
             setContactSheetCrops(targetProj.contactSheetCrops || {});
@@ -1101,6 +1113,12 @@ export default function App() {
     [projectSources, photos]
   );
 
+  // File-bound tag identity index keyed by durable fileFingerprint (survives moves/renames/relocations)
+  const liveTagBindings = useMemo(
+    () => buildTagBindingsMap(photos, baseTagBindings),
+    [photos, baseTagBindings]
+  );
+
   // Keep active project synchronized inside `projects` array ONLY when `photos` belongs to `activeProjectId`
   // (prevents Project B's tab/sidebar from briefly flashing Project A's photo count on tab switch)
   const syncedProjects = useMemo(() => {
@@ -1121,6 +1139,8 @@ export default function App() {
             selectedCategoryIds,
             excludedCategoryIds,
             rejectedSubfolders,
+            rejectedPhotoKeys,
+            tagBindings: liveTagBindings,
             focusedPhotoId: focusedPhotoIdRef.current,
           }
         : proj
@@ -1141,6 +1161,8 @@ export default function App() {
     selectedCategoryIds,
     excludedCategoryIds,
     rejectedSubfolders,
+    rejectedPhotoKeys,
+    liveTagBindings,
   ]);
 
   // Other projects that have tags — ONLY depends on `projects` & `activeProjectId`, never active project edits!
@@ -1666,6 +1688,8 @@ export default function App() {
         setDirHandle(target.dirHandle || null);
         setProjectSources(ensured.sources);
         setRejectedSubfolders(target.rejectedSubfolders || []);
+        setRejectedPhotoKeys(target.rejectedPhotoKeys || []);
+        setBaseTagBindings(target.tagBindings || {});
         setPendingNewSubfolders([]);
         setSelectedFolderIds([]);
         setFileTypeFilter({ kind: 'all' });
@@ -1741,6 +1765,8 @@ export default function App() {
         setDirHandle(null);
         setProjectSources([]);
         setRejectedSubfolders([]);
+        setRejectedPhotoKeys([]);
+        setBaseTagBindings({});
         setPendingNewSubfolders([]);
         setSelectedFolderIds([]);
         setFileTypeFilter({ kind: 'all' });
@@ -1883,6 +1909,7 @@ export default function App() {
         selectedCategoryIds: [],
         excludedCategoryIds: pf.project.excludedCategoryIds || [],
         rejectedSubfolders: pf.project.rejectedSubfolders || [],
+        tagBindings: pf.project.tagBindings || undefined,
         filterMode: pf.project.filterMode || 'all',
         viewMode: 'split',
         thumbnailSize: pf.project.thumbnailSize,
@@ -1902,6 +1929,8 @@ export default function App() {
       setDirHandle(null);
       setProjectSources(hydrated.sources || []);
       setRejectedSubfolders(hydrated.rejectedSubfolders || []);
+      setRejectedPhotoKeys(hydrated.rejectedPhotoKeys || []);
+      setBaseTagBindings(hydrated.tagBindings || {});
       setPendingNewSubfolders([]);
       setSelectedFolderIds([]);
       setFileTypeFilter({ kind: 'all' });
@@ -2115,6 +2144,8 @@ export default function App() {
           setDirHandle(nextActive.dirHandle || null);
           setProjectSources(ensured.sources);
           setRejectedSubfolders(nextActive.rejectedSubfolders || []);
+          setRejectedPhotoKeys(nextActive.rejectedPhotoKeys || []);
+          setBaseTagBindings(nextActive.tagBindings || {});
           setPendingNewSubfolders([]);
           setCategories(nextActive.categories);
           setPhotos(ensured.photos);
@@ -2341,10 +2372,8 @@ export default function App() {
     return counts;
   }, [photos]);
 
-  const rankedRapidHoldCategories = useMemo(
-    () => rankCategoriesForRapidHold(categories, photoCountByCategoryId),
-    [categories, photoCountByCategoryId]
-  );
+  // Keep Rapid Tag order strictly frozen to deterministic manual `categories` order (never auto-promote/reorder on use)
+  const rankedRapidHoldCategories = categories;
 
   // Keep Rapid Hold slot assignments (1..0) stable for the entire hold/freeze session so tags never jump mid-hold
   const isHudActive = isHoldingAlt || isHudFrozen;
@@ -2358,26 +2387,8 @@ export default function App() {
       ? holdCategoriesSnapshotRef.current
       : rankedRapidHoldCategories;
 
-  // Record tag usage & recency so Rapid Hold floats most-used / most-recent tags to the top
-  const recordCategoryUsage = useCallback((categoryIds: string[]) => {
-    if (categoryIds.length === 0) return;
-    const uniqueIds = Array.from(new Set(categoryIds));
-    const idOrder = new Map<string, number>();
-    uniqueIds.forEach((id, idx) => idOrder.set(id, idx));
-    const baseNow = Date.now();
-
-    setCategories((prev) =>
-      prev.map((c) => {
-        const offset = idOrder.get(c.id);
-        if (offset === undefined) return c;
-        return {
-          ...c,
-          usageCount: (c.usageCount || 0) + 1,
-          lastUsedAt: baseNow + offset,
-        };
-      })
-    );
-  }, []);
+  // No-op: tag order stays frozen after use; only explicit user drag-reorder changes priority & 1-9 bindings
+  const recordCategoryUsage = useCallback((_categoryIds: string[]) => {}, []);
 
   // Toggle category on active selection (stable identity)
   const handleToggleCategoryOnSelection = useCallback(
@@ -2819,10 +2830,23 @@ export default function App() {
       preHoldPhotoCategoriesRef.current = null;
 
       if (advanceToNext) {
-        navigateRelative(1);
+        const list = filteredPhotosRef.current;
+        if (list.length > 0) {
+          const nextIdx = computeNextIndexAfterBatchAdvance(
+            list,
+            selectedPhotoIdsRef.current,
+            focusedPhotoIndexRef.current
+          );
+          const nextPhoto = list[nextIdx];
+          if (nextPhoto) {
+            setFocusedPhotoId(nextPhoto.id);
+            setSelectedPhotoIds(new Set([nextPhoto.id]));
+            setLastAnchorId(nextPhoto.id);
+          }
+        }
       }
     },
-    [stagedPhotoCategories, navigateRelative, recordCategoryUsage, categories, recordCullingCommand]
+    [stagedPhotoCategories, recordCategoryUsage, categories, recordCullingCommand]
   );
 
   // Cancel Freeze mode WITHOUT applying staged tags (and revert any changes made during the same hold before freezing)
@@ -4463,6 +4487,9 @@ export default function App() {
           {
             rootDiskPath: normalizedSrcDiskRoot || options?.sourceDiskPath,
             pruneMissingInSource: Boolean(options?.sourceDiskPath),
+            rejectedSubfolders,
+            rejectedPhotoKeys,
+            tagBindings: liveTagBindings,
           }
         );
 
@@ -4543,11 +4570,21 @@ export default function App() {
         }
 
         if (diff.isNoOp && missingThumbPhotos.length === 0) {
-          notifyStatus(`Already up to date — 0 new, 0 missing`);
+          notifyStatus(
+            diff.excludedByRejection.length > 0
+              ? `Up to date — ${diff.excludedByRejection.length} excluded item${diff.excludedByRejection.length === 1 ? '' : 's'} stayed hidden`
+              : `Already up to date — 0 new, 0 missing`
+          );
         } else {
           notifyStatus(
             `Resynced "${label}": +${diff.newlyAdded.length} new, ${diff.modifiedPhotos.length} modified, ${diff.unchangedCount} unchanged${
-              diff.prunedCount > 0 ? `, -${diff.prunedCount} missing` : ''
+              diff.relinkedByFingerprintCount > 0
+                ? `, ${diff.relinkedByFingerprintCount} tag-linked`
+                : ''
+            }${diff.prunedCount > 0 ? `, -${diff.prunedCount} missing` : ''}${
+              diff.excludedByRejection.length > 0
+                ? `, ${diff.excludedByRejection.length} excluded`
+                : ''
             }`
           );
         }
@@ -4817,17 +4854,27 @@ export default function App() {
 
       const selectedSet = new Set(selectedPaths);
       const chosenSubs = prompt.subfolders.filter((s) => selectedSet.has(s.relativePath));
+      const checkedKeys = chosenSubs
+        .map((s) => normalizeRelativeSubfolderKey(s.relativePath))
+        .filter(Boolean);
       const uncheckedSubs = prompt.subfolders
         .filter((s) => !selectedSet.has(s.relativePath))
         .map((s) => normalizeRelativeSubfolderKey(s.relativePath))
         .filter(Boolean);
-      if (uncheckedSubs.length > 0) {
-        setRejectedSubfolders((prev) => Array.from(new Set([...prev, ...uncheckedSubs])));
+      if (uncheckedSubs.length > 0 || checkedKeys.length > 0) {
+        const checkedSet = new Set(checkedKeys);
+        setRejectedSubfolders((prev) => {
+          const filtered = prev.filter((k) => !checkedSet.has(normalizeRelativeSubfolderKey(k)));
+          return Array.from(new Set([...filtered, ...uncheckedSubs]));
+        });
       }
 
-      const parentId = `src_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const isResyncMode = prompt.intent.mode === 'resync' && Boolean(prompt.intent.resyncSourceId);
+      const parentId = isResyncMode
+        ? prompt.intent.resyncSourceId!
+        : `src_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const parentMatch =
-        prompt.intent.mode !== 'replace'
+        !isResyncMode && prompt.intent.mode !== 'replace'
           ? await findParentSourceForFolder(projectSources, prompt.rootFolderName, prompt.rootDirHandle)
           : null;
 
@@ -4838,18 +4885,20 @@ export default function App() {
         sourceLabel: prompt.rootFolderName,
       }));
 
-      const newSources: ProjectSource[] = [
-        createProjectSource({
-          id: parentId,
-          name: prompt.rootFolderName,
-          kind: 'folder',
-          dirHandle: prompt.rootDirHandle,
-          photoCount: rootAssets.length,
-          parentSourceId: parentMatch?.parentSourceId,
-          relativePath: parentMatch?.relativePath,
-          diskPath: prompt.rootDiskPath,
-        }),
-      ];
+      const newSources: ProjectSource[] = isResyncMode
+        ? []
+        : [
+            createProjectSource({
+              id: parentId,
+              name: prompt.rootFolderName,
+              kind: 'folder',
+              dirHandle: prompt.rootDirHandle,
+              photoCount: rootAssets.length,
+              parentSourceId: parentMatch?.parentSourceId,
+              relativePath: parentMatch?.relativePath,
+              diskPath: prompt.rootDiskPath,
+            }),
+          ];
 
       let allIncoming: PhotoAsset[] = [...rootAssets];
       for (const sub of chosenSubs) {
@@ -5420,13 +5469,9 @@ export default function App() {
 
     // Electron fast-path: SINGLE recursive pass per top-level root source only (never re-scan nested child sources!)
     if (native?.fs?.scanDirectory && topLevelRoots.some((s) => Boolean(resolveSourceDiskPath(s, projectSources)))) {
-      const discoveredNew: Array<{
-        parentSource: ProjectSource;
-        relativePath: string;
-        name: string;
-        diskPath?: string;
-        nativeEntries?: Array<{ name: string; size: number; lastModified: number; diskPath: string }>;
-      }> = [];
+      const rejectedKeySet = new Set(
+        rejectedSubfolders.map((k) => normalizeRelativeSubfolderKey(k)).filter(Boolean)
+      );
 
       for (const rootSrc of topLevelRoots) {
         const rootDisk = resolveSourceDiskPath(rootSrc, projectSources);
@@ -5436,21 +5481,36 @@ export default function App() {
         }
         try {
           const allEntries = await native.fs.scanDirectory(rootDisk, true);
-          const rootEntries: RawFileEntry[] = [];
+          const knownEntries: RawFileEntry[] = [];
           const grouped = new Map<
             string,
             Array<{ name: string; size: number; lastModified: number; diskPath: string }>
           >();
 
-          for (const entry of allEntries || []) {
-            const rawEntry: RawFileEntry = {
-              name: entry.name,
-              size: entry.size,
-              lastModified: entry.lastModified,
-              diskPath: entry.path,
-            };
-            rootEntries.push(rawEntry);
+          // Collect relative subfolder keys already known in this project (sources OR existing photos)
+          const knownSubKeys = new Set<string>();
+          const normRootDisk = normalizeCanonicalDiskPath(rootDisk).replace(/\/+$/, '');
+          for (const src of projectSources) {
+            if (src.relativePath) {
+              knownSubKeys.add(normalizeRelativeSubfolderKey(src.relativePath));
+            }
+            const srcDisk = resolveSourceDiskPath(src, projectSources);
+            if (srcDisk) {
+              const ns = normalizeCanonicalDiskPath(srcDisk).replace(/\/+$/, '');
+              if (normRootDisk && ns.startsWith(`${normRootDisk}/`)) {
+                knownSubKeys.add(normalizeRelativeSubfolderKey(ns.slice(normRootDisk.length + 1)));
+              }
+            }
+          }
+          for (const p of photosRef.current) {
+            const rel = (p.relativePath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+            const idx = rel.lastIndexOf('/');
+            if (idx > 0) {
+              knownSubKeys.add(normalizeRelativeSubfolderKey(rel.slice(0, idx)));
+            }
+          }
 
+          for (const entry of allEntries || []) {
             const relNorm = (entry.relativePath || '').replace(/\\/g, '/');
             const slashIdx = relNorm.lastIndexOf('/');
             if (slashIdx > 0) {
@@ -5463,17 +5523,75 @@ export default function App() {
                 diskPath: entry.path,
               });
               grouped.set(folderRel, list);
+
+              const folderKey = normalizeRelativeSubfolderKey(folderRel);
+              if (knownSubKeys.has(folderKey)) {
+                knownEntries.push({
+                  name: entry.name,
+                  size: entry.size,
+                  lastModified: entry.lastModified,
+                  diskPath: entry.path,
+                });
+              }
+            } else {
+              knownEntries.push({
+                name: entry.name,
+                size: entry.size,
+                lastModified: entry.lastModified,
+                diskPath: entry.path,
+              });
             }
           }
 
-          // Reconcile the entire tree in ONE incremental pass against canonical paths
-          // (skips unchanged files 100%, never duplicates, never spawns a second batch)
-          await ingestRawFileEntries(rootEntries, rootSrc.name, null, {
+          // Reconcile existing/modified/missing/relocated photos in ONE incremental pass
+          // (never duplicates, never silently ingests rejected or unconfirmed new subfolders)
+          await ingestRawFileEntries(knownEntries, rootSrc.name, null, {
             mode: 'resync',
             sourceKind: 'folder',
             resyncSourceId: rootSrc.id,
             sourceDiskPath: rootDisk,
           });
+
+          // Detect brand-new vs previously rejected subfolders with media
+          const discoveredSubs: DiscoveredSubfolder[] = [];
+          let hasBrandNewSubfolder = false;
+          for (const [folderRel, nativeEntries] of grouped.entries()) {
+            const key = normalizeRelativeSubfolderKey(folderRel);
+            if (!key || knownSubKeys.has(key)) continue;
+            const mediaCount = nativeEntries.filter((e) =>
+              isSupportedPhotoExtension(e.name)
+            ).length;
+            if (mediaCount === 0) continue;
+
+            const isRejected =
+              rejectedKeySet.has(key) ||
+              Array.from(rejectedKeySet).some((rk) => key.startsWith(`${rk}/`));
+            if (!isRejected) hasBrandNewSubfolder = true;
+
+            const parts = folderRel.split('/').filter(Boolean);
+            discoveredSubs.push({
+              relativePath: folderRel,
+              name: parts[parts.length - 1] || folderRel,
+              depth: Math.max(1, parts.length),
+              photoCount: mediaCount,
+              diskPath: `${rootDisk.replace(/[\\/]+$/, '')}/${folderRel}`,
+              nativeEntries,
+              isPreviouslyRejected: isRejected,
+            });
+          }
+
+          if (hasBrandNewSubfolder && discoveredSubs.length > 0) {
+            discoveredSubs.sort((a, b) => a.relativePath.localeCompare(b.relativePath));
+            setSubfolderPrompt({
+              rootFolderName: rootSrc.name,
+              rootEntries: [],
+              rootDirHandle: rootSrc.dirHandle || null,
+              rootDiskPath: rootDisk,
+              subfolders: discoveredSubs,
+              intent: { mode: 'resync', resyncSourceId: rootSrc.id },
+            });
+            return;
+          }
         } catch {
           notifyStatus(`Could not reach "${rootSrc.name}" on disk.`);
         }
@@ -6397,6 +6515,7 @@ export default function App() {
       const transfer = transferFolderIntoTargetProject({
         sourceProjectSources: projectSources,
         sourceProjectPhotos: photosRef.current,
+        sourceProjectCategories: categories,
         targetProject: targetProj,
         folderId,
       });
@@ -6429,11 +6548,13 @@ export default function App() {
         `${mode === 'move' ? 'Moved' : 'Copied'} folder "${transfer.rootFolderName}" (${transfer.addedPhotosCount} new photo${
           transfer.addedPhotosCount === 1 ? '' : 's'
         }${
+          transfer.mergedTagsCount > 0 ? `, ${transfer.mergedTagsCount} tag-merged` : ''
+        }${
           transfer.skippedDuplicates > 0 ? `, ${transfer.skippedDuplicates} already present` : ''
         }) to "${targetProj.name}".`
       );
     },
-    [activeProjectId, projectSources, notifyStatus]
+    [activeProjectId, projectSources, categories, notifyStatus]
   );
 
   const handleDropPhotosToProject = useCallback(
@@ -8703,7 +8824,7 @@ export default function App() {
           <div className="flex items-center gap-2 text-amber-300 font-medium truncate">
             <Cpu className="w-3.5 h-3.5 shrink-0" />
             <span>
-              Web Worker RAW &amp; JPEG Preview Extractor: {importProgress.activeFilename}
+              Extracting Previews · {importProgress.activeFilename}
             </span>
           </div>
           <div className="flex items-center gap-3 shrink-0">
@@ -9246,6 +9367,7 @@ export default function App() {
         onToggleFreeze={handleToggleHudFreeze}
         onOpenQuickCreateTag={handleOpenQuickCreateTag}
         onAddToRawQueue={() => handleAddPhotosToRawQueue(targetPhotosForTagging)}
+        onReorderCategories={handleReorderCategories}
       />
 
       {/* Quick Create Tag & Auto-Assign Popup (Alt+Ctrl or "+ New Tag" in HUD) */}
@@ -9352,6 +9474,7 @@ export default function App() {
         rootFolderName={subfolderPrompt?.rootFolderName || ''}
         rootPhotoCount={subfolderPrompt?.rootEntries.length || 0}
         subfolders={subfolderPrompt?.subfolders || []}
+        mode={subfolderPrompt?.intent.mode === 'resync' ? 'resync' : 'import'}
         onConfirm={handleConfirmSubfolderImport}
         onCancel={() => setSubfolderPrompt(null)}
       />

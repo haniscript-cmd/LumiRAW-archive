@@ -1610,7 +1610,7 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
                   setDragOverIdx(null);
                   setPhotoDropCatId(null);
                 }}
-                className={`group flex items-center justify-between px-2 py-1.5 rounded-lg border transition-colors ${
+                className={`group flex items-center justify-between px-2 py-1 rounded-lg border transition-colors ${
                   isPhotoDropTarget || isDragOver
                     ? 'bg-amber-500/15 border-amber-400/70 ring-1 ring-amber-400/40'
                     : isBeingDragged
@@ -1618,11 +1618,11 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
                     : isExcluded
                     ? 'bg-rose-950/25 border-rose-500/40 text-rose-200'
                     : isChecked
-                    ? 'bg-neutral-800/80 border-amber-500/35 text-white'
+                    ? 'bg-amber-500/12 border-amber-500/45 text-white'
                     : 'bg-transparent hover:bg-[#141518] border-transparent hover:border-neutral-800/80 text-neutral-200'
                 }`}
               >
-                {/* Drag Handle + Multi-Select Filter Checkbox + Exclude Toggle + Category Name */}
+                {/* Drag Handle + Exclude Toggle + Full Clickable Filter Card */}
                 <div className="flex items-center gap-1.5 min-w-0 flex-1">
                   <span
                     data-testid={`category-drag-handle-${displayIdx}`}
@@ -1639,20 +1639,15 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
                   >
                     <GripVertical className="w-3.5 h-3.5" />
                   </span>
-                  <input
-                    type="checkbox"
-                    checked={isChecked}
-                    onChange={() => onToggleSelectCategoryFilter(cat.id)}
-                    aria-label={`Filter or export ${cat.name}`}
-                    title="Include category in filter or batch export"
-                    className="w-3.5 h-3.5 rounded border-neutral-600 bg-neutral-900 text-amber-500 focus:ring-amber-500/40 cursor-pointer shrink-0"
-                  />
                   {onToggleExcludeCategoryFilter && (
                     <button
                       type="button"
                       data-testid={`exclude-category-${cat.id}`}
                       aria-label={`Exclude ${cat.name}`}
-                      onClick={() => onToggleExcludeCategoryFilter(cat.id)}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleExcludeCategoryFilter(cat.id);
+                      }}
                       title={
                         isExcluded
                           ? `Stop excluding "${cat.name}"`
@@ -1667,23 +1662,29 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
                       <Ban className="w-3 h-3" />
                     </button>
                   )}
-                  <TagAvatar category={cat} size="md" shape="rounded" />
                   <button
                     type="button"
-                    onClick={() => onAssignCategoryToCurrentSelection(cat.id)}
-                    title={`Toggle "${cat.name}" on selected photo(s)${
-                      quickKey ? ` (Alt+${quickKey})` : ''
-                    }`}
-                    className={`text-xs font-medium truncate text-left hover:text-amber-300 transition-colors flex-1 flex items-center gap-1 ${
+                    aria-pressed={isChecked}
+                    aria-label={`Filter by ${cat.name}`}
+                    onClick={() => onToggleSelectCategoryFilter(cat.id)}
+                    title={
+                      isChecked
+                        ? `Remove "${cat.name}" filter`
+                        : `Filter photos by "${cat.name}"`
+                    }
+                    className={`flex items-center gap-2 min-w-0 flex-1 text-left py-0.5 cursor-pointer transition-colors ${
                       isExcluded ? 'line-through opacity-80' : ''
                     }`}
                   >
-                    <span className="truncate">{cat.name}</span>
-                    {isExcluded && (
-                      <span className="px-1 py-0.2 rounded text-[9px] font-mono font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40 shrink-0">
-                        EXCL
-                      </span>
-                    )}
+                    <TagAvatar category={cat} size="md" shape="rounded" />
+                    <span className="text-xs font-medium truncate flex-1 flex items-center gap-1">
+                      <span className="truncate">{cat.name}</span>
+                      {isExcluded && (
+                        <span className="px-1 py-0.2 rounded text-[9px] font-mono font-bold bg-rose-500/20 text-rose-300 border border-rose-500/40 shrink-0">
+                          EXCL
+                        </span>
+                      )}
+                    </span>
                   </button>
                 </div>
 

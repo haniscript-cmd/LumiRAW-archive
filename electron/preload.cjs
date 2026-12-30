@@ -120,6 +120,7 @@ contextBridge.exposeInMainWorld('lumiNative', Object.freeze({
     append: (entry) => ipcRenderer.send('logs:append', entry),
     getAll: () => ipcRenderer.invoke('logs:getAll'),
     clear: () => ipcRenderer.invoke('logs:clear'),
+    flushNow: () => ipcRenderer.invoke('logs:flushNow'),
     openFolder: () => ipcRenderer.invoke('logs:openFolder'),
     exportToFile: (content) => ipcRenderer.invoke('logs:export', content),
     onEntry: (callback) => {
