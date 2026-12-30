@@ -1973,7 +1973,7 @@ export class NefWorkerPool {
   private timeouts: Map<string, ReturnType<typeof setTimeout>> = new Map();
   private cancelledIds: Set<string> = new Set();
   private workerBlobUrl: string | null = null;
-  private readonly taskTimeoutMs = 20000;
+  private readonly taskTimeoutMs = 8000;
 
   constructor(poolSize?: number) {
     if (typeof window === 'undefined' || typeof Worker === 'undefined') return;
@@ -1983,68 +1983,93 @@ export class NefWorkerPool {
     this.workerBlobUrl = URL.createObjectURL(blob);
 
     for (let i = 0; i < concurrency; i++) {
-      const worker = new Worker(this.workerBlobUrl);
+      const worker = this.spawnWorker();
+      this.workers.push(worker);
+    }
+  }
+
+  private spawnWorker(): Worker {
+    const worker = new Worker(this.workerBlobUrl!);
+    this.activeByWorker.set(worker, null);
+    worker.onmessage = (e) => {
+      const {
+        id,
+        thumbBlob,
+        fullBlob,
+        extractedByteLength,
+        dimensions,
+        orientationDegrees,
+        exif,
+        error,
+      } = e.data;
+      const timer = this.timeouts.get(id);
+      if (timer) {
+        clearTimeout(timer);
+        this.timeouts.delete(id);
+      }
       this.activeByWorker.set(worker, null);
-      worker.onmessage = (e) => {
-        const {
-          id,
-          thumbBlob,
-          fullBlob,
-          extractedByteLength,
-          dimensions,
-          orientationDegrees,
-          exif,
-          error,
-        } = e.data;
-        const timer = this.timeouts.get(id);
+      if (this.cancelledIds.delete(id)) {
+        // Discard cancelled worker output immediately without dispatching callbacks
+        this.dispatchNext();
+        return;
+      }
+      const cb = this.callbacks.get(id);
+      if (cb) {
+        this.callbacks.delete(id);
+        if (error) {
+          cb.reject(new Error(error));
+        } else {
+          cb.resolve({
+            thumbBlob,
+            fullBlob,
+            extractedByteLength,
+            dimensions,
+            orientationDegrees: orientationDegrees || 0,
+            exif,
+          });
+        }
+      }
+      this.dispatchNext();
+    };
+    worker.onerror = (ev) => {
+      const activeId = this.activeByWorker.get(worker);
+      this.activeByWorker.set(worker, null);
+      if (activeId) {
+        const timer = this.timeouts.get(activeId);
         if (timer) {
           clearTimeout(timer);
-          this.timeouts.delete(id);
+          this.timeouts.delete(activeId);
         }
-        this.activeByWorker.set(worker, null);
-        if (this.cancelledIds.delete(id)) {
-          // Discard cancelled worker output immediately without dispatching callbacks
-          this.dispatchNext();
-          return;
-        }
-        const cb = this.callbacks.get(id);
-        if (cb) {
-          this.callbacks.delete(id);
-          if (error) {
-            cb.reject(new Error(error));
-          } else {
-            cb.resolve({
-              thumbBlob,
-              fullBlob,
-              extractedByteLength,
-              dimensions,
-              orientationDegrees: orientationDegrees || 0,
-              exif,
-            });
+        if (!this.cancelledIds.delete(activeId)) {
+          const cb = this.callbacks.get(activeId);
+          if (cb) {
+            this.callbacks.delete(activeId);
+            cb.reject(new Error(ev.message || 'RAW extraction worker crashed'));
           }
         }
-        this.dispatchNext();
-      };
-      worker.onerror = (ev) => {
-        const activeId = this.activeByWorker.get(worker);
-        this.activeByWorker.set(worker, null);
-        if (activeId) {
-          const timer = this.timeouts.get(activeId);
-          if (timer) {
-            clearTimeout(timer);
-            this.timeouts.delete(activeId);
-          }
-          if (!this.cancelledIds.delete(activeId)) {
-            const cb = this.callbacks.get(activeId);
-            if (cb) {
-              this.callbacks.delete(activeId);
-              cb.reject(new Error(ev.message || 'RAW extraction worker crashed'));
-            }
-          }
-        }
-        this.dispatchNext();
-      };
-      this.workers.push(worker);
+      }
+      this.dispatchNext();
+    };
+    return worker;
+  }
+
+  private replaceWorker(stale: Worker): void {
+    const idx = this.workers.indexOf(stale);
+    if (idx === -1) return;
+    this.activeByWorker.delete(stale);
+    try {
+      stale.terminate();
+    } catch {
+      // ignore termination failures
+    }
+    if (!this.workerBlobUrl) {
+      this.workers.splice(idx, 1);
+      return;
+    }
+    try {
+      this.workers[idx] = this.spawnWorker();
+    } catch {
+      this.workers.splice(idx, 1);
     }
   }
 
@@ -2149,13 +2174,14 @@ export class NefWorkerPool {
         this.callbacks.set(task.id, { resolve: task.resolve, reject: task.reject });
         const timer = setTimeout(() => {
           this.timeouts.delete(task.id);
-          if (this.activeByWorker.get(worker) === task.id) {
-            this.activeByWorker.set(worker, null);
-          }
+          const timedOutOnWorker = this.activeByWorker.get(worker) === task.id;
           const cb = this.callbacks.get(task.id);
           if (cb) {
             this.callbacks.delete(task.id);
             cb.reject(new Error(`Extraction timed out after ${this.taskTimeoutMs}ms`));
+          }
+          if (timedOutOnWorker) {
+            this.replaceWorker(worker);
           }
           this.dispatchNext();
         }, this.taskTimeoutMs);

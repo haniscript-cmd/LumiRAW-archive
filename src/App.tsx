@@ -138,6 +138,7 @@ import {
   clearSavedStudioSessionFromIndexedDB,
   DEFAULT_PANEL_LAYOUT_SIZES,
   exportSessionJsonFile,
+  flushSessionWithTimeout,
   loadFullStudioSessionFromIndexedDB,
   loadPanelLayoutSizes,
   loadSessionFromLocal,
@@ -645,8 +646,19 @@ export default function App() {
     await native.updater.installUpdateNow();
   }, []);
 
-  // Bounded RAW thumbnail queue (strict max concurrency = 3) with viewport prioritization
-  const rawThumbQueueRef = useRef(createPrioritizedQueue<void>(3));
+  // Bounded RAW thumbnail queue (strict max concurrency = 3) with viewport prioritization,
+  // per-task 8000ms anti-stall watchdog, and project-scoped cancellation
+  const rawThumbQueueRef = useRef(
+    createPrioritizedQueue<void>(3, {
+      perTaskTimeoutMs: 8000,
+      onTimeout: (taskId, timeoutMs, projectId) => {
+        logWarn(
+          'raw',
+          `Thumbnail extraction timed out after ${timeoutMs}ms for ${taskId}${projectId ? ` (project ${projectId})` : ''}; freeing slot`
+        );
+      },
+    })
+  );
   useEffect(() => {
     const limit = studioSettings.rawPreviewConcurrency === 2 ? 2 : 3;
     rawThumbQueueRef.current.setMaxConcurrency(limit);
@@ -865,8 +877,36 @@ export default function App() {
     processed: number;
     total: number;
     activeFilename: string;
+    projectId?: string;
   } | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+
+  const activeProjectIdRef = useRef(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+  const extractionRunSeqRef = useRef(0);
+  const extractionRunRef = useRef<{
+    projectId: string;
+    runId: number;
+    abortController: AbortController;
+  } | null>(null);
+
+  const cancelActiveExtraction = useCallback((targetProjectId?: string) => {
+    const current = extractionRunRef.current;
+    const pid = targetProjectId || current?.projectId;
+    if (current && (!targetProjectId || current.projectId === targetProjectId)) {
+      if (!current.abortController.signal.aborted) {
+        current.abortController.abort();
+      }
+      extractionRunRef.current = null;
+      setImportProgress(null);
+    }
+    if (pid) {
+      rawThumbQueueRef.current.cancelProject(pid);
+    } else {
+      rawThumbQueueRef.current.cancelAll();
+      setImportProgress(null);
+    }
+  }, []);
 
   const workerPoolRef = useRef<NefWorkerPool | null>(null);
   const objectUrlsRef = useRef<string[]>([]);
@@ -1151,6 +1191,50 @@ export default function App() {
     activeProjectId,
     dirHandle,
   };
+
+  const flushSessionNow = useCallback(
+    (override?: { projects?: StudioProject[]; activeProjectId?: string }): Promise<boolean> => {
+      const snap = latestSavePayloadRef.current;
+      const nextProjects = override?.projects ?? snap.syncedProjects;
+      const nextActiveId = override?.activeProjectId ?? snap.activeProjectId;
+      saveLightweightProjectsMetaToLocal(nextProjects, nextActiveId);
+      saveSessionToLocal(
+        snap.folderName,
+        snap.categories,
+        snap.photos,
+        snap.contactSheetCrops,
+        snap.slideOverrides,
+        snap.excludedCategoryIds
+      );
+      return saveFullStudioSessionToIndexedDB(
+        {
+          folderName: snap.folderName,
+          categories: snap.categories,
+          photos: snap.photos,
+          contactSheetCrops: snap.contactSheetCrops,
+          slideOverrides: snap.slideOverrides,
+          viewMode: snap.viewMode,
+          filterMode: snap.filterMode,
+          selectedCategoryIds: snap.selectedCategoryIds,
+          excludedCategoryIds: snap.excludedCategoryIds,
+          focusedPhotoId: snap.focusedPhotoId,
+          autoAdvance: snap.autoAdvance,
+          thumbnailSize: snap.thumbnailSize,
+          savedAt: Date.now(),
+          projects: nextProjects,
+          activeProjectId: nextActiveId,
+          dirHandle: snap.dirHandle,
+        },
+        true
+      ).then((ok) => {
+        if (ok) {
+          setLastAutoSaveTime((prev) => prev || Date.now());
+        }
+        return ok;
+      });
+    },
+    []
+  );
 
   // Persist lightweight localStorage backup only when leaving/hiding the tab (never stalls interactive culling)
   useEffect(() => {
@@ -1563,8 +1647,12 @@ export default function App() {
         p.id === activeProjectId ? { ...p, updatedAt: Date.now() } : p
       );
 
+      // Abort any ongoing extraction bound to the project we are leaving
+      cancelActiveExtraction(activeProjectId);
+      activeProjectIdRef.current = target.id;
       clearTrueFullResPreviewCache();
       setActiveProjectId(target.id);
+      void flushSessionNow({ projects: snapshotToStore, activeProjectId: target.id });
       startTransition(() => {
         const ensured = ensureProjectSources(
           target.folderName,
@@ -1597,7 +1685,7 @@ export default function App() {
       });
       notifyStatus(`Switched to project "${target.name}" (${target.photos.length} photos)`);
     },
-    [activeProjectId, syncedProjects, notifyStatus]
+    [activeProjectId, syncedProjects, notifyStatus, cancelActiveExtraction, flushSessionNow]
   );
 
   const handleOpenNewProjectModal = useCallback(() => {
@@ -1641,7 +1729,11 @@ export default function App() {
       };
 
       const nextList = [...syncedProjects, newProj];
+      cancelActiveExtraction(activeProjectIdRef.current);
+      activeProjectIdRef.current = newId;
+      clearTrueFullResPreviewCache();
       setActiveProjectId(newId);
+      void flushSessionNow({ projects: nextList, activeProjectId: newId });
       startTransition(() => {
         setProjects(nextList);
         setPhotosOwnerProjectId(newId);
@@ -1710,6 +1802,8 @@ export default function App() {
       notifyStatus,
       studioSettings.defaultProjectsDir,
       defaultProjectsDirFallback,
+      cancelActiveExtraction,
+      flushSessionNow,
     ]
   );
 
@@ -1796,8 +1890,13 @@ export default function App() {
         createdAt: pf.project.createdAt,
         updatedAt: pf.project.updatedAt,
       };
-      setProjects((prev) => [...prev, hydrated]);
+      const nextOpenList = [...syncedProjects, hydrated];
+      cancelActiveExtraction(activeProjectIdRef.current);
+      activeProjectIdRef.current = hydrated.id;
+      clearTrueFullResPreviewCache();
+      setProjects(nextOpenList);
       setActiveProjectId(hydrated.id);
+      void flushSessionNow({ projects: nextOpenList, activeProjectId: hydrated.id });
       setPhotosOwnerProjectId(hydrated.id);
       setFolderName(hydrated.folderName);
       setDirHandle(null);
@@ -1830,7 +1929,7 @@ export default function App() {
       }
       notifyStatus(`Opened project "${hydrated.name}".`);
     },
-    [syncedProjects, notifyStatus]
+    [syncedProjects, notifyStatus, cancelActiveExtraction, flushSessionNow]
   );
 
   const handleOpenProjectFile = useCallback(async () => {
@@ -1993,8 +2092,14 @@ export default function App() {
         return;
       }
       const remaining = syncedProjects.filter((p) => p.id !== projId);
+      // Cancel any extraction job running for the closed project
+      cancelActiveExtraction(projId);
       setProjects(remaining);
+      const nextActiveId =
+        projId === activeProjectId ? remaining[remaining.length - 1].id : activeProjectId;
+      void flushSessionNow({ projects: remaining, activeProjectId: nextActiveId });
       if (projId === activeProjectId) {
+        activeProjectIdRef.current = nextActiveId;
         clearTrueFullResPreviewCache();
         const nextActive = remaining[remaining.length - 1];
         setActiveProjectId(nextActive.id);
@@ -2025,7 +2130,7 @@ export default function App() {
       }
       notifyStatus('Closed project tab.');
     },
-    [syncedProjects, activeProjectId, notifyStatus]
+    [syncedProjects, activeProjectId, notifyStatus, cancelActiveExtraction, flushSessionNow]
   );
 
   const handleDeleteProject = useCallback(
@@ -3622,15 +3727,36 @@ export default function App() {
         return;
       }
 
+      // Bind this extraction run to the current projectId + AbortController
+      const runProjectId = activeProjectIdRef.current;
+      const runId = ++extractionRunSeqRef.current;
+      const runAbortController = new AbortController();
+      const runSignal = runAbortController.signal;
+      if (extractionRunRef.current && extractionRunRef.current.projectId !== runProjectId) {
+        extractionRunRef.current.abortController.abort();
+        rawThumbQueueRef.current.cancelProject(extractionRunRef.current.projectId);
+      }
+      extractionRunRef.current = {
+        projectId: runProjectId,
+        runId,
+        abortController: runAbortController,
+      };
+      const isRunStale = () =>
+        runSignal.aborted ||
+        activeProjectIdRef.current !== runProjectId ||
+        extractionRunRef.current?.runId !== runId;
+
       const total = assetsToExtract.length;
       setImportProgress({
         processed: 0,
         total,
         activeFilename: assetsToExtract[0].displayFilename,
+        projectId: runProjectId,
       });
 
       let completed = 0;
       let failed = 0;
+      let progressCleared = false;
       const sourceCounts: Record<string, number> = {};
       let latestFilename = assetsToExtract[0].displayFilename;
       let flushTimer: number | null = null;
@@ -3652,26 +3778,57 @@ export default function App() {
         }
       >();
 
+      const clearRunProgress = () => {
+        if (flushTimer !== null) {
+          window.clearTimeout(flushTimer);
+          flushTimer = null;
+        }
+        if (progressCleared) return;
+        progressCleared = true;
+        if (extractionRunRef.current?.runId === runId) {
+          extractionRunRef.current = null;
+        }
+        setImportProgress((prev) =>
+          !prev || prev.projectId === runProjectId ? null : prev
+        );
+      };
+
+      runSignal.addEventListener(
+        'abort',
+        () => {
+          pendingUpdates.clear();
+          clearRunProgress();
+        },
+        { once: true }
+      );
+
       const flushBatch = (isFinal: boolean) => {
         if (flushTimer !== null) {
           window.clearTimeout(flushTimer);
           flushTimer = null;
         }
-        setImportProgress(
-          !isFinal && completed < total
-            ? {
-                processed: completed,
-                total,
-                activeFilename: latestFilename,
-              }
-            : null
-        );
+        if (isRunStale()) {
+          pendingUpdates.clear();
+          clearRunProgress();
+          return;
+        }
+        if (isFinal || completed >= total) {
+          clearRunProgress();
+        } else {
+          setImportProgress({
+            processed: completed,
+            total,
+            activeFilename: latestFilename,
+            projectId: runProjectId,
+          });
+        }
 
         if (pendingUpdates.size === 0) return;
         const batch = new Map(pendingUpdates);
         pendingUpdates.clear();
 
         React.startTransition(() => {
+          if (isRunStale()) return;
           setPhotos((prev) =>
             prev.map((p) => {
               const upd = batch.get(p.id);
@@ -3721,10 +3878,17 @@ export default function App() {
       };
 
       const finishOne = (err?: unknown, filename?: string) => {
+        if (isRunStale()) {
+          clearRunProgress();
+          return;
+        }
         completed++;
         if (err) {
-          failed++;
-          logWarn('raw', `Thumbnail extraction failed for ${filename || 'photo'}`, err);
+          const isAbort = err instanceof Error && err.name === 'AbortError';
+          if (!isAbort) {
+            failed++;
+            logWarn('raw', `Thumbnail extraction failed for ${filename || 'photo'}`, err);
+          }
         }
         if (completed >= total) {
           const sourceSummary = Object.entries(sourceCounts)
@@ -3763,20 +3927,23 @@ export default function App() {
         // Electron fast-path for local RAW files: extract ONLY embedded JPEG bytes in main process
         // through strict bounded concurrency queue (max 3), never transferring 30MB RAW over IPC.
         if (native?.raw?.extractThumb && diskPath && asset.format !== 'JPG') {
-          void queue.enqueue({
-            id: asset.id,
-            run: async (signal) => {
-              if (signal.aborted) return;
-              const extLabel = (asset.rawExtension || diskPath.split('.').pop() || 'RAW').toUpperCase();
-              try {
-                const res = await native.raw!.extractThumb(diskPath);
-                if (signal.aborted) return;
-                if (res.ok && res.jpegBytes && res.jpegBytes.byteLength > 0) {
-                  const srcTag = res.source || 'ifd-offset';
-                  sourceCounts[srcTag] = (sourceCounts[srcTag] || 0) + 1;
-                  if (completed < 8 || completed % 100 === 0) {
-                    logInfo('raw', `[${extLabel}] ${asset.displayFilename} extracted via ${srcTag}`);
-                  }
+          void queue
+            .enqueue({
+              id: asset.id,
+              projectId: runProjectId,
+              signal: runSignal,
+              run: async (signal) => {
+                if (signal.aborted || isRunStale()) return;
+                const extLabel = (asset.rawExtension || diskPath.split('.').pop() || 'RAW').toUpperCase();
+                try {
+                  const res = await native.raw!.extractThumb(diskPath);
+                  if (signal.aborted || isRunStale()) return;
+                  if (res.ok && res.jpegBytes && res.jpegBytes.byteLength > 0) {
+                    const srcTag = res.source || 'ifd-offset';
+                    sourceCounts[srcTag] = (sourceCounts[srcTag] || 0) + 1;
+                    if (completed < 8 || completed % 100 === 0) {
+                      logInfo('raw', `[${extLabel}] ${asset.displayFilename} extracted via ${srcTag}`);
+                    }
                   const rawBytes = new Uint8Array(res.jpegBytes.byteLength);
                   rawBytes.set(res.jpegBytes);
                   const baked = await bakeUprightImageBlob(rawBytes, {
@@ -3878,16 +4045,24 @@ export default function App() {
                 finishOne(err, `[${extLabel}] ${asset.displayFilename}`);
               }
             },
-          });
+            })
+            .catch((err) => {
+              if (!isRunStale()) {
+                finishOne(err, asset.displayFilename);
+              }
+            });
           continue;
         }
 
         if (asset.format === 'JPG' && (jpgFullResMap.has(asset.id) || asset.jpgFile)) {
           const mediaFullUrl = jpgFullResMap.get(asset.id) || '';
-          void queue.enqueue({
-            id: asset.id,
-            run: async (signal) => {
-              if (signal.aborted) return;
+          void queue
+            .enqueue({
+              id: asset.id,
+              projectId: runProjectId,
+              signal: runSignal,
+              run: async (signal) => {
+                if (signal.aborted || isRunStale()) return;
               try {
                 let sourceBlob: Blob | null = asset.jpgFile || null;
                 let headBytes: Uint8Array | null = null;
@@ -3965,7 +4140,12 @@ export default function App() {
                 finishOne(err, asset.displayFilename);
               }
             },
-          });
+            })
+            .catch((err) => {
+              if (!isRunStale()) {
+                finishOne(err, asset.displayFilename);
+              }
+            });
           continue;
         }
 
@@ -3975,19 +4155,22 @@ export default function App() {
           continue;
         }
 
-        void queue.enqueue({
-          id: asset.id,
-          run: async (signal) => {
-            if (signal.aborted) return;
-            try {
-              const {
-                thumbBlob: rawThumbBlob,
-                fullBlob,
-                extractedByteLength,
-                dimensions,
-                orientationDegrees,
-                exif,
-              } = await pool.processFile(asset.id, sourceFile, THUMB_MAX_LONG_EDGE, true);
+        void queue
+          .enqueue({
+            id: asset.id,
+            projectId: runProjectId,
+            signal: runSignal,
+            run: async (signal) => {
+              if (signal.aborted || isRunStale()) return;
+              try {
+                const {
+                  thumbBlob: rawThumbBlob,
+                  fullBlob,
+                  extractedByteLength,
+                  dimensions,
+                  orientationDegrees,
+                  exif,
+                } = await pool.processFile(asset.id, sourceFile, THUMB_MAX_LONG_EDGE, true, signal);
               if (signal.aborted) return;
               const baked = await bakeUprightImageBlob(rawThumbBlob, {
                 orientationDegrees: orientationDegrees || 0,
@@ -4035,7 +4218,12 @@ export default function App() {
               finishOne(err, asset.displayFilename);
             }
           },
-        });
+          })
+          .catch((err) => {
+            if (!isRunStale()) {
+              finishOne(err, asset.displayFilename);
+            }
+          });
       }
     },
     []
@@ -6435,10 +6623,13 @@ export default function App() {
       setLoupeFullscreen(isFull);
     });
     const offClose = native.window.onCloseRequested(() => {
+      cancelActiveExtraction();
       const dirtyProjects = projectsRef.current.filter((p) => p.isDirty);
       if (dirtyProjects.length === 0) {
-        logInfo('window', 'Clean quit (no dirty projects) — invoking forceClose');
-        void native.window.forceClose();
+        logInfo('window', 'Clean quit (no dirty projects) — flushing session then confirming close');
+        void flushSessionWithTimeout(flushSessionNow(), 1000, false).then(() => {
+          void native.window.confirmClose();
+        });
         return;
       }
       const names = dirtyProjects.slice(0, 3).map((p) => `"${p.name}"`).join(', ');
@@ -6454,11 +6645,13 @@ export default function App() {
       offFs();
       offClose();
     };
-  }, []);
+  }, [cancelActiveExtraction, flushSessionNow]);
 
-  // Browser beforeunload guard when any project has unsaved changes
+  // Browser beforeunload guard: always flush lightweight session snapshot & warn when dirty
   useEffect(() => {
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      cancelActiveExtraction();
+      void flushSessionNow();
       if (projectsRef.current.some((p) => p.isDirty)) {
         e.preventDefault();
         e.returnValue = '';
@@ -6466,7 +6659,7 @@ export default function App() {
     };
     window.addEventListener('beforeunload', onBeforeUnload);
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
-  }, []);
+  }, [cancelActiveExtraction, flushSessionNow]);
 
   // Mark active project dirty when catalog data changes after initial hydration
   const dirtyHydratedRef = useRef(false);
@@ -8527,6 +8720,16 @@ export default function App() {
             <span className="font-mono text-amber-300 tabular-nums">
               {importProgress.processed} / {importProgress.total}
             </span>
+            <button
+              type="button"
+              data-testid="cancel-extraction-btn"
+              aria-label="Cancel preview extraction"
+              title="Cancel preview extraction"
+              onClick={() => cancelActiveExtraction(importProgress.projectId)}
+              className="w-5 h-5 flex items-center justify-center rounded text-amber-300/80 hover:text-amber-100 hover:bg-amber-500/20 transition-colors"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
       )}
@@ -9217,8 +9420,11 @@ export default function App() {
           if (dlg.kind === 'close-tab' && dlg.projectId) {
             closeProjectTabImmediate(dlg.projectId);
           } else if (dlg.kind === 'quit-app') {
-            logInfo('window', "UnsavedChangesModal Don't Save — invoking forceClose");
-            void getLumiNative()?.window.forceClose();
+            logInfo('window', "UnsavedChangesModal Don't Save — flushing session then confirming close");
+            cancelActiveExtraction();
+            void flushSessionWithTimeout(flushSessionNow(), 1000, false).then(() => {
+              void getLumiNative()?.window.confirmClose();
+            });
           }
         }}
         onSave={async () => {
@@ -9237,8 +9443,10 @@ export default function App() {
               if (!saved) return;
             }
             setUnsavedDialog(null);
-            logInfo('window', 'UnsavedChangesModal Save complete — invoking forceClose');
-            void getLumiNative()?.window.forceClose();
+            logInfo('window', 'UnsavedChangesModal Save complete — flushing session then confirming close');
+            cancelActiveExtraction();
+            await flushSessionWithTimeout(flushSessionNow(), 1000, false);
+            void getLumiNative()?.window.confirmClose();
           }
         }}
       />

@@ -197,6 +197,8 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
     const [previewError, setPreviewError] = useState<string | null>(null);
     const [previewRetryNonce, setPreviewRetryNonce] = useState(0);
     const [failedSrcs, setFailedSrcs] = useState<Set<string>>(() => new Set());
+    const [holdExpiredPhotoId, setHoldExpiredPhotoId] = useState<string | null>(null);
+    const prevCrispFrameRef = useRef<{ photoId: string; url: string; rotation: number } | null>(null);
 
     const dragStartRef = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
     const dragZoomRef = useRef<{
@@ -345,6 +347,12 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       }
       const cached = getCachedTrueFullResPreview(photo);
       if (cached && !failedSrcs.has(cached.objectUrl)) {
+        setHoldExpiredPhotoId(null);
+        prevCrispFrameRef.current = {
+          photoId: photo.id,
+          url: cached.objectUrl,
+          rotation: photo.rotation || 0,
+        };
         setTrueFullResState({
           photoId: photo.id,
           url: cached.objectUrl,
@@ -365,7 +373,13 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       const myGen = ++previewGenRef.current;
       const abortController = new AbortController();
       setIsDecodingTrueFullRes(true);
+      setHoldExpiredPhotoId(null);
       if (missingDirectUrl) setPreviewError(null);
+      // 75ms hold-frame grace period: keep previous sharp photo visible while fast decodes finish
+      const holdFrameTimer = window.setTimeout(() => {
+        if (cancelled || myGen !== previewGenRef.current) return;
+        setHoldExpiredPhotoId(photo.id);
+      }, 75);
       const hangTimer = window.setTimeout(() => {
         if (cancelled || myGen !== previewGenRef.current) return;
         abortController.abort();
@@ -380,7 +394,9 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         .then(async (entry) => {
           if (cancelled || myGen !== previewGenRef.current || abortController.signal.aborted) return;
           if (!entry) {
+            window.clearTimeout(holdFrameTimer);
             window.clearTimeout(hangTimer);
+            setHoldExpiredPhotoId(photo.id);
             setIsDecodingTrueFullRes(false);
             if (missingDirectUrl) {
               setPreviewError(`Could not extract a preview from ${photo.displayFilename}.`);
@@ -390,10 +406,17 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
           // Pre-decode full-res image off-thread before swapping src to prevent black flash
           await decodeImageOffThread(entry.objectUrl, abortController.signal);
           if (cancelled || myGen !== previewGenRef.current || abortController.signal.aborted) return;
+          window.clearTimeout(holdFrameTimer);
           window.clearTimeout(hangTimer);
+          setHoldExpiredPhotoId(null);
           setIsDecodingTrueFullRes(false);
           setPreviewError(null);
           decodedLoupeUrlCache.add(entry.objectUrl);
+          prevCrispFrameRef.current = {
+            photoId: photo.id,
+            url: entry.objectUrl,
+            rotation: photo.rotation || 0,
+          };
           setTrueFullResState({
             photoId: photo.id,
             url: entry.objectUrl,
@@ -408,7 +431,9 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         })
         .catch(() => {
           if (cancelled || myGen !== previewGenRef.current) return;
+          window.clearTimeout(holdFrameTimer);
           window.clearTimeout(hangTimer);
+          setHoldExpiredPhotoId(photo.id);
           setIsDecodingTrueFullRes(false);
           if (missingDirectUrl) {
             setPreviewError(`Failed to load preview for ${photo.displayFilename}.`);
@@ -417,6 +442,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       return () => {
         cancelled = true;
         abortController.abort();
+        window.clearTimeout(holdFrameTimer);
         window.clearTimeout(hangTimer);
       };
     }, [
@@ -577,11 +603,11 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       const timer = window.setTimeout(() => {
         if (abortController.signal.aborted) return;
         if (typeof (window as any).requestIdleCallback === 'function') {
-          idleHandle = (window as any).requestIdleCallback(runPrewarm, { timeout: 600 });
+          idleHandle = (window as any).requestIdleCallback(runPrewarm, { timeout: 250 });
         } else {
           runPrewarm();
         }
-      }, 350);
+      }, 100);
 
       return () => {
         abortController.abort();
@@ -1087,11 +1113,22 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       trueFullResState && trueFullResState.photoId === photo.id && !failedSrcs.has(trueFullResState.url)
         ? trueFullResState.url
         : null;
+    const heldCrispFrame =
+      !upgradedTrueUrl &&
+      !photo.isSample &&
+      holdExpiredPhotoId !== photo.id &&
+      prevCrispFrameRef.current &&
+      prevCrispFrameRef.current.photoId !== photo.id &&
+      !failedSrcs.has(prevCrispFrameRef.current.url)
+        ? prevCrispFrameRef.current
+        : null;
+    const isHoldingPrevFrame = Boolean(heldCrispFrame);
     const lumiMediaFallbackUrl = !photo.isSample
       ? buildLumiMediaUrl(photo.jpgPath || photo.filePath)
       : '';
     const candidateSources = [
       upgradedTrueUrl,
+      heldCrispFrame?.url || null,
       canUseFullRes ? photo.fullResUrl : photo.thumbnailUrl,
       photo.fullResUrl,
       photo.thumbnailUrl,
@@ -1099,7 +1136,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
     ].filter((u): u is string => typeof u === 'string' && u.length > 0 && !failedSrcs.has(u));
     const originalSrc = candidateSources[0] || '';
     const editedSrc =
-      photo.editedPreviewUrl && !failedSrcs.has(photo.editedPreviewUrl)
+      !isHoldingPrevFrame && photo.editedPreviewUrl && !failedSrcs.has(photo.editedPreviewUrl)
         ? photo.editedPreviewUrl
         : originalSrc;
 
@@ -1118,11 +1155,19 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
     const fallbackDims = parseDimensionsFallback(photo.exif?.dimensions);
     const actualDims = naturalSize || fallbackDims;
 
-    const getImageStyle = (extra?: { filter?: string; cropTransform?: string }): React.CSSProperties => {
+    const getImageStyle = (extra?: {
+      filter?: string;
+      cropTransform?: string;
+      rotationOverride?: number;
+    }): React.CSSProperties => {
       // Reserve subtle stage padding inside non-fullscreen Loupe when fitting at 1x
       const pad = isFullscreen || fitMode === 'fill' ? 0 : 24;
       const availW = Math.max(0, viewportSize.w - pad);
       const availH = Math.max(0, viewportSize.h - pad);
+
+      const effectiveRot =
+        typeof extra?.rotationOverride === 'number' ? extra.rotationOverride : rot;
+      const effectiveIsRot90 = effectiveRot === 90 || effectiveRot === 270;
 
       const sizing = computeCrispImageSizing({
         zoom,
@@ -1131,14 +1176,15 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         natH: actualDims?.h || 0,
         viewW: availW,
         viewH: availH,
-        isRot90,
+        isRot90: effectiveIsRot90,
         dpr,
       });
 
       const tx = Math.round(pan.x);
       const ty = Math.round(pan.y);
       const useTransformScale = !sizing.usesExplicitSize && sizing.cssScale !== 1;
-      const isIdentityTransform = tx === 0 && ty === 0 && !useTransformScale && rot === 0 && !extra?.cropTransform;
+      const isIdentityTransform =
+        tx === 0 && ty === 0 && !useTransformScale && effectiveRot === 0 && !extra?.cropTransform;
 
       const transformParts: string[] = [];
       if (tx !== 0 || ty !== 0) {
@@ -1147,8 +1193,8 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       if (useTransformScale) {
         transformParts.push(`scale(${sizing.cssScale})`);
       }
-      if (rot !== 0) {
-        transformParts.push(`rotate(${rot}deg)`);
+      if (effectiveRot !== 0) {
+        transformParts.push(`rotate(${effectiveRot}deg)`);
       }
       if (extra?.cropTransform) {
         transformParts.push(extra.cropTransform);
@@ -1657,8 +1703,9 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
                       }
                     }}
                     style={getImageStyle({
-                      filter: shouldApplyXmpFilter ? photo.xmpCssFilter : undefined,
-                      cropTransform: shouldApplyXmpCrop ? cropAlignment.transform : undefined,
+                      filter: !isHoldingPrevFrame && shouldApplyXmpFilter ? photo.xmpCssFilter : undefined,
+                      cropTransform: !isHoldingPrevFrame && shouldApplyXmpCrop ? cropAlignment.transform : undefined,
+                      rotationOverride: heldCrispFrame?.rotation,
                     })}
                     className={imageClassName}
                   />
@@ -1677,7 +1724,8 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
                     draggable={false}
                     onError={() => handlePreviewImgError(originalSrc)}
                     style={getImageStyle({
-                      cropTransform: shouldApplyXmpCrop ? cropAlignment.transform : undefined,
+                      cropTransform: !isHoldingPrevFrame && shouldApplyXmpCrop ? cropAlignment.transform : undefined,
+                      rotationOverride: heldCrispFrame?.rotation,
                     })}
                     className={imageClassName}
                   />
@@ -1759,8 +1807,15 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
                   }}
                   onError={() => handlePreviewImgError(activeEdited ? editedSrc : originalSrc)}
                   style={getImageStyle({
-                    filter: activeEdited && shouldApplyXmpFilter ? photo.xmpCssFilter : undefined,
-                    cropTransform: activeEdited && shouldApplyXmpCrop ? cropAlignment.transform : undefined,
+                    filter:
+                      !isHoldingPrevFrame && activeEdited && shouldApplyXmpFilter
+                        ? photo.xmpCssFilter
+                        : undefined,
+                    cropTransform:
+                      !isHoldingPrevFrame && activeEdited && shouldApplyXmpCrop
+                        ? cropAlignment.transform
+                        : undefined,
+                    rotationOverride: heldCrispFrame?.rotation,
                   })}
                   className={imageClassName}
                 />

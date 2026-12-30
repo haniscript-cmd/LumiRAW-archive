@@ -16,6 +16,7 @@ import {
   markLegacyOrientationPhotos,
   repairCorruptedRawFilenames,
 } from './orientationMigration';
+import { deduplicatePhotos } from './projectSources';
 
 const STORAGE_PREFIX = 'luminance_raw_session_v2_';
 const ACTIVE_SESSION_KEY = 'luminance_raw_active_meta_v2';
@@ -650,6 +651,7 @@ export async function loadFullStudioSessionFromIndexedDB(): Promise<FullPersiste
           }
         }
 
+        let needsDedupPersist = false;
         const hydratedPhotosRaw = repairCorruptedRawFilenames(
           markLegacyOrientationPhotos(
             hydratePhotosFromStorage(data.photos, blobLookup)
@@ -671,6 +673,10 @@ export async function loadFullStudioSessionFromIndexedDB(): Promise<FullPersiste
                 sources: Array.isArray(proj.sources) ? proj.sources : undefined,
                 photos: hydratedProjPhotos,
               });
+              const deduped = deduplicatePhotos(rehydrated.photos);
+              if (deduped.removedCount > 0 || deduped.repairedIds > 0) {
+                needsDedupPersist = true;
+              }
               return {
                 ...proj,
                 orientationSchemaVersion: CURRENT_ORIENTATION_SCHEMA_VERSION,
@@ -679,7 +685,7 @@ export async function loadFullStudioSessionFromIndexedDB(): Promise<FullPersiste
                   ? proj.excludedCategoryIds
                   : [],
                 slideOverrides: proj.slideOverrides || {},
-                photos: rehydrated.photos,
+                photos: deduped.photos,
               };
             })
           : undefined;
@@ -687,14 +693,19 @@ export async function loadFullStudioSessionFromIndexedDB(): Promise<FullPersiste
           hydratedProjects?.find((p) => p.id === data.activeProjectId)?.sources ||
           hydratedProjects?.[0]?.sources ||
           [];
-        const hydratedPhotos = repairCorruptedRawFilenames(
+        const rehydratedActive = repairCorruptedRawFilenames(
           rehydrateProjectPaths({
             sources: activeProjSources,
             photos: hydratedPhotosRaw,
           }).photos
         ).photos;
+        const dedupedActive = deduplicatePhotos(rehydratedActive);
+        if (dedupedActive.removedCount > 0 || dedupedActive.repairedIds > 0) {
+          needsDedupPersist = true;
+        }
+        const hydratedPhotos = dedupedActive.photos;
 
-        resolve({
+        const result: FullPersistedStudioState = {
           folderName: data.folderName || 'Restored_Studio_Session',
           dirHandle: data.dirHandle || null,
           categories: Array.isArray(data.categories) ? data.categories : [],
@@ -715,7 +726,14 @@ export async function loadFullStudioSessionFromIndexedDB(): Promise<FullPersiste
           projects: hydratedProjects,
           activeProjectId: data.activeProjectId,
           savedAt: data.savedAt || Date.now(),
-        });
+        };
+
+        if (needsDedupPersist) {
+          // Persist healed duplicate-free state back asynchronously without blocking restore
+          void saveFullStudioSessionToIndexedDB(result, false).catch(() => {});
+        }
+
+        resolve(result);
       };
       tx.onerror = () => {
         resolve(null);
@@ -725,6 +743,33 @@ export async function loadFullStudioSessionFromIndexedDB(): Promise<FullPersiste
       resolve(null);
     }
   });
+}
+
+/**
+ * Awaits a session flush promise with a hard safety cap (default 1000ms) so closing or quitting
+ * the app never hangs waiting on IndexedDB.
+ */
+export async function flushSessionWithTimeout<T>(
+  work: Promise<T>,
+  timeoutMs = 1000,
+  fallback: T
+): Promise<{ completed: boolean; value: T }> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    const raced = await Promise.race([
+      work.then((value) => ({ completed: true as const, value })),
+      new Promise<{ completed: false; value: T }>((resolve) => {
+        timer = setTimeout(() => resolve({ completed: false, value: fallback }), timeoutMs);
+      }),
+    ]);
+    return raced;
+  } catch {
+    return { completed: false, value: fallback };
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 export async function clearSavedStudioSessionFromIndexedDB(): Promise<void> {
