@@ -1,13 +1,20 @@
 import { PhotoAsset, ProjectSource, StudioProject } from '../types/studio';
-import { createProjectSource, mergeIncomingSourcePhotos } from './projectSources';
+import {
+  createProjectSource,
+  getDescendantSourceIds,
+  getPhotoDedupKey,
+  mergeIncomingSourcePhotos,
+} from './projectSources';
 
 export const PHOTO_DRAG_MIME = 'application/x-luminance-photos';
+export const FOLDER_DRAG_MIME = 'application/x-lumiraw-folder';
 
 /**
  * In-memory active drag cache so `dragover` handlers can always know the exact
  * photo IDs and count even when browsers restrict `dataTransfer.getData()` during dragover.
  */
 let activeDraggedPhotoIdsCache: string[] = [];
+let activeDraggedFolderIdCache: string | null = null;
 let internalOutgoingDragActive = false;
 let internalDragCooldownUntil = 0;
 
@@ -50,8 +57,37 @@ export function clearActiveDraggedPhotoIds(keepCooldownMs = 350): void {
   internalDragCooldownUntil = keepCooldownMs > 0 ? Date.now() + keepCooldownMs : 0;
 }
 
+export function setActiveDraggedFolderId(folderId: string | null): void {
+  activeDraggedFolderIdCache = folderId || null;
+  if (activeDraggedFolderIdCache) {
+    internalOutgoingDragActive = true;
+    internalDragCooldownUntil = Date.now() + 600;
+  }
+}
+
+export function getActiveDraggedFolderId(): string | null {
+  return activeDraggedFolderIdCache;
+}
+
+export function clearActiveDraggedFolderId(keepCooldownMs = 350): void {
+  activeDraggedFolderIdCache = null;
+  internalOutgoingDragActive = false;
+  internalDragCooldownUntil = keepCooldownMs > 0 ? Date.now() + keepCooldownMs : 0;
+}
+
+export function hasFolderDragPayload(dt?: DataTransfer | null): boolean {
+  if (activeDraggedFolderIdCache) return true;
+  if (!dt) return false;
+  try {
+    return Array.from(dt.types || []).includes(FOLDER_DRAG_MIME);
+  } catch {
+    return false;
+  }
+}
+
 export function resetAllDragFlagsForTest(): void {
   activeDraggedPhotoIdsCache = [];
+  activeDraggedFolderIdCache = null;
   internalOutgoingDragActive = false;
   internalDragCooldownUntil = 0;
 }
@@ -290,5 +326,152 @@ export function copyPhotosIntoTargetProject(
     },
     addedCount: merged.addedAssets.length,
     skippedDuplicates: merged.skippedDuplicates,
+  };
+}
+
+/**
+ * Transfers/attaches a Disk Folder or Virtual Folder (along with its nested descendant
+ * folders and contained photos) into an adjacent open project while preserving disk paths
+ * and deduplicating photos by canonical absolute disk path.
+ */
+export function transferFolderIntoTargetProject(params: {
+  sourceProjectSources: ProjectSource[];
+  sourceProjectPhotos: PhotoAsset[];
+  targetProject: StudioProject;
+  folderId: string;
+}): {
+  nextTargetProject: StudioProject;
+  transferredSourceIds: string[];
+  addedPhotosCount: number;
+  skippedDuplicates: number;
+  rootFolderName: string;
+} {
+  const { sourceProjectSources, sourceProjectPhotos, targetProject, folderId } = params;
+  const rootFolder = sourceProjectSources.find((s) => s.id === folderId);
+  if (!rootFolder) {
+    return {
+      nextTargetProject: targetProject,
+      transferredSourceIds: [],
+      addedPhotosCount: 0,
+      skippedDuplicates: 0,
+      rootFolderName: '',
+    };
+  }
+
+  const descendants = getDescendantSourceIds(sourceProjectSources, folderId);
+  const transferIds = new Set<string>([folderId, ...descendants]);
+  const foldersToCopy = sourceProjectSources.filter((s) => transferIds.has(s.id));
+
+  const targetSources: ProjectSource[] = Array.isArray(targetProject.sources)
+    ? [...targetProject.sources]
+    : [];
+  const existingSourceIds = new Set(targetSources.map((s) => s.id));
+  const sourceIdMap = new Map<string, string>();
+
+  // Create collision-free IDs inside target project
+  for (const s of foldersToCopy) {
+    let nextId = s.id;
+    let attempt = 1;
+    while (existingSourceIds.has(nextId)) {
+      nextId = `${s.id}_xfer_${attempt++}`;
+    }
+    existingSourceIds.add(nextId);
+    sourceIdMap.set(s.id, nextId);
+  }
+
+  const clonedSources: ProjectSource[] = foldersToCopy.map((s) => {
+    const mappedId = sourceIdMap.get(s.id)!;
+    const mappedParent =
+      s.id === folderId
+        ? undefined
+        : s.parentSourceId && sourceIdMap.has(s.parentSourceId)
+        ? sourceIdMap.get(s.parentSourceId)
+        : undefined;
+    return {
+      ...s,
+      id: mappedId,
+      parentSourceId: mappedParent,
+      ...(s.kind === 'virtual' ? { virtual: true } : {}),
+    };
+  });
+
+  const isVirtualRoot = rootFolder.kind === 'virtual';
+  const matchingPhotos = sourceProjectPhotos.filter((p) => {
+    if (isVirtualRoot) {
+      return Boolean(p.virtualFolderIds?.some((vid) => transferIds.has(vid)));
+    }
+    return Boolean(p.sourceId && transferIds.has(p.sourceId));
+  });
+
+  const existingPhotoIds = new Set(targetProject.photos.map((p) => p.id));
+  const existingPhotoByKey = new Map<string, number>();
+  const nextTargetPhotos = [...targetProject.photos];
+  for (let i = 0; i < nextTargetPhotos.length; i++) {
+    existingPhotoByKey.set(getPhotoDedupKey(nextTargetPhotos[i]), i);
+  }
+
+  let addedPhotosCount = 0;
+  let skippedDuplicates = 0;
+  const fallbackSourceId = sourceIdMap.get(folderId)!;
+
+  for (const p of matchingPhotos) {
+    const key = getPhotoDedupKey(p);
+    const mappedVirtualIds = p.virtualFolderIds
+      ?.filter((vid) => sourceIdMap.has(vid))
+      .map((vid) => sourceIdMap.get(vid)!);
+
+    if (existingPhotoByKey.has(key)) {
+      skippedDuplicates++;
+      // If transferring a virtual folder and photo already exists in target, attach virtual membership
+      if (isVirtualRoot && mappedVirtualIds && mappedVirtualIds.length > 0) {
+        const idx = existingPhotoByKey.get(key)!;
+        const curr = nextTargetPhotos[idx];
+        const mergedVids = Array.from(new Set([...(curr.virtualFolderIds || []), ...mappedVirtualIds]));
+        nextTargetPhotos[idx] = { ...curr, virtualFolderIds: mergedVids };
+      }
+      continue;
+    }
+
+    let nextPhotoId = p.id;
+    let attempt = 1;
+    while (existingPhotoIds.has(nextPhotoId)) {
+      nextPhotoId = `${fallbackSourceId}::${p.id || p.basename}_${attempt++}`;
+    }
+    existingPhotoIds.add(nextPhotoId);
+
+    const mappedSourceId =
+      p.sourceId && sourceIdMap.has(p.sourceId)
+        ? sourceIdMap.get(p.sourceId)!
+        : isVirtualRoot
+        ? targetSources[0]?.id || fallbackSourceId
+        : fallbackSourceId;
+
+    const cloned: PhotoAsset = {
+      ...p,
+      id: nextPhotoId,
+      sourceId: mappedSourceId,
+      sourceLabel: clonedSources.find((s) => s.id === mappedSourceId)?.name || rootFolder.name,
+      ...(mappedVirtualIds && mappedVirtualIds.length > 0
+        ? { virtualFolderIds: mappedVirtualIds }
+        : { virtualFolderIds: undefined }),
+    };
+    existingPhotoByKey.set(key, nextTargetPhotos.length);
+    nextTargetPhotos.push(cloned);
+    addedPhotosCount++;
+  }
+
+  return {
+    nextTargetProject: {
+      ...targetProject,
+      sources: [...targetSources, ...clonedSources],
+      photos: nextTargetPhotos,
+      focusedPhotoId: targetProject.focusedPhotoId || nextTargetPhotos[0]?.id || null,
+      updatedAt: Date.now(),
+      isDirty: true,
+    },
+    transferredSourceIds: Array.from(transferIds),
+    addedPhotosCount,
+    skippedDuplicates,
+    rootFolderName: rootFolder.name,
   };
 }

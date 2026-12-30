@@ -31,6 +31,7 @@ import {
 } from '../utils/nativeBridge';
 import {
   computeCrispImageSizing,
+  decodeImageOffThread,
   getCachedTrueFullResPreview,
   getCachedTrueRawPreview,
   resolveTrueFullResPreview,
@@ -183,6 +184,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
     } | null>(null);
     const [isDecodingTrueFullRes, setIsDecodingTrueFullRes] = useState(false);
     const [trueRawPillState, setTrueRawPillState] = useState<'idle' | 'decoding' | 'ready'>('idle');
+    const previewGenRef = useRef(0);
     const trueRawPillTimerRef = useRef<number | null>(null);
     const [previewError, setPreviewError] = useState<string | null>(null);
     const [previewRetryNonce, setPreviewRetryNonce] = useState(0);
@@ -272,7 +274,8 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       setFailedSrcs(new Set());
     }, [photo?.id]);
 
-    // Thumbnail-first instant frame switch: upgrade to full-res JPEG after 80ms settle (or immediately if cached)
+    // Thumbnail-first instant frame switch: keep cached thumbnail visible while pre-decoding
+    // full-res URL off-thread so swapping never flashes black.
     useEffect(() => {
       if (!photo) return;
       if (
@@ -283,11 +286,20 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         setFullResSettledPhotoId(photo.id);
         return;
       }
+      const abortController = new AbortController();
+      const targetUrl = photo.fullResUrl;
+      const targetId = photo.id;
       const timer = window.setTimeout(() => {
-        decodedLoupeUrlCache.add(photo.fullResUrl!);
-        setFullResSettledPhotoId(photo.id);
-      }, 80);
-      return () => window.clearTimeout(timer);
+        void decodeImageOffThread(targetUrl, abortController.signal).then((ok) => {
+          if (abortController.signal.aborted || !ok) return;
+          decodedLoupeUrlCache.add(targetUrl);
+          setFullResSettledPhotoId(targetId);
+        });
+      }, 40);
+      return () => {
+        abortController.abort();
+        window.clearTimeout(timer);
+      };
     }, [photo?.id, photo?.fullResUrl, photo?.thumbnailUrl]);
 
     // True 100% native-resolution RAW preview loader + fallback recovery when preview URL is missing
@@ -332,11 +344,12 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       }
 
       let cancelled = false;
+      const myGen = ++previewGenRef.current;
       const abortController = new AbortController();
       setIsDecodingTrueFullRes(true);
       if (missingDirectUrl) setPreviewError(null);
       const hangTimer = window.setTimeout(() => {
-        if (cancelled) return;
+        if (cancelled || myGen !== previewGenRef.current) return;
         abortController.abort();
         setIsDecodingTrueFullRes(false);
         if (missingDirectUrl) {
@@ -346,17 +359,23 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       }, 10000);
 
       void resolveTrueFullResPreview(photo, abortController.signal)
-        .then((entry) => {
-          if (cancelled) return;
-          window.clearTimeout(hangTimer);
-          setIsDecodingTrueFullRes(false);
+        .then(async (entry) => {
+          if (cancelled || myGen !== previewGenRef.current || abortController.signal.aborted) return;
           if (!entry) {
+            window.clearTimeout(hangTimer);
+            setIsDecodingTrueFullRes(false);
             if (missingDirectUrl) {
               setPreviewError(`Could not extract a preview from ${photo.displayFilename}.`);
             }
             return;
           }
+          // Pre-decode full-res image off-thread before swapping src to prevent black flash
+          await decodeImageOffThread(entry.objectUrl, abortController.signal);
+          if (cancelled || myGen !== previewGenRef.current || abortController.signal.aborted) return;
+          window.clearTimeout(hangTimer);
+          setIsDecodingTrueFullRes(false);
           setPreviewError(null);
+          decodedLoupeUrlCache.add(entry.objectUrl);
           setTrueFullResState({
             photoId: photo.id,
             url: entry.objectUrl,
@@ -370,7 +389,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
           }
         })
         .catch(() => {
-          if (cancelled) return;
+          if (cancelled || myGen !== previewGenRef.current) return;
           window.clearTimeout(hangTimer);
           setIsDecodingTrueFullRes(false);
           if (missingDirectUrl) {
@@ -451,12 +470,15 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         if (cancelled) return;
         setTrueRawPillState('decoding');
         void resolveTrueRawDemosaicPreview(photo, abortController.signal)
-          .then((entry) => {
-            if (cancelled) return;
+          .then(async (entry) => {
+            if (cancelled || abortController.signal.aborted) return;
             if (!entry) {
               setTrueRawPillState('idle');
               return;
             }
+            await decodeImageOffThread(entry.objectUrl, abortController.signal);
+            if (cancelled || abortController.signal.aborted) return;
+            decodedLoupeUrlCache.add(entry.objectUrl);
             setTrueFullResState({
               photoId: photo.id,
               url: entry.objectUrl,
@@ -497,29 +519,60 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
       };
     }, []);
 
-    // Debounced background pre-decode of immediate neighbors (+/-1)
+    // Low-priority background pre-warm (prefetch + off-thread decode) of immediate neighbors (N+1, N-1)
     useEffect(() => {
       if (!allVisiblePhotos.length || photoIndex < 0) return;
-      const timer = window.setTimeout(() => {
+      const abortController = new AbortController();
+      let idleHandle: number | null = null;
+
+      const runPrewarm = () => {
+        if (abortController.signal.aborted || document.visibilityState === 'hidden') return;
         const neighborOffsets = [1, -1];
         for (const offset of neighborOffsets) {
           const target = allVisiblePhotos[photoIndex + offset];
-          const src = target?.fullResUrl || target?.thumbnailUrl;
-          if (!src || decodedLoupeUrlCache.has(src)) continue;
-          if (decodedLoupeUrlCache.size > 80) {
-            decodedLoupeUrlCache.clear();
+          if (!target) continue;
+          const directSrc = target.fullResUrl || target.thumbnailUrl;
+          if (directSrc && !decodedLoupeUrlCache.has(directSrc)) {
+            if (decodedLoupeUrlCache.size > 80) {
+              decodedLoupeUrlCache.clear();
+            }
+            void decodeImageOffThread(directSrc, abortController.signal).then((ok) => {
+              if (ok && !abortController.signal.aborted) {
+                decodedLoupeUrlCache.add(directSrc);
+              }
+            });
           }
-          decodedLoupeUrlCache.add(src);
-          const img = new Image();
-          img.decoding = 'async';
-          img.src = src;
-          if (typeof img.decode === 'function') {
-            img.decode().catch(() => {});
+          // Quietly pre-warm the full-res preview cache for immediate neighbor frames
+          if (!target.isSample && (target.nefPath || target.jpgPath || target.filePath)) {
+            void resolveTrueFullResPreview(target, abortController.signal).then((entry) => {
+              if (!entry || abortController.signal.aborted) return;
+              if (!decodedLoupeUrlCache.has(entry.objectUrl)) {
+                void decodeImageOffThread(entry.objectUrl, abortController.signal).then((ok) => {
+                  if (ok && !abortController.signal.aborted) {
+                    decodedLoupeUrlCache.add(entry.objectUrl);
+                  }
+                });
+              }
+            });
           }
         }
-      }, 200);
+      };
+
+      const timer = window.setTimeout(() => {
+        if (abortController.signal.aborted) return;
+        if (typeof (window as any).requestIdleCallback === 'function') {
+          idleHandle = (window as any).requestIdleCallback(runPrewarm, { timeout: 600 });
+        } else {
+          runPrewarm();
+        }
+      }, 220);
+
       return () => {
+        abortController.abort();
         window.clearTimeout(timer);
+        if (idleHandle !== null && typeof (window as any).cancelIdleCallback === 'function') {
+          (window as any).cancelIdleCallback(idleHandle);
+        }
       };
     }, [allVisiblePhotos, photoIndex]);
 
@@ -1050,7 +1103,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
         style={{ height: `${isFsOverlay ? 72 : filmstripHeight}px` }}
         className={
           isFsOverlay
-            ? 'px-3 py-1.5 rounded-xl bg-black/80 backdrop-blur-md border border-white/10 flex items-center gap-1.5 overflow-x-auto max-w-[92vw]'
+            ? 'px-3 py-1.5 rounded-xl bg-[#0F1012]/94 border border-white/10 flex items-center gap-1.5 overflow-x-auto max-w-[92vw]'
             : 'px-3 bg-[#0A0C10] flex items-center gap-1.5 overflow-x-auto shrink-0'
         }
       >
@@ -1075,7 +1128,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
               }}
               onMouseUp={(e) => e.currentTarget.blur()}
               title={item.displayFilename}
-              style={{ height: `${thumbH}px`, width: `${thumbW}px` }}
+              style={{ height: `${thumbH}px`, width: `${thumbW}px`, contain: 'layout style paint' }}
               className={`relative rounded overflow-hidden border transition-colors shrink-0 bg-[#07080B] flex items-center justify-center cursor-pointer ${
                 isActive
                   ? 'border-amber-400 ring-1 ring-amber-400/60 z-10'
@@ -1653,7 +1706,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
               {trueRawPillState === 'decoding' && (
                 <span
                   data-testid="loupe-raw-decoding-pill"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/80 backdrop-blur-md border border-amber-500/40 text-[10.5px] font-mono text-amber-200 shadow-lg"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#0F1012]/94 border border-amber-500/40 text-[10.5px] font-mono text-amber-200 shadow-lg"
                 >
                   <Loader2 className="w-3 h-3 animate-spin text-amber-400" />
                   <span>Decoding RAW...</span>
@@ -1662,7 +1715,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
               {trueRawPillState === 'ready' && (
                 <span
                   data-testid="loupe-true-raw-pill"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-950/90 backdrop-blur-md border border-emerald-500/50 text-[10.5px] font-mono text-emerald-200 shadow-lg"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-950/95 border border-emerald-500/50 text-[10.5px] font-mono text-emerald-200 shadow-lg"
                 >
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                   <span>True RAW 1:1</span>
@@ -1671,7 +1724,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
               {showPreviewSourceBadge && (
                 <span
                   data-testid="loupe-dev-source-badge"
-                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#0F1012]/90 backdrop-blur-md border border-neutral-700/80 text-[10px] font-mono text-neutral-200 tabular-nums shadow"
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#0F1012]/94 border border-neutral-700/80 text-[10px] font-mono text-neutral-200 tabular-nums shadow"
                 >
                   <span
                     className={
@@ -1713,7 +1766,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
               onMouseDown={(e) => e.stopPropagation()}
             >
               {filmstripSlice.length > 1 && filmstripContent(true)}
-              <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-black/80 backdrop-blur-md border border-white/10 text-[11px] text-neutral-300">
+              <div className="flex items-center gap-2 px-3 py-1 rounded-full bg-[#0F1012]/94 border border-white/10 text-[11px] text-neutral-300">
                 <span className="font-mono text-neutral-200">{photo.displayFilename}</span>
                 <span className="text-neutral-600">·</span>
                 <span className="tabular-nums text-neutral-400">

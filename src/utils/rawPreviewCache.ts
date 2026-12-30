@@ -31,22 +31,101 @@ export interface FullResPreviewEntry {
 const PREVIEW_RESOLVE_TIMEOUT_MS = 12000;
 const LIBRAW_DECODE_TIMEOUT_MS = 15000;
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+export function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string,
+  signal?: AbortSignal
+): Promise<T> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException(`Aborted before ${label}`, 'AbortError'));
+  }
   return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new DOMException(`Aborted during ${label}`, 'AbortError'));
+    };
     const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(new Error(`Timeout after ${ms}ms during ${label}`));
     }, ms);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
     promise.then(
       (val) => {
-        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        cleanup();
         resolve(val);
       },
       (err) => {
-        clearTimeout(timer);
+        if (settled) return;
+        settled = true;
+        cleanup();
         reject(err);
       }
     );
   });
+}
+
+function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T | null> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise<T | null>((resolve, reject) => {
+    const onAbort = () => resolve(null);
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(signal.aborted ? null : val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        if (signal.aborted) resolve(null);
+        else reject(err);
+      }
+    );
+  });
+}
+
+/**
+ * Off-thread image decode helper so Loupe never swaps in an undecoded URL or flashes black.
+ */
+export async function decodeImageOffThread(
+  url: string,
+  signal?: AbortSignal
+): Promise<boolean> {
+  if (!url || signal?.aborted) return false;
+  if (typeof Image === 'undefined') return true;
+  const img = new Image();
+  img.decoding = 'async';
+  img.referrerPolicy = 'no-referrer';
+  img.src = url;
+  if (signal?.aborted) return false;
+  try {
+    if (typeof img.decode === 'function') {
+      await raceWithAbort(img.decode(), signal);
+    } else {
+      await raceWithAbort(
+        new Promise<void>((resolve, reject) => {
+          img.onload = () => resolve();
+          img.onerror = () => reject(new Error('Image load failed'));
+        }),
+        signal
+      );
+    }
+    return !signal?.aborted;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -292,19 +371,26 @@ async function createBitmapFromBlobSafe(blob: Blob): Promise<ImageBitmap | null>
   }
 }
 
-async function readDiskBytesViaElectron(diskPath: string | undefined): Promise<Uint8Array | null> {
-  if (!diskPath) return null;
+async function readDiskBytesViaElectron(
+  diskPath: string | undefined,
+  signal?: AbortSignal
+): Promise<Uint8Array | null> {
+  if (!diskPath || signal?.aborted) return null;
   const native = getLumiNative();
   if (!native) return null;
   try {
     const ab = await withTimeout(
       native.fs.readFile(diskPath),
       PREVIEW_RESOLVE_TIMEOUT_MS,
-      `fs.readFile(${diskPath})`
+      `fs.readFile(${diskPath})`,
+      signal
     );
+    if (signal?.aborted) return null;
     return new Uint8Array(ab);
   } catch (err) {
-    logWarn('raw', `Electron fs.readFile failed for ${diskPath}`, err);
+    if (!signal?.aborted) {
+      logWarn('raw', `Electron fs.readFile failed for ${diskPath}`, err);
+    }
     return null;
   }
 }
@@ -326,7 +412,7 @@ export async function resolveTrueFullResPreview(
   if (hit) return hit;
 
   const pending = pendingResolutions.get(key);
-  if (pending) return pending;
+  if (pending) return raceWithAbort(pending, signal);
 
   const job = (async (): Promise<FullResPreviewEntry | null> => {
     const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -384,7 +470,8 @@ export async function resolveTrueFullResPreview(
           const ipcRes = await withTimeout(
             native.raw.getFullResPreview(rawDiskPath),
             PREVIEW_RESOLVE_TIMEOUT_MS,
-            `raw:getFullResPreview(${photo.displayFilename})`
+            `raw:getFullResPreview(${photo.displayFilename})`,
+            signal
           );
           if (signal?.aborted) return null;
           if (ipcRes && ipcRes.ok && ipcRes.jpegBytes && ipcRes.jpegBytes.byteLength > 0) {
@@ -474,13 +561,14 @@ export async function resolveTrueFullResPreview(
         const buffer = await withTimeout(
           rawFile.arrayBuffer(),
           PREVIEW_RESOLVE_TIMEOUT_MS,
-          `rawFile.arrayBuffer(${photo.displayFilename})`
+          `rawFile.arrayBuffer(${photo.displayFilename})`,
+          signal
         );
         rawBytes = new Uint8Array(buffer);
       } else {
         const rawDiskPath = photo.nefPath || photo.filePath;
         if (rawDiskPath) {
-          rawBytes = await readDiskBytesViaElectron(rawDiskPath);
+          rawBytes = await readDiskBytesViaElectron(rawDiskPath, signal);
         }
       }
 
@@ -505,6 +593,10 @@ export async function resolveTrueFullResPreview(
           copy.set(extracted.jpegBytes);
           const blob = new Blob([copy], { type: 'image/jpeg' });
           const bitmap = await createBitmapFromBlobSafe(blob);
+          if (signal?.aborted) {
+            bitmap?.close();
+            return null;
+          }
           const objectUrl = URL.createObjectURL(blob);
           const entry: FullResPreviewEntry = {
             photoId: photo.id,
@@ -567,11 +659,17 @@ export async function resolveTrueFullResPreview(
         try {
           logDebug('raw', `Attempting libraw-wasm full decode for ${photo.displayFilename}`);
           const decoded = await withTimeout(
-            decodeFullRawSensorToBlob(rawBytes, 3, 0.98),
+            decodeFullRawSensorToBlob(rawBytes, 3, 0.98, signal),
             LIBRAW_DECODE_TIMEOUT_MS,
-            `libraw-wasm(${photo.displayFilename})`
+            `libraw-wasm(${photo.displayFilename})`,
+            signal
           );
+          if (signal?.aborted) return null;
           const bitmap = await createBitmapFromBlobSafe(decoded.blob);
+          if (signal?.aborted) {
+            bitmap?.close();
+            return null;
+          }
           const objectUrl = URL.createObjectURL(decoded.blob);
           const entry: FullResPreviewEntry = {
             photoId: photo.id,
@@ -586,6 +684,7 @@ export async function resolveTrueFullResPreview(
           finishLog('libraw-wasm', entry.width, entry.height);
           return entry;
         } catch (wasmErr) {
+          if (signal?.aborted) return null;
           logWarn('raw', `libraw-wasm failed for ${photo.displayFilename}`, wasmErr);
           // Return largest embedded JPEG even if smaller than sensor
           if (extracted) {
@@ -593,6 +692,10 @@ export async function resolveTrueFullResPreview(
             copy.set(extracted.jpegBytes);
             const blob = new Blob([copy], { type: 'image/jpeg' });
             const bitmap = await createBitmapFromBlobSafe(blob);
+            if (signal?.aborted) {
+              bitmap?.close();
+              return null;
+            }
             const objectUrl = URL.createObjectURL(blob);
             const entry: FullResPreviewEntry = {
               photoId: photo.id,
@@ -610,6 +713,7 @@ export async function resolveTrueFullResPreview(
         }
       }
 
+      if (signal?.aborted) return null;
       // 4) Fallbacks when RAW bytes weren't available
       if (pairedMediaUrl) {
         const entry: FullResPreviewEntry = {
@@ -629,6 +733,10 @@ export async function resolveTrueFullResPreview(
       const fallbackBlob = pairedJpegBlob || photo.fullBlob;
       if (fallbackBlob && fallbackBlob.size > 0) {
         const bitmap = await createBitmapFromBlobSafe(fallbackBlob);
+        if (signal?.aborted) {
+          bitmap?.close();
+          return null;
+        }
         const objectUrl = URL.createObjectURL(fallbackBlob);
         const entry: FullResPreviewEntry = {
           photoId: photo.id,
@@ -682,7 +790,7 @@ export async function resolveTrueRawDemosaicPreview(
   if (hit) return hit;
 
   const pending = pendingTrueRawResolutions.get(key);
-  if (pending) return pending;
+  if (pending) return raceWithAbort(pending, signal);
 
   const job = (async (): Promise<FullResPreviewEntry | null> => {
     const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -697,7 +805,8 @@ export async function resolveTrueRawDemosaicPreview(
           const res = await withTimeout(
             native.raw.readRawForDecode(rawDiskPath),
             PREVIEW_RESOLVE_TIMEOUT_MS,
-            `raw:readRawForDecode(${photo.displayFilename})`
+            `raw:readRawForDecode(${photo.displayFilename})`,
+            signal
           );
           if (signal?.aborted) return null;
           if (res?.ok && res.rawBytes && res.rawBytes.byteLength > 0) {
@@ -707,7 +816,9 @@ export async function resolveTrueRawDemosaicPreview(
                 : new Uint8Array(res.rawBytes);
           }
         } catch (err) {
-          logWarn('raw', `raw:readRawForDecode failed for ${photo.displayFilename}`, err);
+          if (!signal?.aborted) {
+            logWarn('raw', `raw:readRawForDecode failed for ${photo.displayFilename}`, err);
+          }
         }
       }
 
@@ -716,23 +827,26 @@ export async function resolveTrueRawDemosaicPreview(
         const ab = await withTimeout(
           photo.nefFile.arrayBuffer(),
           PREVIEW_RESOLVE_TIMEOUT_MS,
-          `nefFile.arrayBuffer(${photo.displayFilename})`
+          `nefFile.arrayBuffer(${photo.displayFilename})`,
+          signal
         );
         rawBytes = new Uint8Array(ab);
       } else if (!rawBytes && photo.nefHandle && typeof photo.nefHandle.getFile === 'function') {
         const f = await withTimeout<File>(
           photo.nefHandle.getFile(),
           PREVIEW_RESOLVE_TIMEOUT_MS,
-          `nefHandle.getFile(${photo.displayFilename})`
+          `nefHandle.getFile(${photo.displayFilename})`,
+          signal
         );
         const ab = await withTimeout<ArrayBuffer>(
           f.arrayBuffer(),
           PREVIEW_RESOLVE_TIMEOUT_MS,
-          `nefHandle.arrayBuffer(${photo.displayFilename})`
+          `nefHandle.arrayBuffer(${photo.displayFilename})`,
+          signal
         );
         rawBytes = new Uint8Array(ab);
       } else if (!rawBytes && rawDiskPath) {
-        rawBytes = await readDiskBytesViaElectron(rawDiskPath);
+        rawBytes = await readDiskBytesViaElectron(rawDiskPath, signal);
       }
 
       if (signal?.aborted || !rawBytes || rawBytes.byteLength === 0) {
@@ -741,9 +855,10 @@ export async function resolveTrueRawDemosaicPreview(
 
       logInfo('raw', `Starting true RAW demosaic for ${photo.displayFilename}`);
       const decoded = await withTimeout(
-        decodeFullRawSensorToBlob(rawBytes, 3, 0.96),
+        decodeFullRawSensorToBlob(rawBytes, 3, 0.96, signal),
         LIBRAW_DECODE_TIMEOUT_MS + 10000,
-        `true-raw-demosaic(${photo.displayFilename})`
+        `true-raw-demosaic(${photo.displayFilename})`,
+        signal
       );
       if (signal?.aborted) {
         return null;

@@ -43,6 +43,18 @@ import {
 import { getSourceRootPath, normalizeRelativePath } from '../utils/pathRehydration';
 import { createZipArchiveBlob, ZipEntryInput } from '../utils/zipBuilder';
 
+export interface ExportedFileRecord {
+  absPath: string;
+  relativeFolder: string;
+  relativeOutputPath: string;
+  outputFilename: string;
+  format: 'JPG' | 'RAW';
+  size: number;
+  lastModified: number;
+  sourcePhoto: PhotoAsset;
+  kind: 'copy_original' | 'move_original' | 'convert_jpeg';
+}
+
 export interface ExportOrganizeCompletionInfo {
   createdFolderNames: string[];
   writtenCount: number;
@@ -50,6 +62,7 @@ export interface ExportOrganizeCompletionInfo {
   errorCount: number;
   destinationDir: string;
   insideProjectSource: ProjectSource | null;
+  exportedRecords?: ExportedFileRecord[];
 }
 
 interface ExportOrganizeViewProps {
@@ -407,6 +420,7 @@ export const ExportOrganizeView: React.FC<ExportOrganizeViewProps> = ({
     let moved = 0;
     let errors = 0;
     const movedUpdates: MovedPhotoPathUpdate[] = [];
+    const exportedRecords: ExportedFileRecord[] = [];
     const createdFolderNames = new Set<string>(plan.createdFolders);
     const zipEntries: ZipEntryInput[] = [];
     const resizeLongEdge = getResizeMaxLongEdge(config);
@@ -456,19 +470,43 @@ export const ExportOrganizeView: React.FC<ExportOrganizeViewProps> = ({
                 if (res.ok) {
                   written++;
                   moved++;
+                  const finalPath = res.path || absPath;
                   movedUpdates.push({
                     photoId: photo.id,
-                    newFilePath: res.path || absPath,
-                    ...(prefer === 'raw' ? { newNefPath: res.path || absPath } : { newJpgPath: res.path || absPath }),
+                    newFilePath: finalPath,
+                    ...(prefer === 'raw' ? { newNefPath: finalPath } : { newJpgPath: finalPath }),
                     ...(relToSource ? { newRelativePath: relToSource } : {}),
+                  });
+                  exportedRecords.push({
+                    absPath: finalPath,
+                    relativeFolder: op.relativeFolder,
+                    relativeOutputPath: op.relativeOutputPath,
+                    outputFilename: op.outputFilename,
+                    format: prefer === 'jpg' ? 'JPG' : 'RAW',
+                    size: photo.fileSize || 0,
+                    lastModified: Date.now(),
+                    sourcePhoto: photo,
+                    kind: op.kind,
                   });
                 } else {
                   errors++;
                 }
               } else {
                 const res = await native.fs.copyFile(srcDiskPath, absPath);
-                if (res.ok) written++;
-                else errors++;
+                if (res.ok) {
+                  written++;
+                  exportedRecords.push({
+                    absPath: res.path || absPath,
+                    relativeFolder: op.relativeFolder,
+                    relativeOutputPath: op.relativeOutputPath,
+                    outputFilename: op.outputFilename,
+                    format: prefer === 'jpg' ? 'JPG' : 'RAW',
+                    size: photo.fileSize || 0,
+                    lastModified: Date.now(),
+                    sourcePhoto: photo,
+                    kind: op.kind,
+                  });
+                } else errors++;
               }
             } else {
               // Convert to JPEG
@@ -495,8 +533,20 @@ export const ExportOrganizeView: React.FC<ExportOrganizeViewProps> = ({
               const finalBlob = await resizeJpegBlobIfNeeded(converted.blob, resizeLongEdge, config.jpegQuality);
               const outBytes = new Uint8Array(await finalBlob.arrayBuffer());
               const res = await native.fs.writeFile(absPath, outBytes);
-              if (res.ok) written++;
-              else errors++;
+              if (res.ok) {
+                written++;
+                exportedRecords.push({
+                  absPath: res.path || absPath,
+                  relativeFolder: op.relativeFolder,
+                  relativeOutputPath: op.relativeOutputPath,
+                  outputFilename: op.outputFilename,
+                  format: 'JPG',
+                  size: outBytes.byteLength,
+                  lastModified: Date.now(),
+                  sourcePhoto: photo,
+                  kind: op.kind,
+                });
+              } else errors++;
             }
           } else {
             // Browser mode: write into picked DirectoryHandle or collect for ZIP download
@@ -590,6 +640,7 @@ export const ExportOrganizeView: React.FC<ExportOrganizeViewProps> = ({
           errorCount: errors,
           destinationDir: destLabel,
           insideProjectSource,
+          exportedRecords,
         });
         notifyStatus?.(`Export & Organize complete: ${written} file(s) written.`);
       }

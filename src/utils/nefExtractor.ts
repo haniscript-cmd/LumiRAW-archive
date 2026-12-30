@@ -1971,14 +1971,14 @@ export class NefWorkerPool {
     }
   > = new Map();
   private timeouts: Map<string, ReturnType<typeof setTimeout>> = new Map();
+  private cancelledIds: Set<string> = new Set();
   private workerBlobUrl: string | null = null;
   private readonly taskTimeoutMs = 20000;
 
   constructor(poolSize?: number) {
     if (typeof window === 'undefined' || typeof Worker === 'undefined') return;
-    const concurrency =
-      poolSize ||
-      Math.min(8, Math.max(4, (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 6));
+    const hw = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency : undefined;
+    const concurrency = clampWorkerPoolSize(poolSize, hw);
     const blob = new Blob([WORKER_SCRIPT], { type: 'application/javascript' });
     this.workerBlobUrl = URL.createObjectURL(blob);
 
@@ -2002,6 +2002,11 @@ export class NefWorkerPool {
           this.timeouts.delete(id);
         }
         this.activeByWorker.set(worker, null);
+        if (this.cancelledIds.delete(id)) {
+          // Discard cancelled worker output immediately without dispatching callbacks
+          this.dispatchNext();
+          return;
+        }
         const cb = this.callbacks.get(id);
         if (cb) {
           this.callbacks.delete(id);
@@ -2029,10 +2034,12 @@ export class NefWorkerPool {
             clearTimeout(timer);
             this.timeouts.delete(activeId);
           }
-          const cb = this.callbacks.get(activeId);
-          if (cb) {
-            this.callbacks.delete(activeId);
-            cb.reject(new Error(ev.message || 'RAW extraction worker crashed'));
+          if (!this.cancelledIds.delete(activeId)) {
+            const cb = this.callbacks.get(activeId);
+            if (cb) {
+              this.callbacks.delete(activeId);
+              cb.reject(new Error(ev.message || 'RAW extraction worker crashed'));
+            }
           }
         }
         this.dispatchNext();
@@ -2041,11 +2048,53 @@ export class NefWorkerPool {
     }
   }
 
+  public getPoolSize(): number {
+    return this.workers.length;
+  }
+
+  public cancel(id: string): void {
+    const qIdx = this.queue.findIndex((t) => t.id === id);
+    if (qIdx !== -1) {
+      const [removed] = this.queue.splice(qIdx, 1);
+      removed.reject(new DOMException('Worker task cancelled', 'AbortError'));
+      return;
+    }
+    const timer = this.timeouts.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.timeouts.delete(id);
+    }
+    const cb = this.callbacks.get(id);
+    if (cb) {
+      this.callbacks.delete(id);
+      this.cancelledIds.add(id);
+      cb.reject(new DOMException('Worker task cancelled', 'AbortError'));
+    }
+  }
+
+  public cancelAll(): void {
+    const dropped = this.queue.splice(0, this.queue.length);
+    for (const task of dropped) {
+      task.reject(new DOMException('Worker task cancelled', 'AbortError'));
+    }
+    for (const [id, cb] of this.callbacks.entries()) {
+      const timer = this.timeouts.get(id);
+      if (timer) {
+        clearTimeout(timer);
+        this.timeouts.delete(id);
+      }
+      this.cancelledIds.add(id);
+      cb.reject(new DOMException('Worker task cancelled', 'AbortError'));
+    }
+    this.callbacks.clear();
+  }
+
   public processFile(
     id: string,
     file: File,
     thumbMaxDim = 440,
-    extractFull = true
+    extractFull = true,
+    signal?: AbortSignal
   ): Promise<{
     thumbBlob: Blob;
     fullBlob: Blob | null;
@@ -2054,8 +2103,39 @@ export class NefWorkerPool {
     orientationDegrees: number;
     exif?: ExtractedExifFields;
   }> {
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('Worker task aborted', 'AbortError'));
+    }
     return new Promise((resolve, reject) => {
-      this.queue.push({ id, file, thumbMaxDim, extractFull, resolve, reject });
+      let onAbort: (() => void) | null = null;
+      const cleanupAbort = () => {
+        if (signal && onAbort) {
+          signal.removeEventListener('abort', onAbort);
+          onAbort = null;
+        }
+      };
+      const wrappedResolve: typeof resolve = (val) => {
+        cleanupAbort();
+        resolve(val);
+      };
+      const wrappedReject: typeof reject = (err) => {
+        cleanupAbort();
+        reject(err);
+      };
+      if (signal) {
+        onAbort = () => {
+          this.cancel(id);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      this.queue.push({
+        id,
+        file,
+        thumbMaxDim,
+        extractFull,
+        resolve: wrappedResolve,
+        reject: wrappedReject,
+      });
       this.dispatchNext();
     });
   }
@@ -2102,15 +2182,29 @@ export class NefWorkerPool {
   }
 
   public destroy() {
+    this.cancelAll();
     for (const timer of this.timeouts.values()) {
       clearTimeout(timer);
     }
     this.timeouts.clear();
+    this.cancelledIds.clear();
     for (const w of this.workers) {
       w.terminate();
     }
+    this.workers.length = 0;
     if (this.workerBlobUrl) {
       URL.revokeObjectURL(this.workerBlobUrl);
+      this.workerBlobUrl = null;
     }
   }
+}
+
+export function clampWorkerPoolSize(requested?: number, hardwareConcurrency?: number): number {
+  if (typeof requested === 'number' && Number.isFinite(requested)) {
+    return Math.min(3, Math.max(1, Math.floor(requested)));
+  }
+  const hw = typeof hardwareConcurrency === 'number' && Number.isFinite(hardwareConcurrency)
+    ? hardwareConcurrency
+    : 4;
+  return hw >= 6 ? 3 : 2;
 }

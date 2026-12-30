@@ -14,14 +14,17 @@ export interface PrioritizedQueueController<T> {
   enqueue: (task: PrioritizedTask<T>) => Promise<T>;
   prioritize: (visibleIds: string[]) => void;
   setMaxConcurrency: (limit: number) => void;
+  setPaused: (paused: boolean) => void;
+  isPaused: () => boolean;
   cancelAll: () => void;
-  getStats: () => { active: number; queued: number; maxConcurrency: number };
+  getStats: () => { active: number; queued: number; maxConcurrency: number; paused: boolean };
 }
 
 export function createPrioritizedQueue<T = unknown>(
-  maxConcurrency = 4
+  maxConcurrency = 3
 ): PrioritizedQueueController<T> {
-  let safeLimit = Math.max(1, Math.min(8, Math.floor(maxConcurrency) || 4));
+  let safeLimit = Math.max(1, Math.min(3, Math.floor(maxConcurrency) || 3));
+  let paused = false;
   const pending: Array<{
     id: string;
     run: (signal: AbortSignal) => Promise<T>;
@@ -44,6 +47,7 @@ export function createPrioritizedQueue<T = unknown>(
   };
 
   const pump = () => {
+    if (paused) return;
     while (active < safeLimit && pending.length > 0) {
       const next = pending.shift();
       if (!next) break;
@@ -112,8 +116,19 @@ export function createPrioritizedQueue<T = unknown>(
     },
 
     setMaxConcurrency(limit) {
-      safeLimit = Math.max(1, Math.min(8, Math.floor(limit) || 4));
+      safeLimit = Math.max(1, Math.min(3, Math.floor(limit) || 3));
       pump();
+    },
+
+    setPaused(nextPaused) {
+      paused = Boolean(nextPaused);
+      if (!paused) {
+        pump();
+      }
+    },
+
+    isPaused() {
+      return paused;
     },
 
     cancelAll() {
@@ -130,6 +145,7 @@ export function createPrioritizedQueue<T = unknown>(
         active,
         queued: pending.length,
         maxConcurrency: safeLimit,
+        paused,
       };
     },
   };

@@ -326,64 +326,88 @@ async function decodeFullRawSensor(
 export async function decodeFullRawSensorToBlob(
   uint8Data: Uint8Array,
   userQual = 3,
-  jpegQuality = 0.98
+  jpegQuality = 0.98,
+  signal?: AbortSignal
 ): Promise<{ blob: Blob; width: number; height: number; method: string }> {
+  const throwIfAborted = () => {
+    if (signal?.aborted) {
+      throw new DOMException('RAW decode aborted', 'AbortError');
+    }
+  };
+  throwIfAborted();
   return runInWasmMutex(async () => {
+    throwIfAborted();
     const LibRaw = await getLibRawClass();
+    throwIfAborted();
     const rawProcessor = new LibRaw();
 
-    await rawProcessor.open(uint8Data, {
-      useCameraWb: true,
-      outputColor: 1,
-      outputBps: 8,
-      noAutoBright: true,
-      userQual,
-    });
+    try {
+      await rawProcessor.open(uint8Data, {
+        useCameraWb: true,
+        outputColor: 1,
+        outputBps: 8,
+        noAutoBright: true,
+        userQual,
+      });
+      throwIfAborted();
 
-    let meta: any = {};
-    if (typeof rawProcessor.metadata === 'function') {
+      let meta: any = {};
+      if (typeof rawProcessor.metadata === 'function') {
+        try {
+          meta = await rawProcessor.metadata();
+        } catch {
+          // Optional metadata
+        }
+      }
+      throwIfAborted();
+
+      const imgResult = await rawProcessor.imageData();
+      throwIfAborted();
+      const rgbData: Uint8Array =
+        imgResult instanceof Uint8Array
+          ? imgResult
+          : imgResult?.data || new Uint8Array(imgResult?.buffer || 0);
+
+      let width = Math.floor(
+        Number(
+          imgResult?.width ||
+            imgResult?.sizes?.width ||
+            meta?.width ||
+            meta?.sizes?.width ||
+            0
+        )
+      );
+      let height = Math.floor(
+        Number(
+          imgResult?.height ||
+            imgResult?.sizes?.height ||
+            meta?.height ||
+            meta?.sizes?.height ||
+            0
+        )
+      );
+
+      const totalPixels = Math.floor(rgbData.length / 3);
+      if (width > 0 && !height) height = Math.floor(totalPixels / width);
+      if (height > 0 && !width) width = Math.floor(totalPixels / height);
+
+      if (!width || !height) {
+        throw new Error('Invalid decoded RAW dimensions');
+      }
+
+      throwIfAborted();
+      const blob = await encodeRgbToJpeg(width, height, rgbData, jpegQuality);
+      throwIfAborted();
+      return { blob, width, height, method: 'libraw-wasm' };
+    } finally {
       try {
-        meta = await rawProcessor.metadata();
+        if (typeof rawProcessor?.delete === 'function') {
+          rawProcessor.delete();
+        }
       } catch {
-        // Optional metadata
+        // Ignore already-freed processor
       }
     }
-
-    const imgResult = await rawProcessor.imageData();
-    const rgbData: Uint8Array =
-      imgResult instanceof Uint8Array
-        ? imgResult
-        : imgResult?.data || new Uint8Array(imgResult?.buffer || 0);
-
-    let width = Math.floor(
-      Number(
-        imgResult?.width ||
-          imgResult?.sizes?.width ||
-          meta?.width ||
-          meta?.sizes?.width ||
-          0
-      )
-    );
-    let height = Math.floor(
-      Number(
-        imgResult?.height ||
-          imgResult?.sizes?.height ||
-          meta?.height ||
-          meta?.sizes?.height ||
-          0
-      )
-    );
-
-    const totalPixels = Math.floor(rgbData.length / 3);
-    if (width > 0 && !height) height = Math.floor(totalPixels / width);
-    if (height > 0 && !width) width = Math.floor(totalPixels / height);
-
-    if (!width || !height) {
-      throw new Error('Invalid decoded RAW dimensions');
-    }
-
-    const blob = await encodeRgbToJpeg(width, height, rgbData, jpegQuality);
-    return { blob, width, height, method: 'libraw-wasm' };
   });
 }
 

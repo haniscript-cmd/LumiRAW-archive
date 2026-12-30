@@ -331,44 +331,95 @@ export function filterPhotosByFolderSelection(
 }
 
 /**
- * Computes direct and rollup photo counts for every folder source node.
+ * Computes direct photo lists, direct counts, and rollup counts for all folder sources
+ * in a single O(N) pass over `photos` (zero repeated full-array scans per folder).
  */
-export function computeFolderTreeCounts(
+export function buildFolderPhotoIndex(
   sources: ProjectSource[],
   photos: PhotoAsset[]
-): { direct: Record<string, number>; total: Record<string, number> } {
-  const virtualIdSet = new Set(sources.filter((s) => s.kind === 'virtual').map((s) => s.id));
+): {
+  directBySourceId: Map<string, PhotoAsset[]>;
+  direct: Record<string, number>;
+  total: Record<string, number>;
+} {
+  const virtualIdSet = new Set<string>();
+  const directBySourceId = new Map<string, PhotoAsset[]>();
   const direct: Record<string, number> = {};
-  for (const s of sources) direct[s.id] = 0;
+  const childrenMap = new Map<string, string[]>();
+
+  for (const s of sources) {
+    directBySourceId.set(s.id, []);
+    direct[s.id] = 0;
+    if (s.kind === 'virtual') virtualIdSet.add(s.id);
+    if (s.parentSourceId) {
+      const list = childrenMap.get(s.parentSourceId);
+      if (list) list.push(s.id);
+      else childrenMap.set(s.parentSourceId, [s.id]);
+    }
+  }
 
   for (const p of photos) {
     if (p.sourceId && !virtualIdSet.has(p.sourceId)) {
-      direct[p.sourceId] = (direct[p.sourceId] || 0) + 1;
+      const bucket = directBySourceId.get(p.sourceId);
+      if (bucket) {
+        bucket.push(p);
+        direct[p.sourceId] = bucket.length;
+      }
     }
     if (p.virtualFolderIds && p.virtualFolderIds.length > 0) {
       for (const vid of p.virtualFolderIds) {
         if (virtualIdSet.has(vid)) {
-          direct[vid] = (direct[vid] || 0) + 1;
+          const bucket = directBySourceId.get(vid);
+          if (bucket) {
+            bucket.push(p);
+            direct[vid] = bucket.length;
+          }
         }
       }
     }
   }
 
+  // Natural filename sort once per bucket
+  for (const bucket of directBySourceId.values()) {
+    if (bucket.length > 1) {
+      bucket.sort((a, b) =>
+        a.displayFilename.localeCompare(b.displayFilename, undefined, {
+          numeric: true,
+          sensitivity: 'base',
+        })
+      );
+    }
+  }
+
   const total: Record<string, number> = {};
+  const collectDescendants = (rootId: string): Set<string> => {
+    const out = new Set<string>();
+    const stack = [...(childrenMap.get(rootId) || [])];
+    while (stack.length > 0) {
+      const curr = stack.pop()!;
+      if (out.has(curr)) continue;
+      out.add(curr);
+      const kids = childrenMap.get(curr);
+      if (kids) {
+        for (const k of kids) stack.push(k);
+      }
+    }
+    return out;
+  };
+
   for (const s of sources) {
-    const descendants = getDescendantSourceIds(sources, s.id);
+    const descendants = collectDescendants(s.id);
     if (descendants.size === 0) {
       total[s.id] = direct[s.id] || 0;
       continue;
     }
     if (s.kind === 'virtual') {
-      // Deduplicate photos that belong to both parent and child virtual folders
-      const matchSet = new Set<string>([s.id, ...descendants]);
-      let uniqueCount = 0;
-      for (const p of photos) {
-        if (p.virtualFolderIds?.some((vid) => matchSet.has(vid))) uniqueCount++;
+      const seenPhotoIds = new Set<string>();
+      for (const p of directBySourceId.get(s.id) || []) seenPhotoIds.add(p.id);
+      for (const descId of descendants) {
+        for (const p of directBySourceId.get(descId) || []) seenPhotoIds.add(p.id);
       }
-      total[s.id] = uniqueCount;
+      total[s.id] = seenPhotoIds.size;
     } else {
       let sum = direct[s.id] || 0;
       for (const descId of descendants) {
@@ -378,6 +429,17 @@ export function computeFolderTreeCounts(
     }
   }
 
+  return { directBySourceId, direct, total };
+}
+
+/**
+ * Computes direct and rollup photo counts for every folder source node.
+ */
+export function computeFolderTreeCounts(
+  sources: ProjectSource[],
+  photos: PhotoAsset[]
+): { direct: Record<string, number>; total: Record<string, number> } {
+  const { direct, total } = buildFolderPhotoIndex(sources, photos);
   return { direct, total };
 }
 
@@ -585,13 +647,35 @@ export function ensureProjectSources(
   return { sources: [defaultSource], photos: nextPhotos };
 }
 
-function normalizeDiskPathKey(rawPath?: string | null): string {
+/**
+ * Canonical cross-platform absolute disk path key for deduplication across scans & resyncs.
+ * Normalizes backslashes, dot segments (`.` / `..`), duplicate slashes, trailing slashes,
+ * and lowercases for Windows filesystem case-insensitivity.
+ */
+export function normalizeCanonicalDiskPath(rawPath?: string | null): string {
   if (!rawPath || typeof rawPath !== 'string') return '';
-  return rawPath.trim().replace(/\\/g, '/').replace(/\/+/g, '/').toLowerCase();
+  let normalized = rawPath.trim().replace(/\\/g, '/').replace(/\/+/g, '/');
+  if (!normalized) return '';
+  // Preserve Windows drive root (e.g. "c:") or leading slash for POSIX
+  const hasLeadingSlash = normalized.startsWith('/');
+  const segments = normalized.split('/');
+  const resolved: string[] = [];
+  for (const seg of segments) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (resolved.length > 0 && !/^[a-zA-Z]:$/.test(resolved[resolved.length - 1])) {
+        resolved.pop();
+      }
+      continue;
+    }
+    resolved.push(seg);
+  }
+  const joined = (hasLeadingSlash ? '/' : '') + resolved.join('/');
+  return joined.replace(/\/+$/, '').toLowerCase();
 }
 
 export function getPhotoDedupKey(photo: PhotoAsset): string {
-  const pathKey = normalizeDiskPathKey(photo.filePath || photo.nefPath || photo.jpgPath);
+  const pathKey = normalizeCanonicalDiskPath(photo.filePath || photo.nefPath || photo.jpgPath);
   if (pathKey) return `path:${pathKey}`;
   const mod = typeof photo.lastModified === 'number' && Number.isFinite(photo.lastModified) ? photo.lastModified : 0;
   return `sig:${photo.displayFilename.trim().toLowerCase()}::${photo.fileSize || 0}::${mod}`;
@@ -1160,25 +1244,42 @@ export function filterPhotosByEnabledSources(
 }
 
 /**
- * Reconciles a re-scanned folder source by adding newly discovered files while
- * preserving tags, ratings, rejects, and rotations on existing matching files.
+ * Reconciles a re-scanned folder source using canonical absolute disk path deduplication
+ * across the ENTIRE project so nested subfolders never re-ingest duplicate files.
+ * Preserves tags, ratings, rejects, and rotations on matching files, updates disk bindings
+ * in place, and optionally prunes source records whose files no longer exist on disk.
  */
 export function reconcileResyncedSourcePhotos(
   existingPhotos: PhotoAsset[],
   freshAssets: PhotoAsset[],
   sourceId: string,
-  sourceLabel: string
+  sourceLabel: string,
+  options?: { pruneMissingInSource?: boolean }
 ): {
   nextPhotos: PhotoAsset[];
   newlyAdded: PhotoAsset[];
   preservedCount: number;
   reboundPathCount: number;
+  prunedCount: number;
 } {
   const normRel = (p?: string) => (p || '').trim().replace(/\\/g, '/').toLowerCase();
+  const existingByCanonical = new Map<string, PhotoAsset>();
   const existingByRel = new Map<string, PhotoAsset>();
   const existingByName = new Map<string, PhotoAsset>();
   const existingIds = new Set(existingPhotos.map((p) => p.id));
+
   for (const p of existingPhotos) {
+    // Register ALL project photos by canonical disk path (prevents root <-> subfolder duplication)
+    const keys = [
+      normalizeCanonicalDiskPath(p.filePath),
+      normalizeCanonicalDiskPath(p.nefPath),
+      normalizeCanonicalDiskPath(p.jpgPath),
+    ];
+    for (const k of keys) {
+      if (k && !existingByCanonical.has(k)) {
+        existingByCanonical.set(k, p);
+      }
+    }
     if (p.sourceId === sourceId) {
       const relKey = normRel(p.relativePath);
       if (relKey) existingByRel.set(relKey, p);
@@ -1188,15 +1289,43 @@ export function reconcileResyncedSourcePhotos(
 
   const newlyAdded: PhotoAsset[] = [];
   const fileUpdates = new Map<string, Partial<PhotoAsset>>();
+  const matchedExistingIds = new Set<string>();
+  const seenFreshCanonical = new Set<string>();
   let preservedCount = 0;
   let reboundPathCount = 0;
 
   for (const fresh of freshAssets) {
-    const relKey = normRel(fresh.relativePath);
-    const nameKey = fresh.displayFilename.toLowerCase();
-    const existing = (relKey ? existingByRel.get(relKey) : undefined) || existingByName.get(nameKey);
+    const freshCanonicalKeys = [
+      normalizeCanonicalDiskPath(fresh.filePath),
+      normalizeCanonicalDiskPath(fresh.nefPath),
+      normalizeCanonicalDiskPath(fresh.jpgPath),
+    ].filter(Boolean);
+
+    // Skip duplicates within the fresh scan batch itself
+    if (freshCanonicalKeys.some((k) => seenFreshCanonical.has(k))) {
+      continue;
+    }
+    for (const k of freshCanonicalKeys) seenFreshCanonical.add(k);
+
+    let existing: PhotoAsset | undefined;
+    for (const k of freshCanonicalKeys) {
+      const hit = existingByCanonical.get(k);
+      if (hit) {
+        existing = hit;
+        break;
+      }
+    }
+    if (!existing) {
+      const relKey = normRel(fresh.relativePath);
+      const nameKey = fresh.displayFilename.toLowerCase();
+      existing = (relKey ? existingByRel.get(relKey) : undefined) || existingByName.get(nameKey);
+    }
+
     if (existing) {
-      preservedCount++;
+      if (!matchedExistingIds.has(existing.id)) {
+        matchedExistingIds.add(existing.id);
+        preservedCount++;
+      }
       const nextFilePath = fresh.filePath || existing.filePath;
       const nextNefPath = fresh.nefPath || existing.nefPath;
       const nextJpgPath = fresh.jpgPath || existing.jpgPath;
@@ -1235,7 +1364,7 @@ export function reconcileResyncedSourcePhotos(
         editedFile: fresh.editedFile ?? existing.editedFile,
         hasRenderedEdit: fresh.hasRenderedEdit ?? existing.hasRenderedEdit,
         isEdited: fresh.isEdited ?? existing.isEdited,
-        sourceLabel,
+        ...(existing.sourceId === sourceId ? { sourceLabel } : {}),
       });
     } else {
       let finalId = fresh.id;
@@ -1247,6 +1376,9 @@ export function reconcileResyncedSourcePhotos(
         finalId = `${sourceId}::${fresh.id}_${attempt++}`;
       }
       existingIds.add(finalId);
+      for (const k of freshCanonicalKeys) {
+        existingByCanonical.set(k, { ...fresh, id: finalId, sourceId, sourceLabel });
+      }
       newlyAdded.push({
         ...fresh,
         id: finalId,
@@ -1256,13 +1388,24 @@ export function reconcileResyncedSourcePhotos(
     }
   }
 
-  const updatedExisting =
-    fileUpdates.size > 0
-      ? existingPhotos.map((p) => {
-          const upd = fileUpdates.get(p.id);
-          return upd ? { ...p, ...upd } : p;
-        })
-      : existingPhotos;
+  let prunedCount = 0;
+  const shouldPrune = Boolean(options?.pruneMissingInSource);
+  const updatedExisting: PhotoAsset[] = [];
+
+  for (const p of existingPhotos) {
+    if (
+      shouldPrune &&
+      p.sourceId === sourceId &&
+      !p.isSample &&
+      !matchedExistingIds.has(p.id) &&
+      Boolean(p.filePath || p.nefPath || p.jpgPath)
+    ) {
+      prunedCount++;
+      continue;
+    }
+    const upd = fileUpdates.get(p.id);
+    updatedExisting.push(upd ? { ...p, ...upd } : p);
+  }
 
   return {
     nextPhotos:
@@ -1270,5 +1413,6 @@ export function reconcileResyncedSourcePhotos(
     newlyAdded,
     preservedCount,
     reboundPathCount,
+    prunedCount,
   };
 }

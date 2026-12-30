@@ -15,6 +15,15 @@ const os = require('os');
 const { spawn } = require('child_process');
 const { extractRawThumbnailFromDisk, extractRawFullResFromDisk } = require('./rawThumbExtractor.cjs');
 
+// Prevent native image buffer accumulation in RAM when sharp is present in the bundle
+try {
+  const sharp = require('sharp');
+  if (sharp && typeof sharp.cache === 'function') sharp.cache(false);
+  if (sharp && typeof sharp.concurrency === 'function') sharp.concurrency(2);
+} catch {
+  // sharp is optional and not installed in all builds
+}
+
 const GITHUB_UPDATE_OWNER = 'haniscript-cmd';
 const GITHUB_UPDATE_REPO = 'LumiRAW';
 const GITHUB_UPDATE_FEED_URL = `https://github.com/${GITHUB_UPDATE_OWNER}/${GITHUB_UPDATE_REPO}/releases/latest/download`;

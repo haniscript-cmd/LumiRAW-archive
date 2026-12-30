@@ -285,12 +285,11 @@
   color: var(--st-text-primary);
 }
 
-/* Crisp frosted white-glass pills & nav buttons over the Light Mode Loupe canvas */
+/* Crisp semi-opaque white pills & nav buttons over the Light Mode Loupe canvas */
 :root[data-theme-custom="true"][data-theme-mode="light"] .bg-black\/75,
 :root[data-theme-custom="true"][data-theme-mode="light"] .bg-black\/60 {
-  background-color: rgba(255, 255, 255, 0.88);
+  background-color: rgba(255, 255, 255, 0.94);
   border-color: var(--st-border);
-  backdrop-filter: blur(8px);
   box-shadow: 0 2px 8px rgba(15, 23, 42, 0.08);
   color: var(--st-text-primary);
 }

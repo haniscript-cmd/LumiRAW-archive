@@ -187,17 +187,23 @@ import {
   resolveSourceDiskPath,
   syncSourcePhotoCounts,
   toggleProjectSourceEnabled,
+  normalizeCanonicalDiskPath,
 } from './utils/projectSources';
 import {
   addCategoryToPhotos,
+  clearActiveDraggedFolderId,
   clearActiveDraggedPhotoIds,
   clearInternalDragActive,
   copyPhotosIntoTargetProject,
   decodeDraggedPhotoIds,
+  FOLDER_DRAG_MIME,
+  getActiveDraggedFolderId,
   getActiveDraggedPhotoIds,
+  hasFolderDragPayload,
   hasPhotoDragPayload,
   isInternalDragActive,
   PHOTO_DRAG_MIME,
+  transferFolderIntoTargetProject,
 } from './utils/gridSelectionAndDrag';
 import { DeveloperPasscodeModal } from './components/DeveloperPasscodeModal';
 import { DevPerformanceHud } from './components/DevPerformanceHud';
@@ -236,6 +242,7 @@ import {
   resolvePhotoDiskPath,
 } from './utils/nativeBridge';
 import { createPrioritizedQueue } from './utils/thumbQueue';
+import { clearTrueFullResPreviewCache } from './utils/rawPreviewCache';
 import {
   installGlobalErrorHandlers,
   logError,
@@ -612,10 +619,10 @@ export default function App() {
     await native.updater.installUpdateNow();
   }, []);
 
-  // Bounded RAW thumbnail queue (strict max concurrency = 4) with viewport prioritization
-  const rawThumbQueueRef = useRef(createPrioritizedQueue<void>(4));
+  // Bounded RAW thumbnail queue (strict max concurrency = 3) with viewport prioritization
+  const rawThumbQueueRef = useRef(createPrioritizedQueue<void>(3));
   useEffect(() => {
-    const limit = studioSettings.rawPreviewConcurrency === 2 ? 2 : 4;
+    const limit = studioSettings.rawPreviewConcurrency === 2 ? 2 : 3;
     rawThumbQueueRef.current.setMaxConcurrency(limit);
   }, [studioSettings.rawPreviewConcurrency]);
   const pendingPhotoDimsRef = useRef<Map<string, { width: number; height: number }>>(new Map());
@@ -832,6 +839,7 @@ export default function App() {
 
   const workerPoolRef = useRef<NefWorkerPool | null>(null);
   const objectUrlsRef = useRef<string[]>([]);
+  const liveObjectUrlsSetRef = useRef<Set<string>>(new Set());
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const projectFileInputRef = useRef<HTMLInputElement>(null);
@@ -843,13 +851,16 @@ export default function App() {
     return () => {
       uninstallLogs();
       workerPoolRef.current?.destroy();
+      clearTrueFullResPreviewCache();
       for (const u of objectUrlsRef.current) {
         URL.revokeObjectURL(u);
       }
+      objectUrlsRef.current = [];
+      liveObjectUrlsSetRef.current.clear();
     };
   }, []);
 
-  // Clear Alt Hold-to-Tag state whenever the user Alt+Tabs away or the window loses focus
+  // Clear Alt Hold-to-Tag state and pause background thumbnail work when window is hidden
   useEffect(() => {
     const clearAltHoldOnBlur = () => {
       altGraphHeldRef.current = false;
@@ -859,10 +870,13 @@ export default function App() {
       holdStartFocusedIdRef.current = null;
     };
     const handleVisibilityChange = () => {
-      if (document.hidden) {
+      const hidden = document.hidden || document.visibilityState === 'hidden';
+      rawThumbQueueRef.current.setPaused(hidden);
+      if (hidden) {
         clearAltHoldOnBlur();
       }
     };
+    rawThumbQueueRef.current.setPaused(document.visibilityState === 'hidden');
     window.addEventListener('blur', clearAltHoldOnBlur);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => {
@@ -1247,6 +1261,21 @@ export default function App() {
     gridSortDir,
   ]);
 
+  // Cross-folder fallback search matches (shown below primary scope matches with folder badges)
+  const crossFolderSearchFallback = useMemo(() => {
+    if (searchQuery.trim().length === 0) return [];
+    const primaryIds = new Set(filteredPhotos.map((p) => p.id));
+    const projectMatches = computeFilteredPhotos(
+      visibleSourcePhotos,
+      'all',
+      [],
+      'ALL',
+      searchQuery
+    );
+    const outside = projectMatches.filter((p) => !primaryIds.has(p.id));
+    return sortPhotosForGrid(outside, categories, gridSortBy, gridSortDir);
+  }, [searchQuery, filteredPhotos, visibleSourcePhotos, categories, gridSortBy, gridSortDir]);
+
   const activeFilterChips = useMemo(() => {
     const chips: Array<{ id: string; label: string; tone?: 'amber' | 'rose' | 'sky'; onRemove: () => void }> = [];
     if (selectedFolderIds.length === 1) {
@@ -1355,6 +1384,48 @@ export default function App() {
   const prevFilteredPhotosRef = useRef<PhotoAsset[]>(filteredPhotos);
   // Tracks when the user intentionally deselected all photos via Ctrl+Click so the focus recovery effect doesn't immediately re-select photo #1
   const userClearedSelectionRef = useRef(false);
+  // Decouple Loupe & pre-search scroll/selection while user types in Grid Search
+  const preSearchStateRef = useRef<{
+    focusedPhotoId: string | null;
+    selectedPhotoIds: Set<string>;
+    scrollTop: number;
+  } | null>(null);
+  const lastSearchQueryRef = useRef(searchQuery);
+  const gridScrollTopRef = useRef(0);
+  const restoreGridScrollTopRef = useRef<number | null>(null);
+  const lastExplicitLoupePhotoIdRef = useRef<string | null>(focusedPhotoId);
+  const justRestoredFromSearchRef = useRef(false);
+
+  const handleGridScrollTopChange = useCallback((top: number) => {
+    gridScrollTopRef.current = top;
+  }, []);
+
+  // Save selection/focus/scroll when search starts; restore them cleanly when search clears
+  useEffect(() => {
+    const prevQ = lastSearchQueryRef.current.trim();
+    const nextQ = searchQuery.trim();
+    lastSearchQueryRef.current = searchQuery;
+
+    if (!prevQ && nextQ) {
+      preSearchStateRef.current = {
+        focusedPhotoId: focusedPhotoIdRef.current,
+        selectedPhotoIds: new Set(selectedPhotoIdsRef.current),
+        scrollTop: gridScrollTopRef.current,
+      };
+    } else if (prevQ && !nextQ && preSearchStateRef.current) {
+      const saved = preSearchStateRef.current;
+      preSearchStateRef.current = null;
+      justRestoredFromSearchRef.current = true;
+      restoreGridScrollTopRef.current = saved.scrollTop;
+      if (saved.focusedPhotoId) {
+        setFocusedPhotoId(saved.focusedPhotoId);
+        lastExplicitLoupePhotoIdRef.current = saved.focusedPhotoId;
+      }
+      if (saved.selectedPhotoIds.size > 0) {
+        setSelectedPhotoIds(saved.selectedPhotoIds);
+      }
+    }
+  }, [searchQuery]);
 
   useEffect(() => {
     const prevFiltered = prevFilteredPhotosRef.current;
@@ -1363,6 +1434,18 @@ export default function App() {
 
     if (listChanged) {
       userClearedSelectionRef.current = false;
+    }
+
+    // Do NOT jump or blank focused/Loupe photo while typing in Grid Search
+    if (searchQuery.trim().length > 0) {
+      return;
+    }
+
+    if (justRestoredFromSearchRef.current) {
+      justRestoredFromSearchRef.current = false;
+      if (focusedPhotoId && filteredPhotos.some((p) => p.id === focusedPhotoId)) {
+        return;
+      }
     }
 
     if (filteredPhotos.length === 0) {
@@ -1382,7 +1465,14 @@ export default function App() {
       setSelectedPhotoIds(new Set([nextId]));
       setLastAnchorId(nextId);
     }
-  }, [filteredPhotos, focusedPhotoId]);
+  }, [filteredPhotos, focusedPhotoId, searchQuery]);
+
+  // Keep Loupe stable on the last explicitly viewed photo while typing in Grid Search
+  useEffect(() => {
+    if (searchQuery.trim().length === 0 && focusedPhotoId) {
+      lastExplicitLoupePhotoIdRef.current = focusedPhotoId;
+    }
+  }, [focusedPhotoId, searchQuery]);
 
   const focusedPhotoIndex = useMemo(() => {
     if (!focusedPhotoId) return -1;
@@ -1390,7 +1480,19 @@ export default function App() {
   }, [filteredPhotos, focusedPhotoId]);
 
   const focusedPhoto =
-    focusedPhotoIndex >= 0 ? filteredPhotos[focusedPhotoIndex] : filteredPhotos[0] || null;
+    focusedPhotoIndex >= 0
+      ? filteredPhotos[focusedPhotoIndex]
+      : (focusedPhotoId && photos.find((p) => p.id === focusedPhotoId)) ||
+        filteredPhotos[0] ||
+        null;
+
+  const loupeDisplayPhoto = useMemo(() => {
+    if (searchQuery.trim().length > 0 && lastExplicitLoupePhotoIdRef.current) {
+      const locked = photos.find((p) => p.id === lastExplicitLoupePhotoIdRef.current);
+      if (locked) return locked;
+    }
+    return focusedPhoto;
+  }, [searchQuery, photos, focusedPhoto]);
 
   // Target photos for Hold-to-Tag, Rotation, or Sidebar Tagging
   const targetPhotosForTagging = useMemo(() => {
@@ -1420,6 +1522,7 @@ export default function App() {
         p.id === activeProjectId ? { ...p, updatedAt: Date.now() } : p
       );
 
+      clearTrueFullResPreviewCache();
       setActiveProjectId(target.id);
       startTransition(() => {
         const ensured = ensureProjectSources(
@@ -1851,6 +1954,7 @@ export default function App() {
       const remaining = syncedProjects.filter((p) => p.id !== projId);
       setProjects(remaining);
       if (projId === activeProjectId) {
+        clearTrueFullResPreviewCache();
         const nextActive = remaining[remaining.length - 1];
         setActiveProjectId(nextActive.id);
         startTransition(() => {
@@ -1996,12 +2100,14 @@ export default function App() {
   }, []);
 
   const handleDoubleClickPhoto = useCallback((photoId: string) => {
+    lastExplicitLoupePhotoIdRef.current = photoId;
     setFocusedPhotoId(photoId);
     setSelectedPhotoIds(new Set([photoId]));
     setViewMode('loupe');
   }, []);
 
   const handleSelectPhotoById = useCallback((photoId: string) => {
+    lastExplicitLoupePhotoIdRef.current = photoId;
     setFocusedPhotoId(photoId);
     setSelectedPhotoIds(new Set([photoId]));
   }, []);
@@ -2149,16 +2255,44 @@ export default function App() {
     [recordCategoryUsage]
   );
 
-  // Toggle Reject flag ('X') on target photos or specific photo (stable identity)
+  // Toggle Reject flag ('X') optimistically on the immediate frame and advance selection
+  // while session/IndexedDB persistence runs deferred via idle callback.
   const handleToggleReject = useCallback((specificPhotoId?: string) => {
-    const ids = specificPhotoId
-      ? new Set([specificPhotoId])
-      : new Set(targetPhotosForTaggingRef.current.map((p) => p.id));
-    if (ids.size === 0) return;
+    const targetList = specificPhotoId
+      ? [specificPhotoId]
+      : targetPhotosForTaggingRef.current.map((p) => p.id);
+    if (targetList.length === 0) return;
+    const ids = new Set(targetList);
 
-    setPhotos((prev) =>
-      prev.map((p) => (ids.has(p.id) ? { ...p, rejected: !p.rejected } : p))
-    );
+    const currentPhotos = photosRef.current;
+    const transitioningToRejected =
+      targetList.length === 1 &&
+      Boolean(currentPhotos.find((p) => p.id === targetList[0] && !p.rejected));
+
+    // Apply rejected state immediately on this frame without churning untouched photo references
+    setPhotos((prev) => {
+      let changed = false;
+      const next = prev.map((p) => {
+        if (!ids.has(p.id)) return p;
+        changed = true;
+        return { ...p, rejected: !p.rejected };
+      });
+      return changed ? next : prev;
+    });
+
+    // When rejecting a single active frame via culling shortcut, advance focus optimistically
+    if (transitioningToRejected && !specificPhotoId) {
+      const visibleList = filteredPhotosRef.current;
+      const currentIdx = visibleList.findIndex((p) => p.id === targetList[0]);
+      if (currentIdx !== -1 && visibleList.length > 1) {
+        const nextPhoto = visibleList[currentIdx + 1] || visibleList[currentIdx - 1];
+        if (nextPhoto) {
+          setFocusedPhotoId(nextPhoto.id);
+          setSelectedPhotoIds(new Set([nextPhoto.id]));
+          setLastAnchorId(nextPhoto.id);
+        }
+      }
+    }
   }, []);
 
   // Set star rating (0..5) on selected photos or explicit photo IDs (repeat same rating clears to 0)
@@ -3352,7 +3486,7 @@ export default function App() {
         const diskPath = asset.nefPath || asset.jpgPath || asset.filePath;
 
         // Electron fast-path for local RAW files: extract ONLY embedded JPEG bytes in main process
-        // through strict bounded concurrency queue (max 4), never transferring 30MB RAW over IPC.
+        // through strict bounded concurrency queue (max 3), never transferring 30MB RAW over IPC.
         if (native?.raw?.extractThumb && diskPath && asset.format !== 'JPG') {
           void queue.enqueue({
             id: asset.id,
@@ -3373,6 +3507,7 @@ export default function App() {
                   const thumbBlob = new Blob([copy], { type: 'image/jpeg' });
                   const thumbUrl = URL.createObjectURL(thumbBlob);
                   objectUrlsRef.current.push(thumbUrl);
+                  liveObjectUrlsSetRef.current.add(thumbUrl);
                   latestFilename = asset.displayFilename;
                   const w = res.width && res.width > 0 ? res.width : undefined;
                   const h = res.height && res.height > 0 ? res.height : undefined;
@@ -3415,6 +3550,7 @@ export default function App() {
                 logInfo('raw', `[${extLabel}] ${asset.displayFilename} decoded via libraw-fallback (${decoded.width}×${decoded.height})`);
                 const thumbUrl = URL.createObjectURL(decoded.blob);
                 objectUrlsRef.current.push(thumbUrl);
+                liveObjectUrlsSetRef.current.add(thumbUrl);
                 latestFilename = asset.displayFilename;
                 pendingUpdates.set(asset.id, {
                   thumbUrl,
@@ -3512,7 +3648,11 @@ export default function App() {
                   ? URL.createObjectURL(fullBlob)
                   : thumbUrl;
               objectUrlsRef.current.push(thumbUrl);
-              if (fullUrl !== thumbUrl) objectUrlsRef.current.push(fullUrl);
+              liveObjectUrlsSetRef.current.add(thumbUrl);
+              if (fullUrl !== thumbUrl) {
+                objectUrlsRef.current.push(fullUrl);
+                liveObjectUrlsSetRef.current.add(fullUrl);
+              }
               const parsedDims = parseDimsPair(dimensions);
               latestFilename = asset.displayFilename;
               pendingUpdates.set(asset.id, {
@@ -3537,6 +3677,74 @@ export default function App() {
     },
     []
   );
+
+  // Auto-heal missing or revoked/stale blob: thumbnail URLs (e.g. restored .NEF/RAW photos stuck on RAW placeholder)
+  const healedAttemptIdsRef = useRef<Set<string>>(new Set());
+  const autoHealMissingThumbnails = useCallback(
+    (targetPhotos: PhotoAsset[], forceRetry = false) => {
+      if (targetPhotos.length === 0) return;
+      const liveUrls = liveObjectUrlsSetRef.current;
+      const instantBlobUrlUpdates = new Map<string, string>();
+      const instantMediaUrlUpdates = new Map<string, string>();
+      const needsExtract: PhotoAsset[] = [];
+
+      for (const p of targetPhotos) {
+        const thumb = p.thumbnailUrl || '';
+        const isDeadBlob = thumb.startsWith('blob:') && !liveUrls.has(thumb);
+        const isMissing = !thumb || isDeadBlob;
+        if (!isMissing) continue;
+
+        if (p.thumbBlob && p.thumbBlob.size > 0) {
+          const freshUrl = URL.createObjectURL(p.thumbBlob);
+          objectUrlsRef.current.push(freshUrl);
+          liveUrls.add(freshUrl);
+          instantBlobUrlUpdates.set(p.id, freshUrl);
+          continue;
+        }
+
+        const diskPath = p.nefPath || p.jpgPath || p.filePath;
+        if (p.format === 'JPG' && diskPath) {
+          const mediaUrl = buildLumiMediaUrl(diskPath);
+          if (mediaUrl) {
+            instantMediaUrlUpdates.set(p.id, mediaUrl);
+            continue;
+          }
+        }
+
+        if (!forceRetry && healedAttemptIdsRef.current.has(p.id)) continue;
+        if (diskPath || p.nefFile || p.jpgFile) {
+          healedAttemptIdsRef.current.add(p.id);
+          needsExtract.push(p);
+        }
+      }
+
+      if (instantBlobUrlUpdates.size > 0 || instantMediaUrlUpdates.size > 0) {
+        setPhotos((prev) =>
+          prev.map((p) => {
+            const bUrl = instantBlobUrlUpdates.get(p.id);
+            if (bUrl) return { ...p, thumbnailUrl: bUrl, fullResUrl: p.fullBlob ? bUrl : p.fullResUrl || bUrl };
+            const mUrl = instantMediaUrlUpdates.get(p.id);
+            if (mUrl) return { ...p, thumbnailUrl: mUrl, fullResUrl: mUrl };
+            return p;
+          })
+        );
+      }
+
+      if (needsExtract.length > 0) {
+        runPreviewExtractionPool(needsExtract, null);
+      }
+    },
+    [runPreviewExtractionPool]
+  );
+
+  // Trigger thumbnail auto-heal once after restoring a saved session or switching projects
+  useEffect(() => {
+    if (!isSessionRestored || photos.length === 0) return;
+    const t = window.setTimeout(() => {
+      autoHealMissingThumbnails(photosRef.current, false);
+    }, 180);
+    return () => window.clearTimeout(t);
+  }, [isSessionRestored, activeProjectId, photos.length, autoHealMissingThumbnails]);
 
   // Process raw File entries through our pairing, multi-source manager & Web Worker extraction pipeline
   const ingestRawFileEntries = useCallback(
@@ -3682,7 +3890,8 @@ export default function App() {
           currentPhotos,
           hydratedAssets,
           resyncId,
-          label
+          label,
+          { pruneMissingInSource: Boolean(options?.sourceDiskPath) }
         );
         setPhotos(res.nextPhotos);
         setProjectSources((prev) =>
@@ -3703,9 +3912,16 @@ export default function App() {
         if (res.reboundPathCount > 0) {
           logInfo('import', `Resync re-bound ${res.reboundPathCount} disk path(s) in "${label}"`);
         }
+        // Re-queue any existing photos in this source that are still stuck without a live thumbnail
+        autoHealMissingThumbnails(
+          res.nextPhotos.filter((p) => p.sourceId === resyncId),
+          true
+        );
         notifyStatus(
-          res.newlyAdded.length > 0
+          res.newlyAdded.length > 0 || res.prunedCount > 0
             ? `Resynced "${label}": +${res.newlyAdded.length} new, ${res.preservedCount} kept${
+                res.prunedCount > 0 ? `, -${res.prunedCount} removed` : ''
+              }${
                 res.reboundPathCount > 0 ? `, ${res.reboundPathCount} paths restored` : ''
               }`
             : res.reboundPathCount > 0
@@ -5204,6 +5420,135 @@ export default function App() {
   }, []);
   const handleExportOrganizeCompleted = useCallback(
     async (info: ExportOrganizeCompletionInfo) => {
+      // Fast-path: directly index exported folders & files into catalog state so opening the folder is instant (no manual Resync needed)
+      if (info.insideProjectSource && info.exportedRecords && info.exportedRecords.length > 0) {
+        const rootSrc = info.insideProjectSource;
+        const rootDisk = resolveSourceDiskPath(rootSrc, projectSources);
+        const now = Date.now();
+        const existingSources = projectSources;
+        const nextSourcesToAdd: ProjectSource[] = [];
+        const newSourceIds: string[] = [];
+        const sourceByDiskKey = new Map<string, ProjectSource>();
+        for (const s of existingSources) {
+          const dp = resolveSourceDiskPath(s, existingSources);
+          if (dp) sourceByDiskKey.set(normalizeCanonicalDiskPath(dp), s);
+        }
+
+        const ensureFolderForAbsDir = (absDir: string): ProjectSource => {
+          const key = normalizeCanonicalDiskPath(absDir);
+          const found = sourceByDiskKey.get(key);
+          if (found) return found;
+
+          const relFromRoot = rootDisk
+            ? absDir
+                .replace(/\\/g, '/')
+                .replace(new RegExp(`^${rootDisk.replace(/\\/g, '/').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/?`, 'i'), '')
+            : '';
+          const parts = relFromRoot.split('/').filter(Boolean);
+          let parent = rootSrc;
+          let accPath = rootDisk || '';
+          for (let i = 0; i < parts.length; i++) {
+            const seg = parts[i];
+            accPath = accPath ? joinTargetFilePath(accPath, seg) : seg;
+            const segKey = normalizeCanonicalDiskPath(accPath);
+            const existingSeg = sourceByDiskKey.get(segKey);
+            if (existingSeg) {
+              parent = existingSeg;
+              continue;
+            }
+            const sid = `src_exp_${now}_${nextSourcesToAdd.length}_${Math.random().toString(36).slice(2, 6)}`;
+            const created: ProjectSource = {
+              ...createProjectSource({
+                id: sid,
+                name: seg,
+                kind: 'folder',
+                dirHandle: null,
+                photoCount: 0,
+                parentSourceId: parent.id,
+                relativePath: parts.slice(0, i + 1).join('/'),
+                diskPath: accPath,
+              }),
+              rootPath: accPath,
+            };
+            sourceByDiskKey.set(segKey, created);
+            nextSourcesToAdd.push(created);
+            newSourceIds.push(sid);
+            parent = created;
+          }
+          return parent;
+        };
+
+        const indexedAssets: PhotoAsset[] = [];
+        for (let i = 0; i < info.exportedRecords.length; i++) {
+          const rec = info.exportedRecords[i];
+          if (rec.kind === 'move_original') continue; // moved records updated via handleMovePathsUpdated
+          const normalizedFile = rec.absPath.replace(/\\/g, '/');
+          const lastSlash = normalizedFile.lastIndexOf('/');
+          const parentDir = lastSlash > 0 ? rec.absPath.slice(0, lastSlash) : rootDisk || '';
+          const targetSource = parentDir ? ensureFolderForAbsDir(parentDir) : rootSrc;
+          const relToTarget = rec.outputFilename;
+          const isJpg = rec.format === 'JPG';
+          const mediaUrl = isJpg ? buildLumiMediaUrl(rec.absPath) : '';
+          const dotIdx = rec.outputFilename.lastIndexOf('.');
+          const stem = dotIdx > 0 ? rec.outputFilename.slice(0, dotIdx) : rec.outputFilename;
+          const ext = dotIdx > 0 ? rec.outputFilename.slice(dotIdx + 1).toUpperCase() : isJpg ? 'JPG' : 'RAW';
+
+          indexedAssets.push({
+            ...rec.sourcePhoto,
+            id: `exp_${now}_${i}_${Math.random().toString(36).slice(2, 7)}`,
+            basename: stem,
+            displayFilename: rec.outputFilename,
+            format: isJpg ? 'JPG' : 'RAW',
+            rawExtension: isJpg ? undefined : ext,
+            nefFilename: isJpg ? undefined : rec.outputFilename,
+            jpgFilename: isJpg ? rec.outputFilename : undefined,
+            nefFile: undefined,
+            jpgFile: undefined,
+            filePath: rec.absPath,
+            nefPath: isJpg ? undefined : rec.absPath,
+            jpgPath: isJpg ? rec.absPath : undefined,
+            relativePath: relToTarget,
+            sourceId: targetSource.id,
+            sourceLabel: targetSource.name,
+            fileSize: rec.size,
+            lastModified: rec.lastModified,
+            thumbnailUrl: mediaUrl || '',
+            fullResUrl: mediaUrl || '',
+            thumbBlob: undefined,
+            fullBlob: undefined,
+          });
+        }
+
+        if (nextSourcesToAdd.length > 0) {
+          setProjectSources((prev) => [...prev, ...nextSourcesToAdd]);
+          setUnseenSourceIds((prev) => {
+            const next = new Set(prev);
+            for (const id of newSourceIds) next.add(id);
+            return next;
+          });
+        }
+
+        if (indexedAssets.length > 0) {
+          setPhotos((prev) => {
+            const existingKeys = new Set<string>();
+            for (const p of prev) {
+              const k = normalizeCanonicalDiskPath(p.filePath || p.nefPath || p.jpgPath);
+              if (k) existingKeys.add(k);
+            }
+            const fresh = indexedAssets.filter((a) => {
+              const k = normalizeCanonicalDiskPath(a.filePath || a.nefPath || a.jpgPath);
+              return !k || !existingKeys.has(k);
+            });
+            return fresh.length > 0 ? [...prev, ...fresh] : prev;
+          });
+          autoHealMissingThumbnails(
+            indexedAssets.filter((a) => !a.thumbnailUrl),
+            true
+          );
+        }
+        return;
+      }
+
       if (info.createdFolderNames.length === 0) return;
       if (info.insideProjectSource || !getLumiNative()) {
         await handleOrganizerCompleted({
@@ -5214,7 +5559,7 @@ export default function App() {
         });
       }
     },
-    [handleOrganizerCompleted]
+    [projectSources, autoHealMissingThumbnails, handleOrganizerCompleted]
   );
   const handleOpenOrganizer = useCallback(() => {
     setOrganizerScopedPhotoIds(null);
@@ -5376,6 +5721,54 @@ export default function App() {
         notifyStatus(`Could not scan "${folderLabel}".`);
       });
   }, [activeProjectId, ingestRawFileEntries, notifyStatus]);
+
+  const handleSendFolderToProject = useCallback(
+    (folderId: string, targetProjectId: string, mode: 'copy' | 'move') => {
+      if (!folderId || targetProjectId === activeProjectId) return;
+      const targetProj = projectsRef.current.find((p) => p.id === targetProjectId);
+      if (!targetProj) return;
+
+      const transfer = transferFolderIntoTargetProject({
+        sourceProjectSources: projectSources,
+        sourceProjectPhotos: photosRef.current,
+        targetProject: targetProj,
+        folderId,
+      });
+      if (!transfer.rootFolderName || transfer.transferredSourceIds.length === 0) return;
+
+      setProjects((prev) =>
+        prev.map((proj) => (proj.id === targetProjectId ? transfer.nextTargetProject : proj))
+      );
+
+      if (mode === 'move') {
+        const removeSet = new Set(transfer.transferredSourceIds);
+        const targetRoot = projectSources.find((s) => s.id === folderId);
+        const isVirtual = targetRoot?.kind === 'virtual';
+        setProjectSources((prev) => prev.filter((s) => !removeSet.has(s.id)));
+        setSelectedFolderIds((prev) => prev.filter((id) => !removeSet.has(id)));
+        if (isVirtual) {
+          setPhotos((prev) =>
+            prev.map((p) => {
+              if (!p.virtualFolderIds || p.virtualFolderIds.length === 0) return p;
+              const nextV = p.virtualFolderIds.filter((vid) => !removeSet.has(vid));
+              return nextV.length === p.virtualFolderIds.length ? p : { ...p, virtualFolderIds: nextV };
+            })
+          );
+        } else {
+          setPhotos((prev) => prev.filter((p) => !p.sourceId || !removeSet.has(p.sourceId)));
+        }
+      }
+
+      notifyStatus(
+        `${mode === 'move' ? 'Moved' : 'Copied'} folder "${transfer.rootFolderName}" (${transfer.addedPhotosCount} new photo${
+          transfer.addedPhotosCount === 1 ? '' : 's'
+        }${
+          transfer.skippedDuplicates > 0 ? `, ${transfer.skippedDuplicates} already present` : ''
+        }) to "${targetProj.name}".`
+      );
+    },
+    [activeProjectId, projectSources, notifyStatus]
+  );
 
   const handleDropPhotosToProject = useCallback(
     (photoIds: string[], targetProjectId: string) => {
@@ -6168,6 +6561,38 @@ export default function App() {
         })),
       ];
 
+      const otherProjects = projectsRef.current.filter((p) => p.id !== activeProjectId);
+      const sendToProjectItems: ContextMenuItem[] =
+        otherProjects.length > 0
+          ? [
+              {
+                id: 'folder-send-to-project',
+                label: 'Send / Move to Project',
+                icon: <FolderOpen className="w-3.5 h-3.5 text-[var(--st-accent)]" />,
+                submenu: otherProjects.flatMap((proj) => [
+                  {
+                    id: `folder-copy-proj-${proj.id}`,
+                    label: `Copy to ${proj.name}`,
+                    onSelect: () => {
+                      for (const s of targetSources) {
+                        handleSendFolderToProject(s.id, proj.id, 'copy');
+                      }
+                    },
+                  },
+                  {
+                    id: `folder-move-proj-${proj.id}`,
+                    label: `Move to ${proj.name}`,
+                    onSelect: () => {
+                      for (const s of targetSources) {
+                        handleSendFolderToProject(s.id, proj.id, 'move');
+                      }
+                    },
+                  },
+                ]),
+              },
+            ]
+          : [];
+
       const isVirtual = source.kind === 'virtual';
       const allSelectedVirtual = targetSources.every((s) => s.kind === 'virtual');
 
@@ -6208,6 +6633,7 @@ export default function App() {
                   } satisfies ContextMenuItem,
                 ]
               : []),
+            ...sendToProjectItems,
             {
               id: 'folder-create-tag',
               label: 'Create Tag from Folder',
@@ -6268,6 +6694,7 @@ export default function App() {
                 } satisfies ContextMenuItem,
               ]
             : []),
+          ...sendToProjectItems,
           {
             id: 'folder-copy',
             label: count > 1 ? `Copy ${count} Folders` : 'Copy',
@@ -6311,11 +6738,13 @@ export default function App() {
       });
     },
     [
+      activeProjectId,
       studioSettings.externalEditors,
       studioSettings.customEditors,
       handleOpenFolderSourceInExplorer,
       handleExportVirtualFolder,
       handleMoveFolder,
+      handleSendFolderToProject,
       handleCopyFolders,
       handleLaunchFoldersInEditor,
       handleResyncProjectSource,
@@ -7382,9 +7811,12 @@ export default function App() {
                   setEditingProjectName(proj.name);
                 }}
                 onDragOver={(e) => {
-                  if (isActive || !hasPhotoDragPayload(e.dataTransfer)) return;
+                  if (isActive) return;
+                  const isFolder = hasFolderDragPayload(e.dataTransfer);
+                  const isPhoto = hasPhotoDragPayload(e.dataTransfer);
+                  if (!isFolder && !isPhoto) return;
                   e.preventDefault();
-                  e.dataTransfer.dropEffect = 'copy';
+                  e.dataTransfer.dropEffect = isFolder && e.shiftKey ? 'move' : 'copy';
                   if (navDropTarget !== dropKey) setNavDropTarget(dropKey);
                 }}
                 onDragLeave={(e) => {
@@ -7394,11 +7826,30 @@ export default function App() {
                   }
                 }}
                 onDrop={(e) => {
-                  if (isActive || !hasPhotoDragPayload(e.dataTransfer)) return;
+                  if (isActive) return;
+                  const isFolder = hasFolderDragPayload(e.dataTransfer);
+                  const isPhoto = hasPhotoDragPayload(e.dataTransfer);
+                  if (!isFolder && !isPhoto) return;
                   e.preventDefault();
                   e.stopPropagation();
-                  const ids = decodeDraggedPhotoIds(e.dataTransfer);
                   setNavDropTarget(null);
+                  if (isFolder) {
+                    const folderId =
+                      getActiveDraggedFolderId() ||
+                      (() => {
+                        try {
+                          return e.dataTransfer.getData(FOLDER_DRAG_MIME) || null;
+                        } catch {
+                          return null;
+                        }
+                      })();
+                    clearActiveDraggedFolderId();
+                    if (folderId) {
+                      handleSendFolderToProject(folderId, proj.id, e.shiftKey ? 'move' : 'copy');
+                    }
+                    return;
+                  }
+                  const ids = decodeDraggedPhotoIds(e.dataTransfer);
                   clearActiveDraggedPhotoIds();
                   if (ids.length > 0) handleDropPhotosToProject(ids, proj.id);
                 }}
@@ -7440,7 +7891,11 @@ export default function App() {
                         className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
                       />
                     )}
-                    {isDropActive && draggedCount > 0 ? (
+                    {isDropActive && getActiveDraggedFolderId() ? (
+                      <span className="font-mono text-[10px] px-1 py-0.5 rounded bg-emerald-400 text-neutral-950 font-bold leading-none">
+                        +1 folder
+                      </span>
+                    ) : isDropActive && draggedCount > 0 ? (
                       <span className="font-mono text-[10px] px-1 py-0.5 rounded bg-emerald-400 text-neutral-950 font-bold leading-none">
                         +{draggedCount}
                       </span>
@@ -7518,7 +7973,7 @@ export default function App() {
           className="h-8 px-5 bg-amber-500/10 border-b border-amber-500/30 flex items-center justify-between gap-4 text-xs shrink-0"
         >
           <div className="flex items-center gap-2 text-amber-300 font-medium truncate">
-            <Cpu className="w-3.5 h-3.5 animate-pulse shrink-0" />
+            <Cpu className="w-3.5 h-3.5 shrink-0" />
             <span>
               Web Worker RAW &amp; JPEG Preview Extractor: {importProgress.activeFilename}
             </span>
@@ -7693,13 +8148,17 @@ export default function App() {
                 onVisiblePhotoIdsChange={handleVisiblePhotoIdsChange}
                 onHoverPhotoChange={setHoveredPhotoId}
                 onAddSourceFolder={handleAddFolderSource}
+                fallbackPhotos={crossFolderSearchFallback}
+                primaryEmptyNotice="No matches in current folder/filter"
+                restoreScrollTopRef={restoreGridScrollTopRef}
+                onScrollTopChange={handleGridScrollTopChange}
               />
             </div>
           )}
 
           {viewMode === 'loupe' && (
             <LoupeViewer
-              photo={focusedPhoto}
+              photo={loupeDisplayPhoto}
               allVisiblePhotos={filteredPhotos}
               projectSources={projectSources}
               photoIndex={focusedPhotoIndex}
@@ -7820,6 +8279,10 @@ export default function App() {
                   onVisiblePhotoIdsChange={handleVisiblePhotoIdsChange}
                   onHoverPhotoChange={setHoveredPhotoId}
                   onAddSourceFolder={handleAddFolderSource}
+                  fallbackPhotos={crossFolderSearchFallback}
+                  primaryEmptyNotice="No matches in current folder/filter"
+                  restoreScrollTopRef={restoreGridScrollTopRef}
+                  onScrollTopChange={handleGridScrollTopChange}
                 />
               </div>
 
@@ -7836,7 +8299,7 @@ export default function App() {
               {/* Right Panel: Interactive High-Res Zoom/Pan Loupe View */}
               <div className="flex-1 min-h-0 min-w-0 h-1/2 lg:h-full flex flex-col overflow-hidden">
                 <LoupeViewer
-                  photo={focusedPhoto}
+                  photo={loupeDisplayPhoto}
                   allVisiblePhotos={filteredPhotos}
                   projectSources={projectSources}
                   photoIndex={focusedPhotoIndex}

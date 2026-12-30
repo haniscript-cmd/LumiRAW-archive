@@ -117,6 +117,11 @@ interface VirtualPhotoGridProps {
   onVisiblePhotoIdsChange?: (ids: string[]) => void;
   onHoverPhotoChange?: (photoId: string | null) => void;
   onAddSourceFolder?: () => void;
+  fallbackPhotos?: PhotoAsset[];
+  fallbackLabel?: string;
+  primaryEmptyNotice?: string;
+  restoreScrollTopRef?: React.MutableRefObject<number | null>;
+  onScrollTopChange?: (top: number) => void;
 }
 
 interface CommonCardProps {
@@ -303,7 +308,7 @@ const PhotoGridCard: React.FC<
                   <span
                     data-testid={`grid-card-rating-badge-${photo.id}`}
                     title={`${rating} star${rating > 1 ? 's' : ''}`}
-                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-black/65 backdrop-blur-xs border border-white/15 text-white font-mono text-[10px] font-semibold leading-none tabular-nums shrink-0"
+                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-[#0F1012]/92 border border-white/15 text-white font-mono text-[10px] font-semibold leading-none tabular-nums shrink-0"
                   >
                     <Star className="w-2.5 h-2.5 text-white fill-white" />
                     <span>{rating}</span>
@@ -387,7 +392,7 @@ const PhotoGridCard: React.FC<
               onClick={(e) => e.stopPropagation()}
               className="absolute inset-x-0 bottom-5 flex justify-center opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none"
             >
-              <div className="pointer-events-auto inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-black/65 backdrop-blur-xs border border-white/15">
+              <div className="pointer-events-auto inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-[#0F1012]/92 border border-white/15">
                 {[1, 2, 3, 4, 5].map((star) => (
                   <button
                     key={star}
@@ -722,7 +727,7 @@ const PhotoJustifiedTile: React.FC<
             onClick={(e) => e.stopPropagation()}
             className="absolute inset-x-0 bottom-5 flex justify-center opacity-0 group-hover:opacity-100 transition-opacity pointer-events-none"
           >
-            <div className="pointer-events-auto inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-black/65 backdrop-blur-xs border border-white/15">
+            <div className="pointer-events-auto inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-[#0F1012]/92 border border-white/15">
               {[1, 2, 3, 4, 5].map((star) => (
                 <button
                   key={star}
@@ -1042,6 +1047,11 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
     onVisiblePhotoIdsChange,
     onHoverPhotoChange,
     onAddSourceFolder,
+    fallbackPhotos,
+    fallbackLabel,
+    primaryEmptyNotice,
+    restoreScrollTopRef,
+    onScrollTopChange,
   }) => {
     const containerRef = useRef<HTMLDivElement | null>(null);
     const [containerEl, setContainerEl] = useState<HTMLDivElement | null>(null);
@@ -1137,6 +1147,18 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
       };
       updateDimensions();
 
+      // Sync scrollTop immediately on mount / remount so clearing search never leaves an out-of-range slice
+      const pendingRestore = restoreScrollTopRef?.current;
+      if (pendingRestore !== null && pendingRestore !== undefined) {
+        restoreScrollTopRef!.current = null;
+        el.scrollTop = pendingRestore;
+        scrollTopRef.current = pendingRestore;
+        setScrollTopState(pendingRestore);
+      } else {
+        scrollTopRef.current = el.scrollTop;
+        setScrollTopState((prev) => (prev === el.scrollTop ? prev : el.scrollTop));
+      }
+
       const ro = new ResizeObserver(() => {
         if (roRaf !== null) return;
         roRaf = window.requestAnimationFrame(() => {
@@ -1149,7 +1171,7 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
         if (roRaf !== null) window.cancelAnimationFrame(roRaf);
         ro.disconnect();
       };
-    }, [containerEl]);
+    }, [containerEl, restoreScrollTopRef]);
 
     // Ctrl + Mouse Wheel steps cleanly across 1..10 columns (no dead ticks!)
     useEffect(() => {
@@ -1602,6 +1624,7 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
     const handleScroll = (e: React.UIEvent<HTMLDivElement>) => {
       const nextTop = e.currentTarget.scrollTop;
       scrollTopRef.current = nextTop;
+      onScrollTopChange?.(nextTop);
       captureAnchorFromScroll(nextTop);
       if (scrollRafRef.current === null) {
         scrollRafRef.current = window.requestAnimationFrame(() => {
@@ -1672,18 +1695,36 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
       totalContentHeight,
     ]);
 
-    // Clamp scrollTop safely to maxScrollTop (never jump back to 0 unless empty!)
+    // Clamp scrollTop safely to maxScrollTop and apply pending restore after search clears
     useLayoutEffect(() => {
       const el = containerRef.current;
       if (!el) return;
+      const w = el.clientWidth;
+      const h = el.clientHeight;
+      if (w > 0) setViewportWidth((prev) => (prev === w ? prev : w));
+      if (h > 0) setViewportHeight((prev) => (prev === h ? prev : h));
+
       const maxScroll = Math.max(0, totalContentHeight - el.clientHeight);
+      const pendingRestore = restoreScrollTopRef?.current;
+      if (pendingRestore !== null && pendingRestore !== undefined && photos.length > 0) {
+        restoreScrollTopRef!.current = null;
+        const clamped = Math.max(0, Math.min(maxScroll, pendingRestore));
+        el.scrollTop = clamped;
+        scrollTopRef.current = clamped;
+        setScrollTopState(clamped);
+        captureAnchorFromScroll(clamped);
+        return;
+      }
       if (el.scrollTop > maxScroll + 2) {
         el.scrollTop = maxScroll;
         scrollTopRef.current = maxScroll;
         setScrollTopState(maxScroll);
         captureAnchorFromScroll(maxScroll);
+      } else if (Math.abs(scrollTopState - el.scrollTop) > 2) {
+        scrollTopRef.current = el.scrollTop;
+        setScrollTopState(el.scrollTop);
       }
-    }, [totalContentHeight, captureAnchorFromScroll]);
+    }, [totalContentHeight, photos.length, restoreScrollTopRef, scrollTopState, captureAnchorFromScroll]);
 
     // Auto-scroll focused photo into view ONLY when focusedId itself actually changes
     const photoIndexMapRef = useRef(photoIndexMap);
@@ -1810,7 +1851,125 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
         ? 'f/'
         : null;
 
-    if (photos.length === 0) {
+    const hasFallback = Boolean(fallbackPhotos && fallbackPhotos.length > 0);
+    const sourceNameMap = useMemo(() => {
+      const m = new Map<string, string>();
+      if (projectSources) {
+        for (const s of projectSources) m.set(s.id, s.name);
+      }
+      return m;
+    }, [projectSources]);
+
+    const compactPrimaryHeight =
+      displayMode === 'justified'
+        ? Math.max(0, justifiedLayout.totalHeight)
+        : displayMode === 'list'
+        ? Math.max(0, photos.length * listRowHeight + listPadding * 2)
+        : Math.max(0, totalGridRows * gridRowHeight + gridPadding * 2);
+    const renderPrimaryHeight = hasFallback ? compactPrimaryHeight : totalContentHeight;
+
+    const renderFallbackSection = () => {
+      if (!hasFallback || !fallbackPhotos) return null;
+      return (
+        <div
+          data-testid="grid-cross-folder-fallback"
+          className="px-3.5 pb-8 pt-2 space-y-3 select-none"
+        >
+          <div className="flex items-center gap-3 pt-2">
+            <div className="h-px flex-1 bg-neutral-800/90" />
+            <span className="text-[11px] font-medium text-neutral-400 shrink-0">
+              {fallbackLabel || `Matches in other folders (${fallbackPhotos.length})`}
+            </span>
+            <div className="h-px flex-1 bg-neutral-800/90" />
+          </div>
+          <div
+            className="grid gap-2.5"
+            style={{
+              gridTemplateColumns: `repeat(${Math.max(2, Math.min(8, cols))}, minmax(0, 1fr))`,
+            }}
+          >
+            {fallbackPhotos.map((photo) => {
+              const isSel = selectedIds.has(photo.id);
+              const isFoc = focusedId === photo.id;
+              const folderBadge =
+                (photo.sourceId ? sourceNameMap.get(photo.sourceId) : undefined) ||
+                photo.sourceLabel ||
+                'Other folder';
+              return (
+                <div
+                  key={`fallback-${photo.id}`}
+                  data-testid={`fallback-photo-card-${photo.id}`}
+                  role="button"
+                  tabIndex={0}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectPhoto(photo.id, {
+                      ctrlKey: e.ctrlKey,
+                      metaKey: e.metaKey,
+                      shiftKey: e.shiftKey,
+                    });
+                  }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    onDoubleClickPhoto(photo.id);
+                  }}
+                  onContextMenu={(e) => {
+                    if (!onPhotoContextMenu) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onPhotoContextMenu(e, photo);
+                  }}
+                  className={`group rounded-lg overflow-hidden border bg-[#141518] cursor-pointer transition-colors ${
+                    isSel
+                      ? 'border-[var(--st-accent)] ring-1 ring-[var(--st-accent)]/50'
+                      : isFoc
+                      ? 'border-neutral-500'
+                      : 'border-neutral-800/90 hover:border-neutral-600'
+                  }`}
+                >
+                  <div className="aspect-[4/3] w-full bg-[#0B0C0E] relative overflow-hidden">
+                    {photo.thumbnailUrl ? (
+                      <img
+                        src={photo.thumbnailUrl}
+                        alt={photo.displayFilename}
+                        loading="lazy"
+                        decoding="async"
+                        style={
+                          photo.rotation
+                            ? { transform: `rotate(${photo.rotation}deg)` }
+                            : undefined
+                        }
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center text-[10px] font-mono text-neutral-500">
+                        {photo.format === 'JPG' ? 'IMG' : 'RAW'}
+                      </div>
+                    )}
+                    <span
+                      title={folderBadge}
+                      className="absolute top-1.5 left-1.5 max-w-[85%] truncate px-1.5 py-0.5 rounded bg-[#0F1012]/90 border border-neutral-700/80 text-[9.5px] font-medium text-neutral-200"
+                    >
+                      {folderBadge}
+                    </span>
+                  </div>
+                  <div className="px-2 py-1.5 flex items-center justify-between gap-1.5">
+                    <span className="truncate font-mono text-[10.5px] text-neutral-200">
+                      {photo.displayFilename}
+                    </span>
+                    <span className="font-mono text-[9px] text-neutral-500 shrink-0">
+                      {photo.format === 'RAW+JPG' ? 'R+J' : photo.format === 'JPG' ? 'JPG' : 'RAW'}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      );
+    };
+
+    if (photos.length === 0 && !hasFallback) {
       return (
         <div
           onContextMenu={(e) => {
@@ -2173,9 +2332,27 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
           data-grid-cols={cols}
           className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden relative select-none focus:outline-none"
         >
-          {measuredWidth > 0 && (
+          {photos.length === 0 && hasFallback && (
             <div
-              style={{ height: `${totalContentHeight}px`, contain: 'strict' }}
+              data-testid="grid-primary-empty-notice"
+              className="mx-3.5 mt-3 mb-1 px-3 py-2 rounded-lg border border-neutral-800 bg-[#141518] text-xs text-neutral-400 flex items-center justify-between gap-2"
+            >
+              <span>{primaryEmptyNotice || 'No matches in current folder/filter'}</span>
+              {activeFilterChips.length > 0 && onClearAllFilters && (
+                <button
+                  type="button"
+                  onClick={onClearAllFilters}
+                  className="text-[11px] font-medium text-[var(--st-accent)] hover:underline cursor-pointer shrink-0"
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+          )}
+
+          {measuredWidth > 0 && photos.length > 0 && (
+            <div
+              style={{ height: `${renderPrimaryHeight}px`, contain: 'strict' }}
               className="w-full relative"
             >
               {displayMode === 'grid' &&
@@ -2280,6 +2457,7 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
               )}
             </div>
           )}
+          {hasFallback && renderFallbackSection()}
         </div>
 
         {/* Right-click Camera & Exposure Triangle Sort Popover */}

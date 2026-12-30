@@ -606,7 +606,7 @@ export const CategorySidebar: React.FC<CategorySidebarProps> = React.memo(({
       {/* Resizable & Scrollable Quick Views Section (System Filters + Smart-Ranked Tags) */}
       <div
         data-testid="quick-views-panel"
-        style={{ height: `${Math.min(quickViewsHeight, 260)}px` }}
+        style={{ height: `${Math.min(quickViewsHeight, 260)}px`, contain: 'layout style paint' }}
         className="flex flex-col shrink-0 min-h-[110px] overflow-hidden"
       >
         <div className="px-3.5 pt-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-neutral-500 flex items-center justify-between shrink-0 gap-1.5">

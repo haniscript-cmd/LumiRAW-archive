@@ -19,21 +19,23 @@ import {
 } from 'lucide-react';
 import { PhotoAsset, ProjectSource } from '../types/studio';
 import {
+  buildFolderPhotoIndex,
   canMoveFolderIntoTarget,
   computeFolderRangeSelection,
-  computeFolderTreeCounts,
-  getDirectPhotosInFolder,
   getFolderShortSubtitle,
   orderSourcesHierarchically,
   resolveSourceDiskPath,
 } from '../utils/projectSources';
 import {
+  clearActiveDraggedFolderId,
   clearActiveDraggedPhotoIds,
   decodeDraggedPhotoIds,
   encodeDraggedPhotoIds,
+  FOLDER_DRAG_MIME,
   getActiveDraggedPhotoIds,
   hasPhotoDragPayload,
   PHOTO_DRAG_MIME,
+  setActiveDraggedFolderId,
   setActiveDraggedPhotoIds,
 } from '../utils/gridSelectionAndDrag';
 import {
@@ -47,7 +49,7 @@ import {
   parseSmartSearchQuery,
 } from '../utils/smartSearch';
 
-export const FOLDER_DRAG_MIME = 'application/x-lumiraw-folder';
+export { FOLDER_DRAG_MIME };
 const TREE_PHOTO_CHUNK = 60;
 
 interface FolderTreePanelProps {
@@ -220,6 +222,7 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
   useEffect(() => {
     const clearFolderDrag = () => {
       activeDraggedFolderIdRef.current = null;
+      clearActiveDraggedFolderId(0);
       setDraggedFolderId(null);
       setFolderDropState(null);
     };
@@ -345,19 +348,10 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
 
   const ordered = useMemo(() => orderSourcesHierarchically(sources), [sources]);
   const treeRoots = useMemo(() => buildSourceTree(sources), [sources]);
-  const counts = useMemo(() => computeFolderTreeCounts(sources, photos), [sources, photos]);
-
-  // Direct photos map per source (sorted naturally by filename)
-  const directPhotosBySourceId = useMemo(() => {
-    const map = new Map<string, PhotoAsset[]>();
-    for (const s of sources) {
-      const list = getDirectPhotosInFolder(photos, s).slice().sort((a, b) =>
-        a.displayFilename.localeCompare(b.displayFilename, undefined, { numeric: true, sensitivity: 'base' })
-      );
-      map.set(s.id, list);
-    }
-    return map;
-  }, [sources, photos]);
+  // Single O(N) memoized pass for direct/total folder counts AND naturally sorted direct photo buckets
+  const folderIndex = useMemo(() => buildFolderPhotoIndex(sources, photos), [sources, photos]);
+  const counts = folderIndex;
+  const directPhotosBySourceId = folderIndex.directBySourceId;
 
   // Smart search visibility map for auto-expanding matching ancestors
   const searchVisibility = useMemo(() => {
@@ -557,6 +551,7 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
             e.stopPropagation();
             clearActiveDraggedPhotoIds(0);
             activeDraggedFolderIdRef.current = source.id;
+            setActiveDraggedFolderId(source.id);
             setDraggedFolderId(source.id);
             try {
               e.dataTransfer.setData(FOLDER_DRAG_MIME, source.id);
@@ -888,6 +883,7 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
                         onDragStart={(e) => {
                           e.stopPropagation();
                           activeDraggedFolderIdRef.current = null;
+                          clearActiveDraggedFolderId(0);
                           setDraggedFolderId(null);
                           const dragIds = isPhotoSelected
                             ? Array.from(selectedPhotoIdSet)
@@ -933,17 +929,13 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
                             : 'text-neutral-400 hover:bg-neutral-800/50 hover:text-neutral-200'
                         }`}
                       >
-                        <div className="w-4 h-4 rounded-[3px] overflow-hidden bg-neutral-900 border border-neutral-800 shrink-0 flex items-center justify-center">
-                          {photo.thumbnailUrl ? (
-                            <img
-                              src={photo.thumbnailUrl}
-                              alt=""
-                              loading="lazy"
-                              decoding="async"
-                              className="w-full h-full object-cover pointer-events-none"
-                            />
+                        <div className="w-4 h-4 rounded-[3px] bg-neutral-900/90 border border-neutral-800 shrink-0 flex items-center justify-center">
+                          {photo.format === 'RAW' || photo.format === 'NEF' ? (
+                            <span className="font-mono text-[6.5px] font-bold tracking-tight text-amber-400/90 leading-none">
+                              RAW
+                            </span>
                           ) : (
-                            <ImageIcon className="w-2.5 h-2.5 text-neutral-600" />
+                            <ImageIcon className="w-2.5 h-2.5 text-neutral-400" />
                           )}
                         </div>
                         <span className="truncate font-mono text-[10.5px] leading-tight">
