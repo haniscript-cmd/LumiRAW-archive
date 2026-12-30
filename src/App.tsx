@@ -195,6 +195,8 @@ import {
   groupScannedEntriesBySubfolder,
   mergeIncomingSourcePhotos,
   moveVirtualFolderInTree,
+  computeIncrementalResyncDiff,
+  normalizeSourceHierarchyFromPaths,
   reconcileResyncedSourcePhotos,
   removeProjectSource,
   resolveSourceDiskPath,
@@ -4111,10 +4113,15 @@ export default function App() {
     [runPreviewExtractionPool]
   );
 
+  // Guard to prevent automatic post-commit auto-heal effect from firing a redundant second extraction batch during Resync/import
+  const suppressAutoHealRef = useRef(false);
+
   // Trigger thumbnail auto-heal once after restoring a saved session or switching projects
   useEffect(() => {
     if (!isSessionRestored || photos.length === 0) return;
+    if (suppressAutoHealRef.current) return;
     const t = window.setTimeout(() => {
+      if (suppressAutoHealRef.current) return;
       autoHealMissingThumbnails(photosRef.current, false);
     }, 180);
     return () => window.clearTimeout(t);
@@ -4260,49 +4267,102 @@ export default function App() {
         const resyncId = options.resyncSourceId;
         const targetSource = projectSources.find((s) => s.id === resyncId);
         const label = targetSource?.name || sourceFolderName;
-        const res = reconcileResyncedSourcePhotos(
+        const diff = computeIncrementalResyncDiff(
           currentPhotos,
           hydratedAssets,
           resyncId,
           label,
-          { pruneMissingInSource: Boolean(options?.sourceDiskPath) }
+          {
+            rootDiskPath: normalizedSrcDiskRoot || options?.sourceDiskPath,
+            pruneMissingInSource: Boolean(options?.sourceDiskPath),
+          }
         );
-        photosRef.current = res.nextPhotos;
-        setPhotos(res.nextPhotos);
-        setProjectSources((prev) =>
-          prev.map((s) =>
-            s.id === resyncId
-              ? {
-                  ...s,
-                  dirHandle: handle || s.dirHandle,
-                  ...(normalizedSrcDiskRoot
-                    ? { diskPath: normalizedSrcDiskRoot, rootPath: normalizedSrcDiskRoot }
-                    : {}),
-                  lastSyncedAt: Date.now(),
+
+        // Revoke Blob URLs cleanly for removed/missing photos
+        if (diff.removedPhotos.length > 0) {
+          for (const rem of diff.removedPhotos) {
+            for (const u of [rem.thumbnailUrl, rem.fullResUrl]) {
+              if (u && u.startsWith('blob:') && liveObjectUrlsSetRef.current.has(u)) {
+                try {
+                  URL.revokeObjectURL(u);
+                } catch {
+                  // Ignore already revoked
                 }
-              : s
-          )
-        );
-        assetsToExtract = res.newlyAdded;
-        if (res.reboundPathCount > 0) {
-          logInfo('import', `Resync re-bound ${res.reboundPathCount} disk path(s) in "${label}"`);
+                liveObjectUrlsSetRef.current.delete(u);
+              }
+            }
+          }
         }
-        // Re-queue any existing photos in this source that are still stuck without a live thumbnail
-        autoHealMissingThumbnails(
-          res.nextPhotos.filter((p) => p.sourceId === resyncId),
-          true
+
+        // Normalize nested folder hierarchy strictly from relative/disk paths
+        const updatedSourcesDraft = projectSources.map((s) =>
+          s.id === resyncId
+            ? {
+                ...s,
+                dirHandle: handle || s.dirHandle,
+                ...(normalizedSrcDiskRoot
+                  ? { diskPath: normalizedSrcDiskRoot, rootPath: normalizedSrcDiskRoot }
+                  : {}),
+                lastSyncedAt: Date.now(),
+              }
+            : s
         );
-        notifyStatus(
-          res.newlyAdded.length > 0 || res.prunedCount > 0
-            ? `Resynced "${label}": +${res.newlyAdded.length} new, ${res.preservedCount} kept${
-                res.prunedCount > 0 ? `, -${res.prunedCount} removed` : ''
-              }${
-                res.reboundPathCount > 0 ? `, ${res.reboundPathCount} paths restored` : ''
-              }`
-            : res.reboundPathCount > 0
-            ? `Resynced "${label}": restored ${res.reboundPathCount} disk path(s)`
-            : `"${label}" is up to date (${res.preservedCount} files verified)`
-        );
+        const hierarchy = normalizeSourceHierarchyFromPaths(updatedSourcesDraft, diff.nextPhotos);
+
+        // Determine truly missing/dead thumbnails inside the resynced tree (single dedup pass)
+        const liveUrls = liveObjectUrlsSetRef.current;
+        const missingThumbPhotos: PhotoAsset[] = [];
+        const queuedIdSet = new Set<string>();
+        const pushUniqueExtract = (p: PhotoAsset) => {
+          if (queuedIdSet.has(p.id)) return;
+          queuedIdSet.add(p.id);
+          missingThumbPhotos.push(p);
+        };
+        for (const p of diff.newlyAdded) pushUniqueExtract(p);
+        for (const p of diff.modifiedPhotos) pushUniqueExtract(p);
+        const normRootPrefix = normalizedSrcDiskRoot
+          ? `${normalizeCanonicalDiskPath(normalizedSrcDiskRoot).replace(/\/+$/, '')}/`
+          : '';
+        for (const p of hierarchy.photos) {
+          if (p.isSample || queuedIdSet.has(p.id)) continue;
+          const inTree = normRootPrefix
+            ? [p.filePath, p.nefPath, p.jpgPath].some((fp) =>
+                normalizeCanonicalDiskPath(fp).startsWith(normRootPrefix)
+              )
+            : p.sourceId === resyncId;
+          if (!inTree) continue;
+          const thumb = p.thumbnailUrl || '';
+          const isDeadBlob = thumb.startsWith('blob:') && !liveUrls.has(thumb);
+          if (!thumb || isDeadBlob) {
+            pushUniqueExtract(p);
+          }
+        }
+
+        const didDataChange = !diff.isNoOp || hierarchy.changed;
+        if (didDataChange) {
+          suppressAutoHealRef.current = true;
+          photosRef.current = hierarchy.photos;
+          setPhotos(hierarchy.photos);
+          setProjectSources(hierarchy.sources);
+          window.setTimeout(() => {
+            suppressAutoHealRef.current = false;
+          }, 400);
+        }
+
+        assetsToExtract = missingThumbPhotos;
+        if (diff.reboundPathCount > 0) {
+          logInfo('import', `Resync re-bound ${diff.reboundPathCount} disk path(s) in "${label}"`);
+        }
+
+        if (diff.isNoOp && missingThumbPhotos.length === 0) {
+          notifyStatus(`Already up to date — 0 new, 0 missing`);
+        } else {
+          notifyStatus(
+            `Resynced "${label}": +${diff.newlyAdded.length} new, ${diff.modifiedPhotos.length} modified, ${diff.unchangedCount} unchanged${
+              diff.prunedCount > 0 ? `, -${diff.prunedCount} missing` : ''
+            }`
+          );
+        }
       } else if (shouldAppend) {
         const newSource = createProjectSource({
           id: options?.explicitSourceId,
@@ -4646,18 +4706,23 @@ export default function App() {
 
       let assetsToExtract: PhotoAsset[] = [];
       if (shouldReplace) {
+        const normalized = normalizeSourceHierarchyFromPaths(newSources, dedupedIncoming);
+        suppressAutoHealRef.current = true;
         setFolderName(prompt.rootFolderName);
         setDirHandle(prompt.rootDirHandle);
-        setProjectSources(newSources);
-        setPhotos(dedupedIncoming);
-        if (dedupedIncoming[0]) {
-          setFocusedPhotoId(dedupedIncoming[0].id);
-          setSelectedPhotoIds(new Set([dedupedIncoming[0].id]));
+        setProjectSources(normalized.sources);
+        setPhotos(normalized.photos);
+        window.setTimeout(() => {
+          suppressAutoHealRef.current = false;
+        }, 400);
+        if (normalized.photos[0]) {
+          setFocusedPhotoId(normalized.photos[0].id);
+          setSelectedPhotoIds(new Set([normalized.photos[0].id]));
         } else {
           setFocusedPhotoId(null);
           setSelectedPhotoIds(new Set());
         }
-        assetsToExtract = dedupedIncoming;
+        assetsToExtract = normalized.photos;
       } else {
         const merged = mergeIncomingSourcePhotos(
           currentPhotos,
@@ -4673,8 +4738,13 @@ export default function App() {
         });
         const mergedMap = new Map(restoredSourcePhotos.map((a) => [a.id, a]));
         const finalList = merged.nextPhotos.map((p) => mergedMap.get(p.id) || p);
-        setProjectSources((prev) => [...prev, ...newSources]);
-        setPhotos(finalList);
+        const normalized = normalizeSourceHierarchyFromPaths([...projectSources, ...newSources], finalList);
+        suppressAutoHealRef.current = true;
+        setProjectSources(normalized.sources);
+        setPhotos(normalized.photos);
+        window.setTimeout(() => {
+          suppressAutoHealRef.current = false;
+        }, 400);
         if (!dirHandle && prompt.rootDirHandle) setDirHandle(prompt.rootDirHandle);
         assetsToExtract = restoredSourcePhotos;
       }
@@ -5208,38 +5278,19 @@ export default function App() {
             }
           }
 
-          // Reconcile the entire tree in ONE pass against canonical paths (updates existing subfolder photos in place without duplicating)
+          // Reconcile the entire tree in ONE incremental pass against canonical paths
+          // (skips unchanged files 100%, never duplicates, never spawns a second batch)
           await ingestRawFileEntries(rootEntries, rootSrc.name, null, {
             mode: 'resync',
             sourceKind: 'folder',
             resyncSourceId: rootSrc.id,
             sourceDiskPath: rootDisk,
           });
-
-          const unseenRels = computeUnseenSubfolders(
-            Array.from(grouped.keys()),
-            projectSources,
-            rejectedSubfolders
-          );
-          for (const rel of unseenRels) {
-            const folderNamePart = rel.split('/').pop() || rel;
-            discoveredNew.push({
-              parentSource: rootSrc,
-              relativePath: rel,
-              name: folderNamePart,
-              diskPath: joinTargetFilePath(rootDisk, rel),
-              nativeEntries: grouped.get(rel) || [],
-            });
-          }
         } catch {
           notifyStatus(`Could not reach "${rootSrc.name}" on disk.`);
         }
       }
 
-      if (discoveredNew.length > 0) {
-        setPendingNewSubfolders(discoveredNew);
-        notifyStatus(`Found ${discoveredNew.length} new subfolder(s).`);
-      }
       return;
     }
 
@@ -5711,18 +5762,28 @@ export default function App() {
       incomingPhotos.push(...assets);
     }
 
-    setProjectSources((prev) => [...prev, ...addedSources]);
+    const combinedPhotos = deduplicatePhotos([...photosRef.current, ...incomingPhotos]).photos;
+    const normalized = normalizeSourceHierarchyFromPaths(
+      [...projectSources, ...addedSources],
+      combinedPhotos
+    );
+    suppressAutoHealRef.current = true;
+    setProjectSources(normalized.sources);
     setUnseenSourceIds((prev) => {
       const next = new Set(prev);
       for (const id of newIds) next.add(id);
       return next;
     });
     if (incomingPhotos.length > 0) {
-      setPhotos((prev) => deduplicatePhotos([...prev, ...incomingPhotos]).photos);
+      photosRef.current = normalized.photos;
+      setPhotos(normalized.photos);
       runPreviewExtractionPool(incomingPhotos, null);
     }
+    window.setTimeout(() => {
+      suppressAutoHealRef.current = false;
+    }, 400);
     notifyStatus(`Added ${addedSources.length} new subfolder${addedSources.length === 1 ? '' : 's'}.`);
-  }, [pendingNewSubfolders, notifyStatus, runPreviewExtractionPool]);
+  }, [pendingNewSubfolders, projectSources, notifyStatus, runPreviewExtractionPool]);
 
   const handleChooseNewSubfolders = useCallback(() => {
     if (pendingNewSubfolders.length === 0) return;

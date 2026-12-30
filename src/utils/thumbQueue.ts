@@ -37,6 +37,7 @@ export function createPrioritizedQueue<T = unknown>(
   let active = 0;
   let seqCounter = 0;
   let priorityMap = new Map<string, number>();
+  const inFlightPromises = new Map<string, Promise<T>>();
   let abortController = new AbortController();
 
   const sortPending = () => {
@@ -63,11 +64,13 @@ export function createPrioritizedQueue<T = unknown>(
         .then(
           (value) => {
             active -= 1;
+            inFlightPromises.delete(next.id);
             next.resolve(value);
             pump();
           },
           (err) => {
             active -= 1;
+            inFlightPromises.delete(next.id);
             next.reject(err);
             pump();
           }
@@ -77,7 +80,10 @@ export function createPrioritizedQueue<T = unknown>(
 
   return {
     enqueue(task) {
-      return new Promise<T>((resolve, reject) => {
+      const existing = inFlightPromises.get(task.id);
+      if (existing) return existing;
+
+      const promise = new Promise<T>((resolve, reject) => {
         const mappedPriority = priorityMap.get(task.id);
         const priority =
           typeof task.priority === 'number'
@@ -96,6 +102,8 @@ export function createPrioritizedQueue<T = unknown>(
         sortPending();
         pump();
       });
+      inFlightPromises.set(task.id, promise);
+      return promise;
     },
 
     prioritize(visibleIds) {
@@ -134,6 +142,7 @@ export function createPrioritizedQueue<T = unknown>(
     cancelAll() {
       abortController.abort();
       abortController = new AbortController();
+      inFlightPromises.clear();
       const dropped = pending.splice(0, pending.length);
       for (const item of dropped) {
         item.reject(new DOMException('Queue cancelled', 'AbortError'));

@@ -1545,3 +1545,455 @@ export function reconcileResyncedSourcePhotos(
     prunedCount: prunedCount + cleaned.removedCount,
   };
 }
+
+export interface IncrementalResyncDiffResult {
+  nextPhotos: PhotoAsset[];
+  newlyAdded: PhotoAsset[];
+  modifiedPhotos: PhotoAsset[];
+  removedPhotos: PhotoAsset[];
+  unchangedCount: number;
+  preservedCount: number;
+  reboundPathCount: number;
+  prunedCount: number;
+  isNoOp: boolean;
+}
+
+/**
+ * Strict 3-way incremental disk diff for fast `Resync`:
+ * - **Unchanged**: canonical path matches an existing project photo with matching `fileSize`
+ *   and `lastModified` -> preserves exact object reference (never re-ingests / never re-queues).
+ * - **Modified**: canonical path matches, but `fileSize` or `lastModified` changed -> updates
+ *   in place and flags for single-pass thumbnail refresh.
+ * - **New**: canonical path does not exist anywhere in the project -> added once.
+ * - **Missing**: tracked under `rootDiskPath` (or `sourceId`) but no longer on disk -> pruned
+ *   and returned in `removedPhotos` so caller can revoke their Blob URLs cleanly.
+ */
+export function computeIncrementalResyncDiff(
+  existingPhotos: PhotoAsset[],
+  freshAssets: PhotoAsset[],
+  sourceId: string,
+  sourceLabel: string,
+  options?: { rootDiskPath?: string; pruneMissingInSource?: boolean }
+): IncrementalResyncDiffResult {
+  const normRoot = options?.rootDiskPath
+    ? normalizeCanonicalDiskPath(options.rootDiskPath).replace(/\/+$/, '')
+    : '';
+  const rootPrefix = normRoot ? `${normRoot}/` : '';
+
+  const isInsideRoot = (p: PhotoAsset): boolean => {
+    if (!rootPrefix) return p.sourceId === sourceId;
+    const candidates = [p.filePath, p.nefPath, p.jpgPath];
+    for (const c of candidates) {
+      const nc = normalizeCanonicalDiskPath(c);
+      if (nc && (nc.startsWith(rootPrefix) || nc === normRoot)) return true;
+    }
+    return false;
+  };
+
+  const existingByCanonical = new Map<string, PhotoAsset>();
+  const existingIds = new Set<string>();
+  for (const p of existingPhotos) {
+    existingIds.add(p.id);
+    for (const k of [
+      normalizeCanonicalDiskPath(p.filePath),
+      normalizeCanonicalDiskPath(p.nefPath),
+      normalizeCanonicalDiskPath(p.jpgPath),
+    ]) {
+      if (k && !existingByCanonical.has(k)) {
+        existingByCanonical.set(k, p);
+      }
+    }
+  }
+
+  const seenFreshCanonical = new Set<string>();
+  const matchedExistingIds = new Set<string>();
+  const updatedById = new Map<string, PhotoAsset>();
+  const newlyAdded: PhotoAsset[] = [];
+  const modifiedPhotos: PhotoAsset[] = [];
+  let unchangedCount = 0;
+  let reboundPathCount = 0;
+
+  for (const fresh of freshAssets) {
+    const freshKeys = [
+      normalizeCanonicalDiskPath(fresh.filePath),
+      normalizeCanonicalDiskPath(fresh.nefPath),
+      normalizeCanonicalDiskPath(fresh.jpgPath),
+    ].filter(Boolean);
+
+    if (freshKeys.length > 0 && freshKeys.some((k) => seenFreshCanonical.has(k))) {
+      continue;
+    }
+    for (const k of freshKeys) seenFreshCanonical.add(k);
+
+    let existing: PhotoAsset | undefined;
+    for (const k of freshKeys) {
+      const hit = existingByCanonical.get(k);
+      if (hit) {
+        existing = hit;
+        break;
+      }
+    }
+
+    if (existing) {
+      if (matchedExistingIds.has(existing.id)) continue;
+      matchedExistingIds.add(existing.id);
+
+      const sameSize =
+        fresh.fileSize <= 0 || existing.fileSize <= 0 || existing.fileSize === fresh.fileSize;
+      const sameMtime =
+        !fresh.lastModified || !existing.lastModified || existing.lastModified === fresh.lastModified;
+      const sameBindings =
+        (!fresh.nefPath || normalizeCanonicalDiskPath(fresh.nefPath) === normalizeCanonicalDiskPath(existing.nefPath)) &&
+        (!fresh.jpgPath || normalizeCanonicalDiskPath(fresh.jpgPath) === normalizeCanonicalDiskPath(existing.jpgPath)) &&
+        (!fresh.relativePath || fresh.relativePath === existing.relativePath);
+      const sameXmp =
+        (fresh.hasXmpSidecar ?? existing.hasXmpSidecar) === existing.hasXmpSidecar &&
+        (fresh.xmpModifiedAt ?? existing.xmpModifiedAt) === existing.xmpModifiedAt;
+
+      if (sameSize && sameMtime && sameBindings && sameXmp) {
+        unchangedCount++;
+        continue;
+      }
+
+      if (!sameBindings) reboundPathCount++;
+
+      const nextNefPath = fresh.nefPath || existing.nefPath;
+      const nextJpgPath = fresh.jpgPath || existing.jpgPath;
+      const nextNefFilename = fresh.nefFilename ?? existing.nefFilename;
+      const nextJpgFilename = fresh.jpgFilename ?? existing.jpgFilename;
+      const nextHasRaw = Boolean(nextNefPath || nextNefFilename);
+      const nextHasJpg = Boolean(nextJpgPath || nextJpgFilename);
+      const nextFormat =
+        nextHasRaw && nextHasJpg ? 'RAW+JPG' : nextHasRaw ? 'RAW' : fresh.format ?? existing.format;
+      const isRawFormat =
+        nextFormat === 'RAW' || nextFormat === 'NEF' || nextFormat === 'RAW+JPG';
+      const nextDisplayFilename = isRawFormat
+        ? nextNefFilename ||
+          (nextNefPath ? nextNefPath.replace(/\\/g, '/').split('/').pop() : '') ||
+          existing.displayFilename
+        : nextJpgFilename || fresh.displayFilename || existing.displayFilename;
+
+      const updated: PhotoAsset = {
+        ...existing,
+        ...(fresh.filePath ? { filePath: fresh.filePath } : {}),
+        ...(nextNefPath ? { nefPath: nextNefPath } : {}),
+        ...(nextJpgPath ? { jpgPath: nextJpgPath } : {}),
+        ...(fresh.relativePath ? { relativePath: fresh.relativePath } : {}),
+        displayFilename: nextDisplayFilename,
+        nefFilename: nextNefFilename,
+        jpgFilename: nextJpgFilename,
+        rawExtension: fresh.rawExtension ?? existing.rawExtension,
+        format: nextFormat,
+        fileSize: fresh.fileSize > 0 ? fresh.fileSize : existing.fileSize,
+        lastModified: fresh.lastModified > 0 ? fresh.lastModified : existing.lastModified,
+        hasXmpSidecar: fresh.hasXmpSidecar ?? existing.hasXmpSidecar,
+        xmpModifiedAt: fresh.xmpModifiedAt ?? existing.xmpModifiedAt,
+        xmpFileName: fresh.xmpFileName ?? existing.xmpFileName,
+      };
+      updatedById.set(existing.id, updated);
+
+      if (!sameSize || !sameMtime) {
+        modifiedPhotos.push(updated);
+      } else {
+        unchangedCount++;
+      }
+      continue;
+    }
+
+    let finalId = fresh.id;
+    if (existingIds.has(finalId)) finalId = `${sourceId}::${fresh.id}`;
+    let attempt = 1;
+    while (existingIds.has(finalId)) {
+      finalId = `${sourceId}::${fresh.id}_${attempt++}`;
+    }
+    existingIds.add(finalId);
+    const added: PhotoAsset = {
+      ...fresh,
+      id: finalId,
+      sourceId,
+      sourceLabel,
+    };
+    for (const k of freshKeys) existingByCanonical.set(k, added);
+    newlyAdded.push(added);
+  }
+
+  const shouldPrune = Boolean(options?.pruneMissingInSource);
+  const removedPhotos: PhotoAsset[] = [];
+  const keptExisting: PhotoAsset[] = [];
+  for (const p of existingPhotos) {
+    if (
+      shouldPrune &&
+      !p.isSample &&
+      !matchedExistingIds.has(p.id) &&
+      isInsideRoot(p)
+    ) {
+      removedPhotos.push(p);
+      continue;
+    }
+    keptExisting.push(updatedById.get(p.id) || p);
+  }
+
+  const isNoOp =
+    newlyAdded.length === 0 &&
+    modifiedPhotos.length === 0 &&
+    removedPhotos.length === 0 &&
+    reboundPathCount === 0 &&
+    updatedById.size === 0;
+
+  if (isNoOp) {
+    return {
+      nextPhotos: existingPhotos,
+      newlyAdded: [],
+      modifiedPhotos: [],
+      removedPhotos: [],
+      unchangedCount,
+      preservedCount: unchangedCount,
+      reboundPathCount: 0,
+      prunedCount: 0,
+      isNoOp: true,
+    };
+  }
+
+  const combined = newlyAdded.length > 0 ? [...keptExisting, ...newlyAdded] : keptExisting;
+  const cleaned = deduplicatePhotos(combined);
+  const repaired = repairCorruptedRawFilenames(cleaned.photos);
+
+  return {
+    nextPhotos: repaired.photos,
+    newlyAdded,
+    modifiedPhotos,
+    removedPhotos,
+    unchangedCount,
+    preservedCount: matchedExistingIds.size,
+    reboundPathCount,
+    prunedCount: removedPhotos.length + cleaned.removedCount,
+    isNoOp: false,
+  };
+}
+
+/**
+ * Joins a root disk path and a POSIX-normalized relative path using the root's separator style.
+ */
+function joinHierarchyDiskPath(rootDisk: string, relDir: string): string {
+  const cleanRoot = rootDisk.replace(/[\\/]+$/, '');
+  const sep = cleanRoot.includes('\\') && !cleanRoot.includes('/') ? '\\' : '/';
+  const relParts = relDir.split('/').filter(Boolean);
+  return relParts.length > 0 ? `${cleanRoot}${sep}${relParts.join(sep)}` : cleanRoot;
+}
+
+/**
+ * Rebuilds true nested folder hierarchy (`Wandering Flakes -> Amin -> JPEG`,
+ * `Wandering Flakes -> Mahdiar -> JPEG`, etc.) strictly from full normalized
+ * relative directory paths, creating missing intermediate parent nodes and
+ * re-parenting legacy flattened subfolder entries without creating duplicate roots.
+ */
+export function normalizeSourceHierarchyFromPaths(
+  sources: ProjectSource[],
+  photos: PhotoAsset[]
+): { sources: ProjectSource[]; photos: PhotoAsset[]; changed: boolean } {
+  const diskSources = sources.filter((s) => s.kind === 'folder');
+  if (diskSources.length === 0) {
+    return { sources, photos, changed: false };
+  }
+
+  const normPath = (raw?: string): string =>
+    (raw || '').trim().replace(/\\/g, '/').replace(/\/+/g, '/').replace(/\/+$/, '').toLowerCase();
+
+  // Identify top-level disk roots (sources whose disk path does NOT sit inside another disk source)
+  const resolvedPaths = new Map<string, string>();
+  for (const s of sources) {
+    const dp = resolveSourceDiskPath(s, sources);
+    if (dp) resolvedPaths.set(s.id, dp);
+  }
+
+  const rootDiskEntries = diskSources
+    .map((s) => ({ source: s, rawPath: resolvedPaths.get(s.id) || '', norm: normPath(resolvedPaths.get(s.id)) }))
+    .filter((e) => Boolean(e.norm))
+    .sort((a, b) => a.norm.length - b.norm.length);
+
+  const findRootForNormPath = (targetNorm: string): { source: ProjectSource; rawPath: string; norm: string } | null => {
+    if (!targetNorm) return null;
+    for (const r of rootDiskEntries) {
+      if (targetNorm === r.norm || targetNorm.startsWith(`${r.norm}/`)) {
+        return r;
+      }
+    }
+    return null;
+  };
+
+  // Clone mutable source array & index by normalized disk path and (rootId + relDir)
+  let changed = false;
+  const nextSources: ProjectSource[] = sources.map((s) => ({ ...s }));
+  const byId = new Map<string, ProjectSource>(nextSources.map((s) => [s.id, s]));
+  const byRootAndRel = new Map<string, ProjectSource>();
+
+  const registerSource = (s: ProjectSource, rootId: string, relDirNorm: string) => {
+    byId.set(s.id, s);
+    byRootAndRel.set(`${rootId}::${relDirNorm}`, s);
+  };
+
+  // Pre-register every disk source under its owning root
+  const sourceOwningRoot = new Map<string, { root: ProjectSource; rootRaw: string; relDir: string; relDirNorm: string }>();
+  for (const s of nextSources) {
+    if (s.kind !== 'folder') continue;
+    const rawDp = resolvedPaths.get(s.id) || s.diskPath || '';
+    const normDp = normPath(rawDp);
+    const rootMatch = findRootForNormPath(normDp);
+    if (!rootMatch) continue;
+
+    let relDir = '';
+    if (normDp.length > rootMatch.norm.length) {
+      const sliced = rawDp.replace(/\\/g, '/').slice(rootMatch.rawPath.replace(/[\\/]+$/, '').length);
+      relDir = sliced.replace(/^\/+|\/+$/g, '');
+    } else if (s.id !== rootMatch.source.id && s.relativePath) {
+      relDir = s.relativePath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    }
+
+    const relNorm = relDir.toLowerCase();
+    sourceOwningRoot.set(s.id, {
+      root: rootMatch.source,
+      rootRaw: rootMatch.rawPath,
+      relDir,
+      relDirNorm: relNorm,
+    });
+    registerSource(s, rootMatch.source.id, relNorm);
+  }
+
+  // Ensures every intermediate directory segment exists and returns the deepest ProjectSource
+  const ensureChain = (root: ProjectSource, rootRaw: string, rawRelDir: string): ProjectSource => {
+    const parts = rawRelDir.replace(/\\/g, '/').split('/').filter(Boolean);
+    let currentParent = root;
+    let accParts: string[] = [];
+
+    for (const seg of parts) {
+      accParts.push(seg);
+      const relJoined = accParts.join('/');
+      const relKey = relJoined.toLowerCase();
+      const mapKey = `${root.id}::${relKey}`;
+      let node = byRootAndRel.get(mapKey);
+
+      if (!node) {
+        const createdId = `src_dir_${root.id}_${relKey.replace(/[^a-z0-9]+/g, '_')}`;
+        const existingIdCollision = byId.get(createdId);
+        if (existingIdCollision) {
+          node = existingIdCollision;
+          registerSource(node, root.id, relKey);
+        } else {
+          node = createProjectSource({
+            id: createdId,
+            name: seg,
+            kind: 'folder',
+            dirHandle: null,
+            photoCount: 0,
+            parentSourceId: currentParent.id,
+            relativePath: relJoined,
+            diskPath: joinHierarchyDiskPath(rootRaw, relJoined),
+          });
+          nextSources.push(node);
+          registerSource(node, root.id, relKey);
+          changed = true;
+        }
+      } else {
+        // Re-parent legacy flattened child source to its true immediate parent!
+        if (node.id !== root.id && node.parentSourceId !== currentParent.id) {
+          node.parentSourceId = currentParent.id;
+          changed = true;
+        }
+        if (node.id !== root.id && node.relativePath !== relJoined) {
+          node.relativePath = relJoined;
+          changed = true;
+        }
+        if (node.id !== root.id && !node.diskPath) {
+          node.diskPath = joinHierarchyDiskPath(rootRaw, relJoined);
+          changed = true;
+        }
+      }
+
+      currentParent = node;
+    }
+
+    return currentParent;
+  };
+
+  // 1) Re-parent all existing nested disk sources & synthesize missing intermediate nodes
+  for (const s of [...nextSources]) {
+    if (s.kind !== 'folder') continue;
+    const info = sourceOwningRoot.get(s.id);
+    if (!info || !info.relDir || s.id === info.root.id) continue;
+    const target = ensureChain(info.root, info.rootRaw, info.relDir);
+    if (target.id !== s.id && s.parentSourceId !== target.parentSourceId) {
+      // If a duplicate existed for the same relKey, leave target authoritative
+      if (byRootAndRel.get(`${info.root.id}::${info.relDirNorm}`)?.id !== s.id) {
+        s.parentSourceId = target.parentSourceId;
+        changed = true;
+      }
+    }
+  }
+
+  // 2) Assign every photo under a disk root to its exact deepest directory node
+  let photosChanged = false;
+  const nextPhotos = photos.map((p) => {
+    if (p.isSample) return p;
+    const rawFile = p.nefPath || p.filePath || p.jpgPath || '';
+    const normFile = normPath(rawFile);
+    const rootMatch = findRootForNormPath(normFile);
+    if (!rootMatch) return p;
+
+    const rawFileForward = rawFile.replace(/\\/g, '/');
+    const rootPrefixLen = rootMatch.rawPath.replace(/[\\/]+$/, '').length;
+    const relFull = rawFileForward.slice(rootPrefixLen).replace(/^\/+/, '');
+    const slashIdx = relFull.lastIndexOf('/');
+    const relDir = slashIdx > 0 ? relFull.slice(0, slashIdx) : '';
+
+    const targetNode = relDir
+      ? ensureChain(rootMatch.source, rootMatch.rawPath, relDir)
+      : rootMatch.source;
+
+    if (p.sourceId === targetNode.id && (!relFull || p.relativePath === relFull)) {
+      return p;
+    }
+    // Never overwrite a photo's virtual folder assignment
+    const currentSrc = p.sourceId ? byId.get(p.sourceId) : undefined;
+    if (currentSrc?.kind === 'virtual') return p;
+
+    photosChanged = true;
+    changed = true;
+    return {
+      ...p,
+      sourceId: targetNode.id,
+      sourceLabel: relDir ? `${rootMatch.source.name} / ${targetNode.name}` : rootMatch.source.name,
+      relativePath: relFull || p.relativePath,
+    };
+  });
+
+  // Remove redundant duplicate disk source entries whose exact normalized path collides with an authoritative node
+  const finalSources: ProjectSource[] = [];
+  const seenAuthoritative = new Set<string>();
+  for (const s of nextSources) {
+    if (s.kind !== 'folder') {
+      finalSources.push(s);
+      continue;
+    }
+    const info = sourceOwningRoot.get(s.id);
+    if (!info) {
+      finalSources.push(s);
+      continue;
+    }
+    const key = `${info.root.id}::${info.relDirNorm}`;
+    const authoritative = byRootAndRel.get(key);
+    if (authoritative && authoritative.id !== s.id) {
+      changed = true;
+      continue;
+    }
+    if (!seenAuthoritative.has(key)) {
+      seenAuthoritative.add(key);
+      finalSources.push(s);
+    }
+  }
+
+  return {
+    sources: changed ? finalSources : sources,
+    photos: photosChanged ? nextPhotos : photos,
+    changed,
+  };
+}

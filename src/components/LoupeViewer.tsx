@@ -1183,7 +1183,7 @@ export const LoupeViewer: React.FC<LoupeViewerProps> = React.memo(
 
     const imageClassName = isExplicitZoomSized
       ? 'max-w-none max-h-none shrink-0 pointer-events-none select-none'
-      : 'max-w-full max-h-full w-auto h-auto object-contain pointer-events-none select-none rounded-xs';
+      : 'w-full h-full object-contain pointer-events-none select-none rounded-xs';
 
     const fitBadgeLabel = isDecodingTrueFullRes
       ? 'Decoding 100% RAW…'

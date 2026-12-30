@@ -23,6 +23,7 @@ import {
   canMoveFolderIntoTarget,
   computeFolderRangeSelection,
   getFolderShortSubtitle,
+  normalizeSourceHierarchyFromPaths,
   orderSourcesHierarchically,
   resolveSourceDiskPath,
 } from '../utils/projectSources';
@@ -350,10 +351,17 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
     };
   }, [addMenuOpen]);
 
-  const ordered = useMemo(() => orderSourcesHierarchically(sources), [sources]);
-  const treeRoots = useMemo(() => buildSourceTree(sources), [sources]);
+  const normalizedHierarchy = useMemo(
+    () => normalizeSourceHierarchyFromPaths(sources, photos),
+    [sources, photos]
+  );
+  const treeSources = normalizedHierarchy.sources;
+  const treePhotos = normalizedHierarchy.photos;
+
+  const ordered = useMemo(() => orderSourcesHierarchically(treeSources), [treeSources]);
+  const treeRoots = useMemo(() => buildSourceTree(treeSources), [treeSources]);
   // Single O(N) memoized pass for direct/total folder counts AND naturally sorted direct photo buckets
-  const folderIndex = useMemo(() => buildFolderPhotoIndex(sources, photos), [sources, photos]);
+  const folderIndex = useMemo(() => buildFolderPhotoIndex(treeSources, treePhotos), [treeSources, treePhotos]);
   const counts = folderIndex;
   const directPhotosBySourceId = folderIndex.directBySourceId;
 
@@ -395,7 +403,7 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
 
   // Visible ordered IDs for Shift+Click range selection
   const visibleOrderedIds = useMemo(() => {
-    const byId = new Map(sources.map((s) => [s.id, s]));
+    const byId = new Map(treeSources.map((s) => [s.id, s]));
     const isHidden = (src: ProjectSource): boolean => {
       if (searchVisibility && !searchVisibility.visibleFolderIds.has(src.id)) return true;
       let parentId = src.parentSourceId;
@@ -408,7 +416,7 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
       return false;
     };
     return ordered.filter((node) => !isHidden(node.source)).map((n) => n.source.id);
-  }, [ordered, sources, collapsedIds, searchVisibility]);
+  }, [ordered, treeSources, collapsedIds, searchVisibility]);
 
   const toggleNodeCollapsed = (id: string) => {
     setCollapsedIds((prev) => {

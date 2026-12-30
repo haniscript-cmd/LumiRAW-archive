@@ -7,7 +7,6 @@ import {
 import { decodeFullRawSensorToBlob } from './rawConverter';
 import { buildLumiMediaUrl, getLumiNative } from './nativeBridge';
 import { logDebug, logError, logInfo, logWarn } from './debugLogger';
-import { bakeUprightImageBlob, PREVIEW_JPEG_QUALITY } from './imageBaking';
 
 export type FullResPreviewSource =
   | 'embedded-full'
@@ -423,6 +422,9 @@ export async function resolveTrueFullResPreview(
   const pending = pendingResolutions.get(key) || pendingByPhotoId.get(photo.id);
   if (pending) return raceWithAbort(pending, signal);
 
+  // IMPORTANT: Do NOT bind an individual caller's AbortSignal into the shared `job` promise!
+  // Otherwise, rapidly skipping a portrait photo aborts the shared promise and leaves later
+  // requests for the same photo poisoned/stuck. Each caller awaits `raceWithAbort(job, signal)`.
   let job!: Promise<FullResPreviewEntry | null>;
   job = (async (): Promise<FullResPreviewEntry | null> => {
     const startedAt = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -472,18 +474,16 @@ export async function resolveTrueFullResPreview(
       const rawDiskPath = photo.nefPath || photo.filePath || '';
 
       // 2b) Electron Fast Path: call raw:getFullResPreview IPC directly so we extract ONLY
-      //     the single largest displayable embedded JPEG in main process (never transferring
-      //     40-60 MB RAW files across IPC into Renderer RAM!).
+      //     the single largest displayable embedded JPEG in main process (with EXIF orientation
+      //     header patched losslessly in <0.5ms — zero 24MP canvas stall!).
       const native = getLumiNative();
       if (native?.raw?.getFullResPreview && rawDiskPath) {
         try {
           const ipcRes = await withTimeout(
             native.raw.getFullResPreview(rawDiskPath),
             PREVIEW_RESOLVE_TIMEOUT_MS,
-            `raw:getFullResPreview(${photo.displayFilename})`,
-            signal
+            `raw:getFullResPreview(${photo.displayFilename})`
           );
-          if (signal?.aborted) return null;
           if (ipcRes && ipcRes.ok && ipcRes.jpegBytes && ipcRes.jpegBytes.byteLength > 0) {
             const bytes =
               ipcRes.jpegBytes instanceof Uint8Array
@@ -512,29 +512,15 @@ export async function resolveTrueFullResPreview(
               return entry;
             }
 
-            let previewBlob: Blob;
-            let finalW = embDims?.width || 0;
-            let finalH = embDims?.height || 0;
+            const copy = new Uint8Array(bytes.byteLength);
+            copy.set(bytes);
+            const previewBlob = new Blob([copy], { type: ipcRes.mimeType || 'image/jpeg' });
             const rawDeg = (((ipcRes.orientationDegrees || 0) % 360) + 360) % 360;
-            const needsUprightBake = rawDeg !== 0 && !ipcRes.embeddedHasExifOrientation;
-            if (needsUprightBake) {
-              const baked = await bakeUprightImageBlob(bytes, {
-                orientationDegrees: rawDeg,
-                embeddedHasExifOrientation: Boolean(ipcRes.embeddedHasExifOrientation),
-                maxLongEdge: 0,
-                quality: PREVIEW_JPEG_QUALITY,
-              });
-              if (signal?.aborted) return null;
-              previewBlob = baked.blob;
-              if (baked.width > 0 && baked.height > 0) {
-                finalW = baked.width;
-                finalH = baked.height;
-              }
-            } else {
-              const copy = new Uint8Array(bytes.byteLength);
-              copy.set(bytes);
-              previewBlob = new Blob([copy], { type: ipcRes.mimeType || 'image/jpeg' });
-            }
+            const rawW = embDims?.width || 0;
+            const rawH = embDims?.height || 0;
+            const needsSwap = (rawDeg === 90 || rawDeg === 270) && rawW > rawH && rawH > 0;
+            const finalW = needsSwap ? rawH : rawW;
+            const finalH = needsSwap ? rawW : rawH;
             const objectUrl = URL.createObjectURL(previewBlob);
             const entry: FullResPreviewEntry = {
               photoId: photo.id,
@@ -586,23 +572,20 @@ export async function resolveTrueFullResPreview(
         }
       }
 
-      if (signal?.aborted) return null;
       if (rawFile && rawFile.size > 0) {
         const buffer = await withTimeout(
           rawFile.arrayBuffer(),
           PREVIEW_RESOLVE_TIMEOUT_MS,
-          `rawFile.arrayBuffer(${photo.displayFilename})`,
-          signal
+          `rawFile.arrayBuffer(${photo.displayFilename})`
         );
         rawBytes = new Uint8Array(buffer);
       } else {
         const rawDiskPath = photo.nefPath || photo.filePath;
         if (rawDiskPath) {
-          rawBytes = await readDiskBytesViaElectron(rawDiskPath, signal);
+          rawBytes = await readDiskBytesViaElectron(rawDiskPath);
         }
       }
 
-      if (signal?.aborted) return null;
       if (rawBytes && rawBytes.byteLength > 0) {
         const sensorDims = readRawSensorDimensions(rawBytes);
         const extracted = extractLargestJpegFromBuffer(rawBytes);
@@ -623,10 +606,6 @@ export async function resolveTrueFullResPreview(
           copy.set(extracted.jpegBytes);
           const blob = new Blob([copy], { type: 'image/jpeg' });
           const bitmap = await createBitmapFromBlobSafe(blob);
-          if (signal?.aborted) {
-            bitmap?.close();
-            return null;
-          }
           const objectUrl = URL.createObjectURL(blob);
           const entry: FullResPreviewEntry = {
             photoId: photo.id,
@@ -684,22 +663,15 @@ export async function resolveTrueFullResPreview(
           return entry;
         }
 
-        if (signal?.aborted) return null;
         // Fallback: full-resolution LibRaw WASM decode with strict timeout
         try {
           logDebug('raw', `Attempting libraw-wasm full decode for ${photo.displayFilename}`);
           const decoded = await withTimeout(
-            decodeFullRawSensorToBlob(rawBytes, 3, 0.98, signal),
+            decodeFullRawSensorToBlob(rawBytes, 3, 0.98),
             LIBRAW_DECODE_TIMEOUT_MS,
-            `libraw-wasm(${photo.displayFilename})`,
-            signal
+            `libraw-wasm(${photo.displayFilename})`
           );
-          if (signal?.aborted) return null;
           const bitmap = await createBitmapFromBlobSafe(decoded.blob);
-          if (signal?.aborted) {
-            bitmap?.close();
-            return null;
-          }
           const objectUrl = URL.createObjectURL(decoded.blob);
           const entry: FullResPreviewEntry = {
             photoId: photo.id,
@@ -714,7 +686,6 @@ export async function resolveTrueFullResPreview(
           finishLog('libraw-wasm', entry.width, entry.height);
           return entry;
         } catch (wasmErr) {
-          if (signal?.aborted) return null;
           logWarn('raw', `libraw-wasm failed for ${photo.displayFilename}`, wasmErr);
           // Return largest embedded JPEG even if smaller than sensor
           if (extracted) {
@@ -722,10 +693,6 @@ export async function resolveTrueFullResPreview(
             copy.set(extracted.jpegBytes);
             const blob = new Blob([copy], { type: 'image/jpeg' });
             const bitmap = await createBitmapFromBlobSafe(blob);
-            if (signal?.aborted) {
-              bitmap?.close();
-              return null;
-            }
             const objectUrl = URL.createObjectURL(blob);
             const entry: FullResPreviewEntry = {
               photoId: photo.id,
@@ -743,7 +710,6 @@ export async function resolveTrueFullResPreview(
         }
       }
 
-      if (signal?.aborted) return null;
       // 4) Fallbacks when RAW bytes weren't available
       if (pairedMediaUrl) {
         const entry: FullResPreviewEntry = {
@@ -763,10 +729,6 @@ export async function resolveTrueFullResPreview(
       const fallbackBlob = pairedJpegBlob || photo.fullBlob;
       if (fallbackBlob && fallbackBlob.size > 0) {
         const bitmap = await createBitmapFromBlobSafe(fallbackBlob);
-        if (signal?.aborted) {
-          bitmap?.close();
-          return null;
-        }
         const objectUrl = URL.createObjectURL(fallbackBlob);
         const entry: FullResPreviewEntry = {
           photoId: photo.id,
@@ -802,7 +764,7 @@ export async function resolveTrueFullResPreview(
 
   pendingResolutions.set(key, job);
   pendingByPhotoId.set(photo.id, job);
-  return job;
+  return raceWithAbort(job, signal);
 }
 
 /**

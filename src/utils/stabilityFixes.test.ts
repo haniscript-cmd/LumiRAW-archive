@@ -138,11 +138,12 @@ test('rawThumbExtractor extracts embedded JPEG, dims, and orientation from synth
 
     const res = await extractRawThumbnailFromDisk(filePath, { skipSemaphore: true });
     assert.equal(res.ok, true);
-    assert.equal(res.width, 1600);
-    assert.equal(res.height, 1067);
+    assert.equal(res.width, 1067);
+    assert.equal(res.height, 1600);
     assert.equal(res.orientation, 6);
     assert.equal(res.orientationDegrees, 90);
-    assert.equal(res.jpegBuffer.byteLength, jpeg.byteLength);
+    assert.equal(res.embeddedHasExifOrientation, true);
+    assert.equal(res.jpegBuffer.byteLength, jpeg.byteLength + 36);
     assert.equal(res.source, 'ifd-offset');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
