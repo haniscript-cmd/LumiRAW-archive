@@ -594,6 +594,8 @@ export interface StudioSettings {
   showHoverMetadataInJustified: boolean;
   /** Prompt to discover and import subfolders when selecting a folder */
   promptSubfolderDiscovery: boolean;
+  /** Open the New Project details dialog when creating a new project (default false = create & open tab immediately) */
+  promptNewProjectModal?: boolean;
   /** Default directory for auto-saving new .lumiraw project files (Electron) */
   defaultProjectsDir?: string;
   /** Optional custom typography configuration (Beta) */

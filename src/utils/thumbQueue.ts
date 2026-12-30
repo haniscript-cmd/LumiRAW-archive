@@ -236,7 +236,9 @@ export function createPrioritizedQueue<T = unknown>(
         sortPending();
         pump();
       });
-      inFlightPromises.set(task.id, promise);
+      if (inFlightProjectById.has(task.id)) {
+        inFlightPromises.set(task.id, promise);
+      }
       return promise;
     },
 

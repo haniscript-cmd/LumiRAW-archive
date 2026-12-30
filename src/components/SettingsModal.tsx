@@ -1003,6 +1003,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     onChange={(v) => onUpdateSettings({ promptSubfolderDiscovery: v })}
                   />
                   <ToggleRow
+                    label="Open details dialog on new project"
+                    description="Show the project name & folder dialog when clicking New Project. When off, creates and switches straight to the new tab (edit anytime from the tab)."
+                    checked={Boolean(settings.promptNewProjectModal)}
+                    onChange={(v) => onUpdateSettings({ promptNewProjectModal: v })}
+                  />
+                  <ToggleRow
                     label="Confirm before bulk delete"
                     description="Show a safety confirmation before permanently deleting multiple selected or rejected photos from catalog."
                     checked={settings.confirmBeforeBulkDelete}

@@ -85,12 +85,20 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
     vh: number;
   }>({ grid: null, loupe: null, vw: 1440, vh: 900 });
 
-  // Dual-zone drag state: reorder (number badge / Alt+Drag) vs paint-select (plain row sweep)
+  // Dual-zone drag state: reorder (left number badge handle) vs paint-select (plain row sweep)
   const [reorderDragState, setReorderDragState] = useState<{
     fromIndex: number;
     overIndex: number;
+    deltaY: number;
+    rowPitch: number;
   } | null>(null);
-  const reorderDragRef = useRef<{ fromIndex: number; overIndex: number } | null>(null);
+  const reorderDragRef = useRef<{
+    fromIndex: number;
+    overIndex: number;
+    startY: number;
+    rowPitch: number;
+    didMove: boolean;
+  } | null>(null);
   const paintStateRef = useRef<{
     startCatId: string;
     targetAdd: boolean;
@@ -126,6 +134,9 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
   const latestFrozenRef = useRef(frozen);
   latestFrozenRef.current = frozen;
 
+  const latestFilteredLenRef = useRef(filteredCategories.length);
+  latestFilteredLenRef.current = filteredCategories.length;
+
   useEffect(() => {
     if (!visible) return;
     const isCatFullyAssigned = (catId: string): boolean => {
@@ -139,26 +150,30 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
     };
 
     const handlePointerMove = (e: PointerEvent) => {
-      const hitEl = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
-      const rowBtn = hitEl?.closest('[data-hud-tag-row="true"]') as HTMLElement | null;
-
-      if (reorderDragRef.current) {
-        if (rowBtn) {
-          const idxAttr = rowBtn.getAttribute('data-hud-tag-index');
-          const overIdx = idxAttr !== null ? Number(idxAttr) : -1;
-          if (!Number.isNaN(overIdx) && overIdx >= 0 && overIdx !== reorderDragRef.current.overIndex) {
-            reorderDragRef.current = {
-              fromIndex: reorderDragRef.current.fromIndex,
-              overIndex: overIdx,
-            };
-            setReorderDragState({ ...reorderDragRef.current });
-          }
+      const drag = reorderDragRef.current;
+      if (drag) {
+        const deltaY = e.clientY - drag.startY;
+        if (Math.abs(deltaY) > 2) {
+          drag.didMove = true;
         }
+        const total = Math.max(1, latestFilteredLenRef.current);
+        const shift = Math.round(deltaY / Math.max(24, drag.rowPitch));
+        const overIdx = Math.max(0, Math.min(total - 1, drag.fromIndex + shift));
+        drag.overIndex = overIdx;
+        setReorderDragState({
+          fromIndex: drag.fromIndex,
+          overIndex: overIdx,
+          deltaY,
+          rowPitch: drag.rowPitch,
+        });
         return;
       }
 
       const paint = paintStateRef.current;
-      if (!paint || !rowBtn) return;
+      if (!paint) return;
+      const hitEl = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
+      const rowBtn = hitEl?.closest('[data-hud-tag-row="true"]') as HTMLElement | null;
+      if (!rowBtn) return;
       const catId = rowBtn.getAttribute('data-hud-tag-cat-id');
       if (!catId) return;
 
@@ -183,12 +198,13 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
     };
 
     const handlePointerUp = () => {
+      let didSuppress = false;
       if (reorderDragRef.current) {
-        const { fromIndex, overIndex } = reorderDragRef.current;
+        const { fromIndex, overIndex, didMove } = reorderDragRef.current;
         reorderDragRef.current = null;
         setReorderDragState(null);
-        suppressNextClickRef.current = true;
-        if (fromIndex !== overIndex && latestReorderRef.current) {
+        didSuppress = true;
+        if (didMove && fromIndex !== overIndex && latestReorderRef.current) {
           latestReorderRef.current(fromIndex, overIndex);
         }
       }
@@ -196,11 +212,14 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
         const wasActive = paintStateRef.current.active;
         paintStateRef.current = null;
         if (wasActive) {
-          suppressNextClickRef.current = true;
-          window.setTimeout(() => {
-            suppressNextClickRef.current = false;
-          }, 0);
+          didSuppress = true;
         }
+      }
+      if (didSuppress) {
+        suppressNextClickRef.current = true;
+        window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 0);
       }
     };
 
@@ -672,46 +691,71 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
                     targetPhotos.some((p) => getEffectiveCategoryIds(p).includes(cat.id));
 
                   const canReorder = !isSearching && Boolean(onReorderCategories);
+                  const isDraggingAny = reorderDragState !== null;
                   const isBeingDragged = reorderDragState?.fromIndex === idx;
-                  const showDropBefore =
-                    reorderDragState !== null &&
-                    reorderDragState.overIndex === idx &&
-                    reorderDragState.fromIndex > idx;
-                  const showDropAfter =
-                    reorderDragState !== null &&
-                    reorderDragState.overIndex === idx &&
-                    reorderDragState.fromIndex < idx;
+
+                  // Smooth live GPU translateY shifting for sibling rows during reorder drag
+                  let dragTransform = '';
+                  if (reorderDragState) {
+                    const { fromIndex, overIndex, deltaY, rowPitch } = reorderDragState;
+                    if (isBeingDragged) {
+                      dragTransform = `translate3d(0, ${Math.round(deltaY)}px, 0) scale(1.02)`;
+                    } else if (fromIndex < overIndex && idx > fromIndex && idx <= overIndex) {
+                      dragTransform = `translate3d(0, ${-rowPitch}px, 0)`;
+                    } else if (fromIndex > overIndex && idx >= overIndex && idx < fromIndex) {
+                      dragTransform = `translate3d(0, ${rowPitch}px, 0)`;
+                    }
+                  }
 
                   const rowStyle: React.CSSProperties = allHave
                     ? {
                         backgroundColor: 'color-mix(in srgb, var(--st-accent) 13%, var(--st-bg-elevated))',
                         borderColor: 'var(--st-accent)',
                         color: 'var(--st-text-primary)',
-                        opacity: isBeingDragged ? 0.45 : 1,
+                        transform: dragTransform || undefined,
+                        transition: isBeingDragged
+                          ? 'none'
+                          : isDraggingAny
+                            ? 'transform 170ms cubic-bezier(0.22, 1, 0.36, 1)'
+                            : undefined,
+                        zIndex: isBeingDragged ? 20 : undefined,
+                        boxShadow: isBeingDragged ? '0 10px 24px rgba(0,0,0,0.45)' : undefined,
                       }
                     : someHave
                       ? {
                           backgroundColor: 'color-mix(in srgb, var(--st-accent) 6%, var(--st-bg-elevated))',
                           borderColor: 'color-mix(in srgb, var(--st-accent) 55%, transparent)',
                           color: 'var(--st-text-primary)',
-                          opacity: isBeingDragged ? 0.45 : 1,
+                          transform: dragTransform || undefined,
+                          transition: isBeingDragged
+                            ? 'none'
+                            : isDraggingAny
+                              ? 'transform 170ms cubic-bezier(0.22, 1, 0.36, 1)'
+                              : undefined,
+                          zIndex: isBeingDragged ? 20 : undefined,
+                          boxShadow: isBeingDragged ? '0 10px 24px rgba(0,0,0,0.45)' : undefined,
                         }
                       : {
-                          backgroundColor: 'color-mix(in srgb, var(--st-bg-elevated) 62%, transparent)',
-                          borderColor: 'var(--st-border)',
-                          color: 'var(--st-text-secondary)',
-                          opacity: isBeingDragged ? 0.45 : 1,
+                          backgroundColor: isBeingDragged
+                            ? 'var(--st-bg-elevated)'
+                            : 'color-mix(in srgb, var(--st-bg-elevated) 62%, transparent)',
+                          borderColor: isBeingDragged ? 'var(--st-accent)' : 'var(--st-border)',
+                          color: isBeingDragged ? 'var(--st-text-primary)' : 'var(--st-text-secondary)',
+                          transform: dragTransform || undefined,
+                          transition: isBeingDragged
+                            ? 'none'
+                            : isDraggingAny
+                              ? 'transform 170ms cubic-bezier(0.22, 1, 0.36, 1)'
+                              : undefined,
+                          zIndex: isBeingDragged ? 20 : undefined,
+                          boxShadow: isBeingDragged ? '0 10px 24px rgba(0,0,0,0.45)' : undefined,
                         };
 
                   return (
-                    <div key={cat.id} className="relative">
-                      {showDropBefore && (
-                        <div
-                          aria-hidden="true"
-                          className="absolute -top-0.5 left-1 right-1 h-0.5 rounded-full pointer-events-none z-10"
-                          style={{ backgroundColor: 'var(--st-accent)' }}
-                        />
-                      )}
+                    <div
+                      key={cat.id}
+                      className={`relative ${isBeingDragged ? 'z-20' : ''}`}
+                    >
                       <button
                         type="button"
                         data-hud-tag-row="true"
@@ -724,11 +768,26 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
                           if (e.button !== 0) return;
                           const targetEl = e.target as HTMLElement | null;
                           const hitHandle = Boolean(targetEl?.closest('[data-hud-reorder-handle="true"]'));
-                          if (canReorder && (hitHandle || e.altKey)) {
+                          // Reorder ONLY when grabbing the left number badge handle — never on e.altKey
+                          // because holding Alt IS how Rapid Tag is opened!
+                          if (canReorder && hitHandle) {
                             e.preventDefault();
                             e.stopPropagation();
-                            reorderDragRef.current = { fromIndex: idx, overIndex: idx };
-                            setReorderDragState({ fromIndex: idx, overIndex: idx });
+                            const rowRect = e.currentTarget.getBoundingClientRect();
+                            const rowPitch = Math.max(32, Math.round(rowRect.height + 4));
+                            reorderDragRef.current = {
+                              fromIndex: idx,
+                              overIndex: idx,
+                              startY: e.clientY,
+                              rowPitch,
+                              didMove: false,
+                            };
+                            setReorderDragState({
+                              fromIndex: idx,
+                              overIndex: idx,
+                              deltaY: 0,
+                              rowPitch,
+                            });
                             return;
                           }
                           suppressNextClickRef.current = false;
@@ -747,18 +806,20 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
                           onToggleCategory(cat.id);
                         }}
                         style={rowStyle}
-                        className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-left transition-colors cursor-pointer hover:border-[var(--st-border-strong)] select-none"
+                        className="w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border text-left cursor-pointer hover:border-[var(--st-border-strong)] select-none will-change-transform motion-reduce:transition-none"
                       >
                         <div className="flex items-center gap-2 min-w-0 flex-1">
                           <span
                             data-hud-reorder-handle="true"
                             title={
                               canReorder
-                                ? 'Drag number badge (or Alt+Drag row) to reorder'
+                                ? 'Drag number badge to reorder'
                                 : undefined
                             }
-                            className={`w-5 h-5 rounded bg-[var(--st-bg-input,#0F1012)] border font-mono text-[10px] font-semibold flex items-center justify-center shrink-0 tabular-nums ${
-                              canReorder ? 'cursor-grab active:cursor-grabbing' : ''
+                            className={`w-5 h-5 rounded bg-[var(--st-bg-input,#0F1012)] border font-mono text-[10px] font-semibold flex items-center justify-center shrink-0 tabular-nums transition-colors ${
+                              canReorder
+                                ? 'cursor-grab active:cursor-grabbing hover:border-[var(--st-accent)] hover:text-[var(--st-accent)]'
+                                : ''
                             }`}
                             style={{
                               borderColor: allHave ? 'var(--st-accent)' : 'var(--st-border)',
@@ -796,13 +857,6 @@ const HoldToTagHudImpl: React.FC<HoldToTagHudProps> = ({
                           />
                         ) : null}
                       </button>
-                      {showDropAfter && (
-                        <div
-                          aria-hidden="true"
-                          className="absolute -bottom-0.5 left-1 right-1 h-0.5 rounded-full pointer-events-none z-10"
-                          style={{ backgroundColor: 'var(--st-accent)' }}
-                        />
-                      )}
                     </div>
                   );
                 })}

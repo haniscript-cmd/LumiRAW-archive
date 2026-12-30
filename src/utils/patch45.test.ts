@@ -10,6 +10,8 @@ import { computeIncrementalResyncDiff } from './projectSources';
 import { transferFolderIntoTargetProject } from './gridSelectionAndDrag';
 import { computeFaceBoundingBoxCrop } from './faceAvatar';
 import { clampWorkerPoolSize } from './nefExtractor';
+import { DEFAULT_STUDIO_SETTINGS } from './settingsStore';
+import { createPrioritizedQueue } from './thumbQueue';
 
 function makePhoto(overrides: Partial<PhotoAsset> & { id: string; displayFilename: string }): PhotoAsset {
   return {
@@ -267,3 +269,41 @@ test('transferFolderIntoTargetProject merges tags/categories by name and fileFin
   assert.ok(mergedPhoto.categoryIds.includes(vipCat!.id));
   assert.equal(mergedPhoto.rating, 4);
 });
+
+test('DEFAULT_STUDIO_SETTINGS.promptNewProjectModal defaults to false for instant tab creation', () => {
+  assert.equal(DEFAULT_STUDIO_SETTINGS.promptNewProjectModal, false);
+});
+
+test('thumbQueue cancelProject allows immediate re-enqueue of same photo ID without zombie promise', async () => {
+  const queue = createPrioritizedQueue<string>(2, { perTaskTimeoutMs: 2000 });
+  let firstRunCancelled = false;
+  const firstPromise = queue.enqueue({
+    id: 'photo_1',
+    projectId: 'proj_a',
+    run: (signal) =>
+      new Promise<string>((resolve, reject) => {
+        signal.addEventListener('abort', () => {
+          firstRunCancelled = true;
+          reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        });
+        setTimeout(() => resolve('stale'), 500);
+      }),
+  });
+  const firstOutcome = firstPromise.catch((err: unknown) => err);
+
+  // Give microtask a tick so task starts
+  await new Promise((r) => setTimeout(r, 15));
+  queue.cancelProject('proj_a');
+
+  const secondResult = await queue.enqueue({
+    id: 'photo_1',
+    projectId: 'proj_a',
+    run: async () => 'fresh',
+  });
+
+  const firstErr = await firstOutcome;
+  assert.equal(firstRunCancelled, true);
+  assert.ok(firstErr instanceof Error && firstErr.name === 'AbortError');
+  assert.equal(secondResult, 'fresh');
+});
+

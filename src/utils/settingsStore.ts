@@ -24,6 +24,7 @@ export const DEFAULT_STUDIO_SETTINGS: StudioSettings = {
   copyIncludesFilenamesText: false,
   showHoverMetadataInJustified: true,
   promptSubfolderDiscovery: true,
+  promptNewProjectModal: false,
   defaultProjectsDir: '',
   fonts: { ...DEFAULT_FONT_SETTINGS },
   externalEditors: {

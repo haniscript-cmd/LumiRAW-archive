@@ -1712,10 +1712,6 @@ export default function App() {
     [activeProjectId, syncedProjects, notifyStatus, cancelActiveExtraction, flushSessionNow]
   );
 
-  const handleOpenNewProjectModal = useCallback(() => {
-    setProjectModalState({ open: true, mode: 'new', projectId: null });
-  }, []);
-
   const handleOpenEditProjectModal = useCallback((projId: string) => {
     setProjectModalState({ open: true, mode: 'edit', projectId: projId });
   }, []);
@@ -1832,6 +1828,14 @@ export default function App() {
       flushSessionNow,
     ]
   );
+
+  const handleOpenNewProjectModal = useCallback(() => {
+    if (studioSettings.promptNewProjectModal) {
+      setProjectModalState({ open: true, mode: 'new', projectId: null });
+    } else {
+      handleCreateNewProject();
+    }
+  }, [studioSettings.promptNewProjectModal, handleCreateNewProject]);
 
   const handleSaveProjectToDisk = useCallback(
     async (projId: string, options?: { promptForPath?: boolean }): Promise<boolean> => {
@@ -3756,7 +3760,7 @@ export default function App() {
       const runId = ++extractionRunSeqRef.current;
       const runAbortController = new AbortController();
       const runSignal = runAbortController.signal;
-      if (extractionRunRef.current && extractionRunRef.current.projectId !== runProjectId) {
+      if (extractionRunRef.current) {
         extractionRunRef.current.abortController.abort();
         rawThumbQueueRef.current.cancelProject(extractionRunRef.current.projectId);
       }
@@ -3771,6 +3775,7 @@ export default function App() {
         extractionRunRef.current?.runId !== runId;
 
       const total = assetsToExtract.length;
+      logInfo('preview', `Starting preview extraction batch (${total} photos)`);
       setImportProgress({
         processed: 0,
         total,
@@ -3976,7 +3981,7 @@ export default function App() {
                     maxLongEdge: THUMB_MAX_LONG_EDGE,
                     quality: THUMB_JPEG_QUALITY,
                   });
-                  if (signal.aborted) return;
+                  if (signal.aborted || isRunStale()) return;
                   const thumbBlob = baked.blob;
                   const thumbUrl = URL.createObjectURL(thumbBlob);
                   objectUrlsRef.current.push(thumbUrl);
@@ -4025,16 +4030,16 @@ export default function App() {
                   res.error
                 );
                 const ab = await native.fs.readFile(diskPath);
-                if (signal.aborted) return;
+                if (signal.aborted || isRunStale()) return;
                 const decoded = await decodeFullRawSensorToBlob(new Uint8Array(ab), 2, 0.9);
-                if (signal.aborted) return;
+                if (signal.aborted || isRunStale()) return;
                 const baked = await bakeUprightImageBlob(decoded.blob, {
                   orientationDegrees: res.orientationDegrees || 0,
                   embeddedHasExifOrientation: false,
                   maxLongEdge: THUMB_MAX_LONG_EDGE,
                   quality: THUMB_JPEG_QUALITY,
                 });
-                if (signal.aborted) return;
+                if (signal.aborted || isRunStale()) return;
                 sourceCounts['libraw-fallback'] = (sourceCounts['libraw-fallback'] || 0) + 1;
                 logInfo('raw', `[${extLabel}] ${asset.displayFilename} decoded via libraw-fallback (${decoded.width}×${decoded.height})`);
                 const thumbUrl = URL.createObjectURL(baked.blob);
@@ -4258,6 +4263,7 @@ export default function App() {
   const autoHealMissingThumbnails = useCallback(
     (targetPhotos: PhotoAsset[], forceRetry = false) => {
       if (targetPhotos.length === 0) return;
+      if (extractionRunRef.current?.projectId === activeProjectIdRef.current) return;
       const liveUrls = liveObjectUrlsSetRef.current;
       const instantBlobUrlUpdates = new Map<string, string>();
       const instantMediaUrlUpdates = new Map<string, string>();
@@ -4612,9 +4618,13 @@ export default function App() {
         }
         newSource.photoCount = merged.addedAssets.length;
         const nextDeduped = deduplicatePhotos(merged.nextPhotos).photos;
+        suppressAutoHealRef.current = true;
         photosRef.current = nextDeduped;
         setPhotos(nextDeduped);
         setProjectSources((prev) => [...prev, newSource]);
+        window.setTimeout(() => {
+          suppressAutoHealRef.current = false;
+        }, 400);
         if (!dirHandle && handle) {
           setDirHandle(handle);
         }
@@ -4661,11 +4671,16 @@ export default function App() {
           )
         );
 
+        suppressAutoHealRef.current = true;
+        photosRef.current = taggedAssets;
         setPhotos(taggedAssets);
         setFocusedPhotoId(taggedAssets[0]?.id || null);
         setSelectedPhotoIds(
           taggedAssets[0] ? new Set([taggedAssets[0].id]) : new Set()
         );
+        window.setTimeout(() => {
+          suppressAutoHealRef.current = false;
+        }, 400);
         assetsToExtract = taggedAssets;
       }
 
@@ -7929,6 +7944,13 @@ export default function App() {
 
   const handleReorderCategories = useCallback((fromIndex: number, toIndex: number) => {
     setCategories((prev) => reorderCategories(prev, fromIndex, toIndex));
+    if (holdCategoriesSnapshotRef.current) {
+      holdCategoriesSnapshotRef.current = reorderCategories(
+        holdCategoriesSnapshotRef.current,
+        fromIndex,
+        toIndex
+      );
+    }
   }, []);
 
   const handleSaveCategoryAvatar = useCallback(
