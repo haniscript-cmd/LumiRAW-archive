@@ -682,29 +682,122 @@ export function getPhotoDedupKey(photo: PhotoAsset): string {
 }
 
 /**
- * Sanitizes a catalog photo list by removing duplicate entries (matching normalized
- * absolute path or filename+size+lastModified) and rewriting any colliding IDs.
+/**
+ * Canonical normalized path helper used consistently for cross-source deduplication.
+ */
+export function normPath(p?: string): string {
+  return normalizeCanonicalDiskPath(p);
+}
+
+function scorePhotoRichness(p: PhotoAsset): number {
+  let score = 0;
+  score += (p.categoryIds?.length || 0) * 10;
+  score += (p.virtualFolderIds?.length || 0) * 5;
+  if (p.rating > 0) score += 4;
+  if (p.rejected) score += 3;
+  if ((p.rotation || 0) !== 0) score += 2;
+  if (p.thumbnailUrl) score += 1;
+  return score;
+}
+
+function mergeDuplicatePhotos(primary: PhotoAsset, secondary: PhotoAsset): PhotoAsset {
+  const mergedTags = Array.from(new Set([...(primary.categoryIds || []), ...(secondary.categoryIds || [])]));
+  const mergedVirtual = Array.from(
+    new Set([...(primary.virtualFolderIds || []), ...(secondary.virtualFolderIds || [])])
+  );
+  return {
+    ...primary,
+    categoryIds: mergedTags,
+    ...(mergedVirtual.length > 0 ? { virtualFolderIds: mergedVirtual } : {}),
+    rating: Math.max(primary.rating || 0, secondary.rating || 0),
+    rejected: Boolean(primary.rejected || secondary.rejected),
+    rotation: primary.rotation || secondary.rotation || 0,
+    filePath: primary.filePath || secondary.filePath,
+    nefPath: primary.nefPath || secondary.nefPath,
+    jpgPath: primary.jpgPath || secondary.jpgPath,
+    editedPath: primary.editedPath || secondary.editedPath,
+    thumbnailUrl: primary.thumbnailUrl || secondary.thumbnailUrl,
+    fullResUrl: primary.fullResUrl || secondary.fullResUrl,
+  };
+}
+
+/**
+ * Returns only top-level root folder sources whose canonical disk path is NOT already
+ * contained inside another root folder source (so a recursive Resync scans each tree once).
+ */
+export function getTopLevelResyncRoots(sources: ProjectSource[]): ProjectSource[] {
+  const folderRoots = sources.filter((s) => s.kind === 'folder' && !s.parentSourceId);
+  const withPaths = folderRoots.map((s) => ({
+    source: s,
+    norm: normPath(resolveSourceDiskPath(s, sources)),
+  }));
+  // Sort shortest path first so parent roots precede nested roots
+  withPaths.sort((a, b) => a.norm.length - b.norm.length);
+
+  const kept: Array<{ source: ProjectSource; norm: string }> = [];
+  for (const item of withPaths) {
+    if (!item.norm) {
+      kept.push(item);
+      continue;
+    }
+    const isInsideExisting = kept.some(
+      (parent) => parent.norm && item.norm !== parent.norm && item.norm.startsWith(`${parent.norm}/`)
+    );
+    if (!isInsideExisting) {
+      kept.push(item);
+    }
+  }
+  return kept.map((k) => k.source);
+}
+
+/**
+ * Sanitizes a catalog photo list by removing duplicate entries across ALL canonical disk
+ * path fields (`filePath`, `nefPath`, `jpgPath`) or file signatures, keeping the entry with
+ * the richest user metadata (tags, rating, rejected status) and merging missing metadata.
  */
 export function deduplicatePhotos(photos: PhotoAsset[]): {
   photos: PhotoAsset[];
   removedCount: number;
   repairedIds: number;
 } {
-  const seenKeys = new Set<string>();
+  const keyToIndex = new Map<string, number>();
   const seenIds = new Set<string>();
   const out: PhotoAsset[] = [];
   let removedCount = 0;
   let repairedIds = 0;
 
   for (const photo of photos) {
-    const key = getPhotoDedupKey(photo);
-    if (seenKeys.has(key)) {
+    const pathKeys = [
+      normPath(photo.filePath),
+      normPath(photo.nefPath),
+      normPath(photo.jpgPath),
+    ].filter(Boolean);
+    const dedupKey = getPhotoDedupKey(photo);
+    const allKeys = pathKeys.length > 0 ? [...pathKeys, dedupKey] : [dedupKey];
+
+    let existingIdx: number | undefined;
+    for (const k of allKeys) {
+      const idx = keyToIndex.get(k);
+      if (idx !== undefined) {
+        existingIdx = idx;
+        break;
+      }
+    }
+
+    if (existingIdx !== undefined) {
       removedCount++;
+      const current = out[existingIdx];
+      const keepNew = scorePhotoRichness(photo) > scorePhotoRichness(current);
+      const merged = keepNew
+        ? mergeDuplicatePhotos({ ...photo, id: current.id }, current)
+        : mergeDuplicatePhotos(current, photo);
+      out[existingIdx] = merged;
+      for (const k of allKeys) keyToIndex.set(k, existingIdx);
       continue;
     }
-    seenKeys.add(key);
 
     let finalId = photo.id;
+    let stored = photo;
     if (!finalId || seenIds.has(finalId)) {
       repairedIds++;
       const prefix = photo.sourceId ? `${photo.sourceId}::` : 'dedup_';
@@ -712,11 +805,12 @@ export function deduplicatePhotos(photos: PhotoAsset[]): {
       do {
         finalId = `${prefix}${photo.id || photo.basename}_${attempt++}_${Math.random().toString(36).slice(2, 6)}`;
       } while (seenIds.has(finalId));
-      out.push({ ...photo, id: finalId });
-    } else {
-      out.push(photo);
+      stored = { ...photo, id: finalId };
     }
+    const idx = out.length;
+    out.push(stored);
     seenIds.add(finalId);
+    for (const k of allKeys) keyToIndex.set(k, idx);
   }
 
   return { photos: out, removedCount, repairedIds };
@@ -1407,12 +1501,15 @@ export function reconcileResyncedSourcePhotos(
     updatedExisting.push(upd ? { ...p, ...upd } : p);
   }
 
+  const combined =
+    newlyAdded.length > 0 ? [...updatedExisting, ...newlyAdded] : updatedExisting;
+  const cleaned = deduplicatePhotos(combined);
+
   return {
-    nextPhotos:
-      newlyAdded.length > 0 ? [...updatedExisting, ...newlyAdded] : updatedExisting,
+    nextPhotos: cleaned.photos,
     newlyAdded,
     preservedCount,
     reboundPathCount,
-    prunedCount,
+    prunedCount: prunedCount + cleaned.removedCount,
   };
 }

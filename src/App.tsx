@@ -179,6 +179,7 @@ import {
   filterPhotosByEnabledSources,
   filterPhotosByFolderIds,
   findParentSourceForFolder,
+  getTopLevelResyncRoots,
   groupScannedEntriesBySubfolder,
   mergeIncomingSourcePhotos,
   moveVirtualFolderInTree,
@@ -1362,7 +1363,7 @@ export default function App() {
       chips.push({
         id: 'search',
         label: `"${searchQuery.trim()}"`,
-        onRemove: () => setSearchQuery(''),
+        onRemove: () => handleSearchQueryChange(''),
       });
     }
     return chips;
@@ -1393,6 +1394,8 @@ export default function App() {
   const lastSearchQueryRef = useRef(searchQuery);
   const gridScrollTopRef = useRef(0);
   const restoreGridScrollTopRef = useRef<number | null>(null);
+  const restoreScrollSeqRef = useRef(0);
+  const [restoreScrollRequest, setRestoreScrollRequest] = useState<{ seq: number; top: number } | null>(null);
   const lastExplicitLoupePhotoIdRef = useRef<string | null>(focusedPhotoId);
   const justRestoredFromSearchRef = useRef(false);
 
@@ -1400,11 +1403,11 @@ export default function App() {
     gridScrollTopRef.current = top;
   }, []);
 
-  // Save selection/focus/scroll when search starts; restore them cleanly when search clears
-  useEffect(() => {
+  // Synchronous search updater so clearing search restores scrollTop & selection in the EXACT same render cycle
+  const handleSearchQueryChange = useCallback((nextRaw: string) => {
     const prevQ = lastSearchQueryRef.current.trim();
-    const nextQ = searchQuery.trim();
-    lastSearchQueryRef.current = searchQuery;
+    const nextQ = nextRaw.trim();
+    lastSearchQueryRef.current = nextRaw;
 
     if (!prevQ && nextQ) {
       preSearchStateRef.current = {
@@ -1417,6 +1420,8 @@ export default function App() {
       preSearchStateRef.current = null;
       justRestoredFromSearchRef.current = true;
       restoreGridScrollTopRef.current = saved.scrollTop;
+      const nextSeq = ++restoreScrollSeqRef.current;
+      setRestoreScrollRequest({ seq: nextSeq, top: saved.scrollTop });
       if (saved.focusedPhotoId) {
         setFocusedPhotoId(saved.focusedPhotoId);
         lastExplicitLoupePhotoIdRef.current = saved.focusedPhotoId;
@@ -1425,7 +1430,13 @@ export default function App() {
         setSelectedPhotoIds(saved.selectedPhotoIds);
       }
     }
-  }, [searchQuery]);
+    setSearchQuery(nextRaw);
+  }, []);
+
+  const handleNavigateToFallbackFolder = useCallback((sourceId: string | null) => {
+    if (!sourceId) return;
+    setSelectedFolderIds([sourceId]);
+  }, []);
 
   useEffect(() => {
     const prevFiltered = prevFilteredPhotosRef.current;
@@ -3893,6 +3904,7 @@ export default function App() {
           label,
           { pruneMissingInSource: Boolean(options?.sourceDiskPath) }
         );
+        photosRef.current = res.nextPhotos;
         setPhotos(res.nextPhotos);
         setProjectSources((prev) =>
           prev.map((s) =>
@@ -3951,7 +3963,9 @@ export default function App() {
           return;
         }
         newSource.photoCount = merged.addedAssets.length;
-        setPhotos(merged.nextPhotos);
+        const nextDeduped = deduplicatePhotos(merged.nextPhotos).photos;
+        photosRef.current = nextDeduped;
+        setPhotos(nextDeduped);
         setProjectSources((prev) => [...prev, newSource]);
         if (!dirHandle && handle) {
           setDirHandle(handle);
@@ -4766,45 +4780,79 @@ export default function App() {
   );
 
   const handleResyncAllSources = useCallback(async () => {
+    const native = getLumiNative();
+    const topLevelRoots = getTopLevelResyncRoots(projectSources);
     const folderSources = projectSources.filter((s) => s.kind === 'folder');
+
     if (folderSources.length === 0) {
       notifyStatus('No folder sources to resync.');
       return;
     }
-    const native = getLumiNative();
-    const discoveredNew: Array<{
-      parentSource: ProjectSource;
-      relativePath: string;
-      name: string;
-      diskPath?: string;
-      nativeEntries?: Array<{ name: string; size: number; lastModified: number; diskPath: string }>;
-    }> = [];
 
-    for (const src of folderSources) {
-      await handleResyncProjectSource(src.id);
+    // First clean up any pre-existing canonical duplicates in the active catalog (keeping richest metadata)
+    const initialClean = deduplicatePhotos(photosRef.current);
+    if (initialClean.removedCount > 0) {
+      photosRef.current = initialClean.photos;
+      setPhotos(initialClean.photos);
+      logInfo('import', `Cleaned ${initialClean.removedCount} duplicate photo(s) before Resync`);
+    }
 
-      // Smart Resync: detect newly added subfolders under root Electron sources not previously rejected
-      if (!src.parentSourceId && src.diskPath && native?.fs?.scanDirectory) {
+    // Electron fast-path: SINGLE recursive pass per top-level root source only (never re-scan nested child sources!)
+    if (native?.fs?.scanDirectory && topLevelRoots.some((s) => Boolean(resolveSourceDiskPath(s, projectSources)))) {
+      const discoveredNew: Array<{
+        parentSource: ProjectSource;
+        relativePath: string;
+        name: string;
+        diskPath?: string;
+        nativeEntries?: Array<{ name: string; size: number; lastModified: number; diskPath: string }>;
+      }> = [];
+
+      for (const rootSrc of topLevelRoots) {
+        const rootDisk = resolveSourceDiskPath(rootSrc, projectSources);
+        if (!rootDisk) {
+          await handleResyncProjectSource(rootSrc.id);
+          continue;
+        }
         try {
-          const allEntries = await native.fs.scanDirectory(src.diskPath, true);
+          const allEntries = await native.fs.scanDirectory(rootDisk, true);
+          const rootEntries: RawFileEntry[] = [];
           const grouped = new Map<
             string,
             Array<{ name: string; size: number; lastModified: number; diskPath: string }>
           >();
+
           for (const entry of allEntries || []) {
-            const relNorm = (entry.relativePath || '').replace(/\\/g, '/');
-            const slashIdx = relNorm.lastIndexOf('/');
-            if (slashIdx <= 0) continue;
-            const folderRel = relNorm.slice(0, slashIdx);
-            const list = grouped.get(folderRel) || [];
-            list.push({
+            const rawEntry: RawFileEntry = {
               name: entry.name,
               size: entry.size,
               lastModified: entry.lastModified,
               diskPath: entry.path,
-            });
-            grouped.set(folderRel, list);
+            };
+            rootEntries.push(rawEntry);
+
+            const relNorm = (entry.relativePath || '').replace(/\\/g, '/');
+            const slashIdx = relNorm.lastIndexOf('/');
+            if (slashIdx > 0) {
+              const folderRel = relNorm.slice(0, slashIdx);
+              const list = grouped.get(folderRel) || [];
+              list.push({
+                name: entry.name,
+                size: entry.size,
+                lastModified: entry.lastModified,
+                diskPath: entry.path,
+              });
+              grouped.set(folderRel, list);
+            }
           }
+
+          // Reconcile the entire tree in ONE pass against canonical paths (updates existing subfolder photos in place without duplicating)
+          await ingestRawFileEntries(rootEntries, rootSrc.name, null, {
+            mode: 'resync',
+            sourceKind: 'folder',
+            resyncSourceId: rootSrc.id,
+            sourceDiskPath: rootDisk,
+          });
+
           const unseenRels = computeUnseenSubfolders(
             Array.from(grouped.keys()),
             projectSources,
@@ -4813,24 +4861,30 @@ export default function App() {
           for (const rel of unseenRels) {
             const folderNamePart = rel.split('/').pop() || rel;
             discoveredNew.push({
-              parentSource: src,
+              parentSource: rootSrc,
               relativePath: rel,
               name: folderNamePart,
-              diskPath: joinTargetFilePath(src.diskPath, rel),
+              diskPath: joinTargetFilePath(rootDisk, rel),
               nativeEntries: grouped.get(rel) || [],
             });
           }
         } catch {
-          // Ignore unreadable root folder during subfolder discovery
+          notifyStatus(`Could not reach "${rootSrc.name}" on disk.`);
         }
       }
+
+      if (discoveredNew.length > 0) {
+        setPendingNewSubfolders(discoveredNew);
+        notifyStatus(`Found ${discoveredNew.length} new subfolder(s).`);
+      }
+      return;
     }
 
-    if (discoveredNew.length > 0) {
-      setPendingNewSubfolders(discoveredNew);
-      notifyStatus(`Found ${discoveredNew.length} new subfolder(s).`);
+    // Browser DirectoryHandle fallback: resync top-level root sources cleanly
+    for (const src of topLevelRoots) {
+      await handleResyncProjectSource(src.id);
     }
-  }, [projectSources, rejectedSubfolders, handleResyncProjectSource, notifyStatus]);
+  }, [projectSources, rejectedSubfolders, handleResyncProjectSource, ingestRawFileEntries, notifyStatus]);
 
   const handleRelocateProjectSource = useCallback(
     async (sourceId: string) => {
@@ -7373,7 +7427,7 @@ export default function App() {
           <input
             type="text"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => handleSearchQueryChange(e.target.value)}
             placeholder="Filter in this project (or paste list: 0142, 0158...)..."
             aria-label="Filter photos in this project or paste a list of numbers"
             className={`w-full h-6.5 pl-6.5 ${
@@ -7385,7 +7439,7 @@ export default function App() {
               type="button"
               aria-label="Clear search"
               title="Clear search"
-              onClick={() => setSearchQuery('')}
+              onClick={() => handleSearchQueryChange('')}
               className="absolute right-1 top-1/2 -translate-y-1/2 p-0.5 rounded text-neutral-400 hover:text-white hover:bg-neutral-800 cursor-pointer"
             >
               <X className="w-3 h-3" />
@@ -8151,7 +8205,9 @@ export default function App() {
                 fallbackPhotos={crossFolderSearchFallback}
                 primaryEmptyNotice="No matches in current folder/filter"
                 restoreScrollTopRef={restoreGridScrollTopRef}
+                restoreScrollRequest={restoreScrollRequest}
                 onScrollTopChange={handleGridScrollTopChange}
+                onNavigateToFolder={handleNavigateToFallbackFolder}
               />
             </div>
           )}
@@ -8282,7 +8338,9 @@ export default function App() {
                   fallbackPhotos={crossFolderSearchFallback}
                   primaryEmptyNotice="No matches in current folder/filter"
                   restoreScrollTopRef={restoreGridScrollTopRef}
+                  restoreScrollRequest={restoreScrollRequest}
                   onScrollTopChange={handleGridScrollTopChange}
+                  onNavigateToFolder={handleNavigateToFallbackFolder}
                 />
               </div>
 

@@ -12,6 +12,7 @@ import {
   Columns2,
   Columns3,
   Cpu,
+  Folder,
   FolderCog,
   FolderPlus,
   Grid,
@@ -121,7 +122,9 @@ interface VirtualPhotoGridProps {
   fallbackLabel?: string;
   primaryEmptyNotice?: string;
   restoreScrollTopRef?: React.MutableRefObject<number | null>;
+  restoreScrollRequest?: { seq: number; top: number } | null;
   onScrollTopChange?: (top: number) => void;
+  onNavigateToFolder?: (sourceId: string | null, folderName: string) => void;
 }
 
 interface CommonCardProps {
@@ -1051,8 +1054,11 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
     fallbackLabel,
     primaryEmptyNotice,
     restoreScrollTopRef,
+    restoreScrollRequest,
     onScrollTopChange,
+    onNavigateToFolder,
   }) => {
+    const lastHandledRestoreSeqRef = useRef<number>(-1);
     const containerRef = useRef<HTMLDivElement | null>(null);
     const [containerEl, setContainerEl] = useState<HTMLDivElement | null>(null);
     const setContainerNode = useCallback((node: HTMLDivElement | null) => {
@@ -1695,7 +1701,7 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
       totalContentHeight,
     ]);
 
-    // Clamp scrollTop safely to maxScrollTop and apply pending restore after search clears
+    // Clamp scrollTop safely to maxScrollTop and apply pending restore synchronously BEFORE paint
     useLayoutEffect(() => {
       const el = containerRef.current;
       if (!el) return;
@@ -1705,6 +1711,21 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
       if (h > 0) setViewportHeight((prev) => (prev === h ? prev : h));
 
       const maxScroll = Math.max(0, totalContentHeight - el.clientHeight);
+      if (
+        restoreScrollRequest &&
+        restoreScrollRequest.seq !== lastHandledRestoreSeqRef.current &&
+        photos.length > 0
+      ) {
+        lastHandledRestoreSeqRef.current = restoreScrollRequest.seq;
+        if (restoreScrollTopRef) restoreScrollTopRef.current = null;
+        const clamped = Math.max(0, Math.min(maxScroll, restoreScrollRequest.top));
+        el.scrollTop = clamped;
+        scrollTopRef.current = clamped;
+        setScrollTopState(clamped);
+        captureAnchorFromScroll(clamped);
+        return;
+      }
+
       const pendingRestore = restoreScrollTopRef?.current;
       if (pendingRestore !== null && pendingRestore !== undefined && photos.length > 0) {
         restoreScrollTopRef!.current = null;
@@ -1724,7 +1745,14 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
         scrollTopRef.current = el.scrollTop;
         setScrollTopState(el.scrollTop);
       }
-    }, [totalContentHeight, photos.length, restoreScrollTopRef, scrollTopState, captureAnchorFromScroll]);
+    }, [
+      totalContentHeight,
+      photos.length,
+      restoreScrollTopRef,
+      restoreScrollRequest,
+      scrollTopState,
+      captureAnchorFromScroll,
+    ]);
 
     // Auto-scroll focused photo into view ONLY when focusedId itself actually changes
     const photoIndexMapRef = useRef(photoIndexMap);
@@ -1868,12 +1896,35 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
         : Math.max(0, totalGridRows * gridRowHeight + gridPadding * 2);
     const renderPrimaryHeight = hasFallback ? compactPrimaryHeight : totalContentHeight;
 
+    const fallbackGroups = useMemo(() => {
+      if (!fallbackPhotos || fallbackPhotos.length === 0) return [];
+      const groupMap = new Map<
+        string,
+        { key: string; sourceId: string | null; folderName: string; photos: PhotoAsset[] }
+      >();
+      for (const photo of fallbackPhotos) {
+        const sid = photo.sourceId || null;
+        const folderName =
+          (sid ? sourceNameMap.get(sid) : undefined) || photo.sourceLabel || 'Other folder';
+        const key = sid || `label:${folderName.toLowerCase()}`;
+        let group = groupMap.get(key);
+        if (!group) {
+          group = { key, sourceId: sid, folderName, photos: [] };
+          groupMap.set(key, group);
+        }
+        group.photos.push(photo);
+      }
+      return Array.from(groupMap.values()).sort((a, b) =>
+        a.folderName.localeCompare(b.folderName, undefined, { numeric: true, sensitivity: 'base' })
+      );
+    }, [fallbackPhotos, sourceNameMap]);
+
     const renderFallbackSection = () => {
-      if (!hasFallback || !fallbackPhotos) return null;
+      if (!hasFallback || !fallbackPhotos || fallbackGroups.length === 0) return null;
       return (
         <div
           data-testid="grid-cross-folder-fallback"
-          className="px-3.5 pb-8 pt-2 space-y-3 select-none"
+          className="px-3.5 pb-8 pt-2 space-y-4 select-none"
         >
           <div className="flex items-center gap-3 pt-2">
             <div className="h-px flex-1 bg-neutral-800/90" />
@@ -1882,89 +1933,102 @@ export const VirtualPhotoGrid: React.FC<VirtualPhotoGridProps> = React.memo(
             </span>
             <div className="h-px flex-1 bg-neutral-800/90" />
           </div>
-          <div
-            className="grid gap-2.5"
-            style={{
-              gridTemplateColumns: `repeat(${Math.max(2, Math.min(8, cols))}, minmax(0, 1fr))`,
-            }}
-          >
-            {fallbackPhotos.map((photo) => {
-              const isSel = selectedIds.has(photo.id);
-              const isFoc = focusedId === photo.id;
-              const folderBadge =
-                (photo.sourceId ? sourceNameMap.get(photo.sourceId) : undefined) ||
-                photo.sourceLabel ||
-                'Other folder';
-              return (
-                <div
-                  key={`fallback-${photo.id}`}
-                  data-testid={`fallback-photo-card-${photo.id}`}
-                  role="button"
-                  tabIndex={0}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSelectPhoto(photo.id, {
-                      ctrlKey: e.ctrlKey,
-                      metaKey: e.metaKey,
-                      shiftKey: e.shiftKey,
-                    });
-                  }}
-                  onDoubleClick={(e) => {
-                    e.stopPropagation();
-                    onDoubleClickPhoto(photo.id);
-                  }}
-                  onContextMenu={(e) => {
-                    if (!onPhotoContextMenu) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    onPhotoContextMenu(e, photo);
-                  }}
-                  className={`group rounded-lg overflow-hidden border bg-[#141518] cursor-pointer transition-colors ${
-                    isSel
-                      ? 'border-[var(--st-accent)] ring-1 ring-[var(--st-accent)]/50'
-                      : isFoc
-                      ? 'border-neutral-500'
-                      : 'border-neutral-800/90 hover:border-neutral-600'
-                  }`}
-                >
-                  <div className="aspect-[4/3] w-full bg-[#0B0C0E] relative overflow-hidden">
-                    {photo.thumbnailUrl ? (
-                      <img
-                        src={photo.thumbnailUrl}
-                        alt={photo.displayFilename}
-                        loading="lazy"
-                        decoding="async"
-                        style={
-                          photo.rotation
-                            ? { transform: `rotate(${photo.rotation}deg)` }
-                            : undefined
-                        }
-                        className="w-full h-full object-cover"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center text-[10px] font-mono text-neutral-500">
-                        {photo.format === 'JPG' ? 'IMG' : 'RAW'}
-                      </div>
-                    )}
-                    <span
-                      title={folderBadge}
-                      className="absolute top-1.5 left-1.5 max-w-[85%] truncate px-1.5 py-0.5 rounded bg-[#0F1012]/90 border border-neutral-700/80 text-[9.5px] font-medium text-neutral-200"
+
+          {fallbackGroups.map((group) => (
+            <div
+              key={group.key}
+              data-testid={`fallback-folder-group-${group.sourceId || group.folderName}`}
+              className="space-y-2"
+            >
+              <button
+                type="button"
+                data-testid={`fallback-folder-header-${group.sourceId || group.folderName}`}
+                onClick={() => onNavigateToFolder?.(group.sourceId, group.folderName)}
+                title={`Open folder "${group.folderName}"`}
+                className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-[#141518] border border-neutral-800/90 hover:border-[var(--st-accent)]/60 hover:bg-[#1B1D21] text-xs font-medium text-neutral-200 hover:text-white transition-colors cursor-pointer"
+              >
+                <Folder className="w-3.5 h-3.5 text-[var(--st-accent)] shrink-0" />
+                <span className="truncate max-w-[260px]">{group.folderName}</span>
+                <span className="font-mono text-[10.5px] text-neutral-400 tabular-nums">
+                  ({group.photos.length})
+                </span>
+              </button>
+
+              <div
+                className="grid gap-2.5"
+                style={{
+                  gridTemplateColumns: `repeat(${Math.max(2, Math.min(8, cols))}, minmax(0, 1fr))`,
+                }}
+              >
+                {group.photos.map((photo) => {
+                  const isSel = selectedIds.has(photo.id);
+                  const isFoc = focusedId === photo.id;
+                  return (
+                    <div
+                      key={`fallback-${photo.id}`}
+                      data-testid={`fallback-photo-card-${photo.id}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onSelectPhoto(photo.id, {
+                          ctrlKey: e.ctrlKey,
+                          metaKey: e.metaKey,
+                          shiftKey: e.shiftKey,
+                        });
+                      }}
+                      onDoubleClick={(e) => {
+                        e.stopPropagation();
+                        onDoubleClickPhoto(photo.id);
+                      }}
+                      onContextMenu={(e) => {
+                        if (!onPhotoContextMenu) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        onPhotoContextMenu(e, photo);
+                      }}
+                      className={`group rounded-lg overflow-hidden border bg-[#141518] cursor-pointer transition-colors ${
+                        isSel
+                          ? 'border-[var(--st-accent)] ring-1 ring-[var(--st-accent)]/50'
+                          : isFoc
+                          ? 'border-neutral-500'
+                          : 'border-neutral-800/90 hover:border-neutral-600'
+                      }`}
                     >
-                      {folderBadge}
-                    </span>
-                  </div>
-                  <div className="px-2 py-1.5 flex items-center justify-between gap-1.5">
-                    <span className="truncate font-mono text-[10.5px] text-neutral-200">
-                      {photo.displayFilename}
-                    </span>
-                    <span className="font-mono text-[9px] text-neutral-500 shrink-0">
-                      {photo.format === 'RAW+JPG' ? 'R+J' : photo.format === 'JPG' ? 'JPG' : 'RAW'}
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+                      <div className="aspect-[4/3] w-full bg-[#0B0C0E] relative overflow-hidden">
+                        {photo.thumbnailUrl ? (
+                          <img
+                            src={photo.thumbnailUrl}
+                            alt={photo.displayFilename}
+                            loading="lazy"
+                            decoding="async"
+                            style={
+                              photo.rotation
+                                ? { transform: `rotate(${photo.rotation}deg)` }
+                                : undefined
+                            }
+                            className="w-full h-full object-cover"
+                          />
+                        ) : (
+                          <div className="w-full h-full flex items-center justify-center text-[10px] font-mono text-neutral-500">
+                            {photo.format === 'JPG' ? 'IMG' : 'RAW'}
+                          </div>
+                        )}
+                      </div>
+                      <div className="px-2 py-1.5 flex items-center justify-between gap-1.5">
+                        <span className="truncate font-mono text-[10.5px] text-neutral-200">
+                          {photo.displayFilename}
+                        </span>
+                        <span className="font-mono text-[9px] text-neutral-500 shrink-0">
+                          {photo.format === 'RAW+JPG' ? 'R+J' : photo.format === 'JPG' ? 'JPG' : 'RAW'}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
         </div>
       );
     };

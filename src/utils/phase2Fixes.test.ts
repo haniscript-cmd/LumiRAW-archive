@@ -2,8 +2,13 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { PhotoAsset, ProjectSource, StudioProject } from '../types/studio';
 import {
+  applyDiskFolderMoveUpdates,
   buildFolderPhotoIndex,
+  canMoveFolderIntoTarget,
+  deduplicatePhotos,
+  getTopLevelResyncRoots,
   normalizeCanonicalDiskPath,
+  normPath,
   reconcileResyncedSourcePhotos,
 } from './projectSources';
 import {
@@ -13,6 +18,7 @@ import {
   transferFolderIntoTargetProject,
 } from './gridSelectionAndDrag';
 import { computeFilteredPhotos } from './cullingLogic';
+import { FULL_RES_CACHE_LIMIT } from './rawPreviewCache';
 
 function makePhoto(overrides: Partial<PhotoAsset> & { id: string; basename: string }): PhotoAsset {
   return {
@@ -84,16 +90,59 @@ function makeProject(overrides: Partial<StudioProject> & { id: string; name: str
   };
 }
 
-describe('Phase 2: Canonical Deduplication & Resync Hygiene', () => {
+describe('Phase 2 & 2.5: Canonical Deduplication & Resync Hygiene', () => {
   it('normalizes Windows paths identically regardless of slashes, casing, dot segments, or trailing slashes', () => {
     const a = normalizeCanonicalDiskPath('D:\\Photos\\Shoot\\Sub\\..\\IMG_0142.NEF');
-    const b = normalizeCanonicalDiskPath('d:/photos/shoot/img_0142.nef');
-    const c = normalizeCanonicalDiskPath('D:\\Photos\\Shoot\\');
-    const d = normalizeCanonicalDiskPath('d:/photos/shoot');
+    const b = normPath('d:/photos/shoot/img_0142.nef');
+    const c = normPath('D:\\Photos\\Shoot\\');
+    const d = normPath('d:/photos/shoot');
     assert.equal(a, b);
     assert.equal(a, 'd:/photos/shoot/img_0142.nef');
     assert.equal(c, d);
-    assert.equal(normalizeCanonicalDiskPath(''), '');
+    assert.equal(normPath(''), '');
+  });
+
+  it('keeps only top-level root folder sources for single-pass recursive Resync', () => {
+    const sources: ProjectSource[] = [
+      makeSource({ id: 'rootA', name: 'Shoot', kind: 'folder', diskPath: 'D:\\Shoot' }),
+      makeSource({ id: 'nestedRoot', name: 'Selects', kind: 'folder', diskPath: 'D:\\Shoot\\Selects' }),
+      makeSource({ id: 'childA', name: 'Day1', kind: 'folder', parentSourceId: 'rootA', diskPath: 'D:\\Shoot\\Day1' }),
+      makeSource({ id: 'rootB', name: 'Archive', kind: 'folder', diskPath: 'E:\\Archive' }),
+      makeSource({ id: 'virt', name: 'Favorites', kind: 'virtual' }),
+    ];
+
+    const roots = getTopLevelResyncRoots(sources);
+    assert.deepEqual(roots.map((s) => s.id), ['rootA', 'rootB']);
+  });
+
+  it('deduplicatePhotos checks filePath/nefPath/jpgPath and keeps richest user metadata', () => {
+    const rawList: PhotoAsset[] = [
+      makePhoto({
+        id: 'empty_dup',
+        basename: 'DSC_0321',
+        filePath: 'D:\\Shoot\\DSC_0321.NEF',
+        nefPath: 'D:\\Shoot\\DSC_0321.NEF',
+        rating: 0,
+        categoryIds: [],
+      }),
+      makePhoto({
+        id: 'rich_dup',
+        basename: 'DSC_0321',
+        filePath: 'd:/shoot/dsc_0321.nef',
+        nefPath: 'd:/shoot/dsc_0321.nef',
+        rating: 5,
+        rejected: false,
+        categoryIds: ['cat_client', 'cat_hero'],
+        virtualFolderIds: ['virt_picks'],
+      }),
+    ];
+
+    const cleaned = deduplicatePhotos(rawList);
+    assert.equal(cleaned.removedCount, 1);
+    assert.equal(cleaned.photos.length, 1);
+    assert.equal(cleaned.photos[0].rating, 5);
+    assert.deepEqual(cleaned.photos[0].categoryIds, ['cat_client', 'cat_hero']);
+    assert.deepEqual(cleaned.photos[0].virtualFolderIds, ['virt_picks']);
   });
 
   it('prevents root <-> subfolder duplication on Resync, preserves edits, and prunes missing disk files', () => {
@@ -171,6 +220,65 @@ describe('Phase 2: Canonical Deduplication & Resync Hygiene', () => {
     const root = res.nextPhotos.find((p) => p.basename === 'DSC_0001')!;
     assert.equal(root.rating, 4);
     assert.deepEqual(root.categoryIds, ['cat_fav']);
+  });
+});
+
+describe('Phase 2.5: Root-to-Root Disk Folder Nesting & Cache Cap', () => {
+  it('allows nesting one root disk folder inside another while blocking self and descendant cycles', () => {
+    const sources: ProjectSource[] = [
+      makeSource({ id: 'rootA', name: 'ProjectA', kind: 'folder', diskPath: 'D:\\ProjectA', rootPath: 'D:\\ProjectA' }),
+      makeSource({ id: 'rootB', name: 'ProjectB', kind: 'folder', diskPath: 'D:\\ProjectB', rootPath: 'D:\\ProjectB' }),
+      makeSource({ id: 'subB', name: 'SubB', kind: 'folder', parentSourceId: 'rootB', diskPath: 'D:\\ProjectB\\SubB' }),
+    ];
+    const photos: PhotoAsset[] = [
+      makePhoto({
+        id: 'pb1',
+        basename: 'DSC_1001',
+        sourceId: 'rootB',
+        filePath: 'D:\\ProjectB\\DSC_1001.NEF',
+        nefPath: 'D:\\ProjectB\\DSC_1001.NEF',
+      }),
+      makePhoto({
+        id: 'pb2',
+        basename: 'DSC_1002',
+        sourceId: 'subB',
+        filePath: 'D:\\ProjectB\\SubB\\DSC_1002.NEF',
+        nefPath: 'D:\\ProjectB\\SubB\\DSC_1002.NEF',
+      }),
+    ];
+
+    assert.equal(canMoveFolderIntoTarget(sources, 'rootB', 'rootA').allowed, true);
+    assert.equal(canMoveFolderIntoTarget(sources, 'rootB', 'rootB').allowed, false);
+    assert.equal(canMoveFolderIntoTarget(sources, 'rootB', 'subB').allowed, false);
+
+    const moved = applyDiskFolderMoveUpdates(
+      sources,
+      photos,
+      'rootB',
+      'rootA',
+      'D:\\ProjectA\\ProjectB'
+    );
+    const updatedB = moved.nextSources.find((s) => s.id === 'rootB')!;
+    const updatedSubB = moved.nextSources.find((s) => s.id === 'subB')!;
+    assert.equal(updatedB.parentSourceId, 'rootA');
+    assert.equal(updatedB.diskPath, 'D:\\ProjectA\\ProjectB');
+    assert.equal(updatedSubB.diskPath, 'D:\\ProjectA\\ProjectB\\SubB');
+    assert.equal(
+      moved.nextPhotos.find((p) => p.id === 'pb1')?.filePath,
+      'D:\\ProjectA\\ProjectB\\DSC_1001.NEF'
+    );
+    assert.equal(
+      moved.nextPhotos.find((p) => p.id === 'pb2')?.filePath,
+      'D:\\ProjectA\\ProjectB\\SubB\\DSC_1002.NEF'
+    );
+    assert.deepEqual(
+      getTopLevelResyncRoots(moved.nextSources).map((s) => s.id),
+      ['rootA']
+    );
+  });
+
+  it('caps Loupe full-res / True-RAW LRU cache strictly to 12 entries', () => {
+    assert.equal(FULL_RES_CACHE_LIMIT, 12);
   });
 });
 

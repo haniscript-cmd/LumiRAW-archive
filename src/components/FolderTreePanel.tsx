@@ -29,11 +29,14 @@ import {
 import {
   clearActiveDraggedFolderId,
   clearActiveDraggedPhotoIds,
+  clearInternalDragActive,
   decodeDraggedPhotoIds,
   encodeDraggedPhotoIds,
   FOLDER_DRAG_MIME,
+  getActiveDraggedFolderId,
   getActiveDraggedPhotoIds,
   hasPhotoDragPayload,
+  markInternalDragActive,
   PHOTO_DRAG_MIME,
   setActiveDraggedFolderId,
   setActiveDraggedPhotoIds,
@@ -223,6 +226,7 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
     const clearFolderDrag = () => {
       activeDraggedFolderIdRef.current = null;
       clearActiveDraggedFolderId(0);
+      clearInternalDragActive(350);
       setDraggedFolderId(null);
       setFolderDropState(null);
     };
@@ -476,6 +480,8 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
 
   const getDraggedFolderId = (dataTransfer: DataTransfer | null | undefined): string | null => {
     if (activeDraggedFolderIdRef.current) return activeDraggedFolderIdRef.current;
+    const sharedId = getActiveDraggedFolderId();
+    if (sharedId) return sharedId;
     if (dataTransfer && Array.from(dataTransfer.types || []).includes(FOLDER_DRAG_MIME)) {
       try {
         const raw = dataTransfer.getData(FOLDER_DRAG_MIME);
@@ -550,6 +556,7 @@ export const FolderTreePanel: React.FC<FolderTreePanelProps> = React.memo(({
             if (!canDragFolder || isRenaming) return;
             e.stopPropagation();
             clearActiveDraggedPhotoIds(0);
+            markInternalDragActive();
             activeDraggedFolderIdRef.current = source.id;
             setActiveDraggedFolderId(source.id);
             setDraggedFolderId(source.id);
