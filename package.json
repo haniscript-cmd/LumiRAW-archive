@@ -1,7 +1,7 @@
 {
   "name": "react-example",
   "private": true,
-  "version": "0.1.13",
+  "version": "0.1.14",
   "description": "Fast desktop RAW photo culling, tagging, contact sheet, and batch conversion studio.",
   "author": "LumiRaw",
   "repository": "https://github.com/haniscript-cmd/LumiRAW.git",
